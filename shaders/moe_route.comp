@@ -1,13 +1,18 @@
 #version 460
 // Group (token, slot) routing entries by expert for the batched MoE kernels. One workgroup.
 //   ids[t][slot] -> cnt[e], off[e] (exclusive prefix), list[off[e] .. off[e]+cnt[e]) = t * n_used + slot
+// Also builds the (expert, j0) worklist of BN=32 tiles in TILES and indirect dispatch commands in IND.
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
-layout(push_constant) uniform PC { uint64_t IDS, CNT, OFF, LIST; uint n_entries, n_expert; } pc;
+layout(push_constant) uniform PC {
+    uint64_t IDS, CNT, OFF, LIST, TILES, IND;
+    uint n_entries, n_expert, n_gu_blk, n_dn_blk;
+} pc;
 
 shared uint s_cnt[128];
 shared uint s_off[128];
+shared uint s_toff[128];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -16,13 +21,29 @@ void main() {
     for (uint i = tid; i < pc.n_entries; i += 256u) atomicAdd(s_cnt[PU32(pc.IDS).v[i]], 1u);
     barrier();
     if (tid == 0u) {
-        uint acc = 0u;
-        for (uint e = 0; e < pc.n_expert; ++e) { s_off[e] = acc; acc += s_cnt[e]; }
+        uint acc = 0u, tacc = 0u;
+        for (uint e = 0; e < pc.n_expert; ++e) {
+            s_off[e] = acc;
+            s_toff[e] = tacc;
+            const uint c = s_cnt[e];
+            acc += c;
+            tacc += (c + 63u) >> 6;
+        }
+        if (pc.IND != 0ul) {
+            PU32(pc.IND).v[0] = pc.n_gu_blk; PU32(pc.IND).v[1] = tacc; PU32(pc.IND).v[2] = 1u;
+            PU32(pc.IND).v[3] = pc.n_dn_blk; PU32(pc.IND).v[4] = tacc; PU32(pc.IND).v[5] = 1u;
+        }
     }
     barrier();
     if (tid < pc.n_expert) {
-        PU32(pc.CNT).v[tid] = s_cnt[tid];
+        const uint c = s_cnt[tid];
+        PU32(pc.CNT).v[tid] = c;
         PU32(pc.OFF).v[tid] = s_off[tid];
+        if (pc.TILES != 0ul) {
+            const uint tb = s_toff[tid];
+            for (uint j0 = 0u, k = 0u; j0 < c; j0 += 64u, ++k)
+                PU32(pc.TILES).v[tb + k] = (tid << 16) | j0;
+        }
     }
     barrier();
     for (uint i = tid; i < pc.n_entries; i += 256u) {

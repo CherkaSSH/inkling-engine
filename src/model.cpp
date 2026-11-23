@@ -251,10 +251,19 @@ model::model(const std::string & path, vk_context & vk_, bool verbose) : vk(vk_)
         die("model dimensions differ from the Inkling 2 Mini shapes the kernels are specialised for");
     }
 
-    // tables
+    // tables: pack IQ1_S grid (2048 x 8 trits in {-1,0,1}) to 2 bits/trit = 4 KB so workgroups can stage it in SLM
     {
-        auto a = gpu_alloc(sizeof(k_iq1s_grid));
-        memcpy(a.host, k_iq1s_grid, sizeof(k_iq1s_grid));
+        auto a = gpu_alloc(2048 * 2);
+        uint16_t * dst = (uint16_t *) a.host;
+        for (int i = 0; i < 2048; ++i) {
+            const uint64_t g = k_iq1s_grid[i];
+            uint16_t p = 0;
+            for (int k = 0; k < 8; ++k) {
+                const int8_t v = (int8_t) ((g >> (8 * k)) & 0xFF);
+                p |= uint16_t((v + 1) & 3) << (2 * k);
+            }
+            dst[i] = p;
+        }
         iq1s_grid = a.addr;
     }
 
@@ -374,10 +383,22 @@ model::model(const std::string & path, vk_context & vk_, bool verbose) : vk(vk_)
         if (verbose) fprintf(stderr, "\rloading: layer %d/%d, %.2f GiB", il + 1, hp.n_layer, gpu_bytes / 1073741824.0);
     }
     if (verbose) fprintf(stderr, "\n");
-    // the weights now live in GPU memory: drop the file's page cache (the embedding rows fault back in on demand)
-    madvise(f.map, f.map_size, MADV_DONTNEED);
-    posix_fadvise(f.fd, 0, 0, POSIX_FADV_DONTNEED);
-    madvise(f.map, f.map_size, MADV_RANDOM);
+    // the weights now live in GPU memory: drop the rest of the file's page cache, but keep token_embd warm
+    {
+        const size_t pg = 4096;
+        const size_t emb_off = (size_t) (tok_embd->data - f.map);
+        const size_t emb_lo = emb_off & ~(pg - 1);
+        const size_t emb_hi = std::min(f.map_size, (emb_off + tok_embd->nbytes + pg - 1) & ~(pg - 1));
+        if (emb_lo > 0) {
+            madvise(f.map, emb_lo, MADV_DONTNEED);
+            posix_fadvise(f.fd, 0, (off_t) emb_lo, POSIX_FADV_DONTNEED);
+        }
+        if (emb_hi < f.map_size) {
+            madvise(f.map + emb_hi, f.map_size - emb_hi, MADV_DONTNEED);
+            posix_fadvise(f.fd, (off_t) emb_hi, (off_t) (f.map_size - emb_hi), POSIX_FADV_DONTNEED);
+        }
+        madvise(f.map + emb_lo, emb_hi - emb_lo, MADV_WILLNEED);
+    }
     if (verbose) fprintf(stderr, "model: %s, %.2f GiB on GPU, loaded in %.1f s\n", f.get_str("general.name").c_str(),
                          gpu_bytes / 1073741824.0, now_s() - t0);
 }

@@ -1,12 +1,14 @@
 #include "server.h"
 
 #include "chat.h"
+#include "dspark.h"
 #include "engine.h"
 #include "tokenizer.h"
 #include "util.h"
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -37,6 +39,7 @@ struct gen_params {
 
 struct gen_stats {
     int prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
+    int draft_proposed = 0, draft_accepted = 0, spec_steps = 0;
     std::string finish = "stop";
     double t_prompt = 0, t_gen = 0;
 };
@@ -54,7 +57,8 @@ struct gen_stats {
 //  - otherwise start over.
 class session {
 public:
-    session(model & m, engine & e, tokenizer & t, int n_slots) : M(m), E(e), tok(t), ckpts(n_slots) {
+    session(model & m, engine & e, dspark * d, int draft_n_, tokenizer & t, int n_slots)
+        : M(m), E(e), D(d), draft_n(draft_n_), tok(t), ckpts(n_slots) {
         end_sampling = tok.find("<|content_model_end_sampling|>");
     }
     std::mutex mu;
@@ -69,41 +73,144 @@ public:
         const double t1 = now_s();
         sampler sm(g.sp);
         int n = 0;
-        while (true) {
-            if (n >= g.max_tokens) { st.finish = "length"; break; }
-            const int32_t next = sm.sample(lg, M.hp.n_vocab);
-            if (next == tok.eos || next == end_sampling) break;
-            ++n;
-            if (!on_token(next)) break;
-            if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
-            set_cell(E.pos, next);
-            lg = E.forward(&next, 1, false);
-            toks.push_back(next);
+
+        if (!D) {
+            while (true) {
+                if (n >= g.max_tokens) { st.finish = "length"; break; }
+                const int32_t next = sm.sample(lg, M.hp.n_vocab);
+                if (next == tok.eos || next == end_sampling) break;
+                ++n;
+                if (!on_token(next)) break;
+                if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
+                set_cell(E.pos, next);
+                lg = E.forward(&next, 1, false);
+                toks.push_back(next);
+            }
+            last_logits.assign(lg, lg + M.hp.n_vocab);
+        } else {
+            // Speculative decoding with DSpark
+            std::vector<int32_t> draft_toks, verify_toks;
+            std::vector<dspark_draw> draws;
+            float uniforms[dspark::MAX_DRAFT];
+
+            if (n >= g.max_tokens) {
+                st.finish = "length";
+                last_logits.assign(lg, lg + M.hp.n_vocab);
+            } else {
+                int32_t anchor = sm.sample(lg, M.hp.n_vocab);
+                if (anchor == tok.eos || anchor == end_sampling) {
+                    last_logits.assign(lg, lg + M.hp.n_vocab);
+                } else {
+                    ++n;
+                    bool keep_going = on_token(anchor);
+                    if (keep_going && n >= g.max_tokens) { st.finish = "length"; keep_going = false; }
+                    if (keep_going && E.pos >= E.n_ctx) { st.finish = "length"; keep_going = false; }
+                    if (!keep_going) {
+                        last_logits.assign(lg, lg + M.hp.n_vocab);
+                    } else {
+                        while (true) {
+                            const int room_ctx = E.n_ctx - E.pos - 1;
+                            const int room_gen = g.max_tokens - n;
+                            const int K = std::min({draft_n, room_ctx, room_gen - 1});
+                            const int p0 = E.pos;
+                            if (K <= 0) {
+                                set_cell(p0, anchor);
+                                lg = E.forward(&anchor, 1, false);
+                                D->inject(E.taps_addr(), E.tap_stride(), p0, 1);
+                                toks.push_back(anchor);
+                                if (n >= g.max_tokens) { st.finish = "length"; break; }
+                                anchor = sm.sample(lg, M.hp.n_vocab);
+                                if (anchor == tok.eos || anchor == end_sampling) break;
+                                ++n;
+                                if (!on_token(anchor)) break;
+                                if (n >= g.max_tokens) { st.finish = "length"; break; }
+                                if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
+                                continue;
+                            }
+
+                            if (sm.temp() > 0.0f) {
+                                for (int s = 0; s < K; ++s) uniforms[s] = sm.next_uniform();
+                            }
+                            D->draft(anchor, p0, K, sm.temp(), uniforms, draft_toks, sm.temp() > 0.0f ? &draws : nullptr);
+
+                            verify_toks.resize(K + 1);
+                            verify_toks[0] = anchor;
+                            for (int s = 0; s < K; ++s) verify_toks[s + 1] = draft_toks[s];
+
+                            const float * all_lg = E.forward(verify_toks.data(), K + 1, true);
+                            int32_t bonus = -1;
+                            const int n_acc = sm.verify_draft(all_lg, M.hp.n_vocab, K, draft_toks.data(),
+                                                              sm.temp() > 0.0f ? draws.data() : nullptr, bonus);
+                            st.draft_proposed += K;
+                            st.draft_accepted += n_acc;
+                            ++st.spec_steps;
+
+                            int stop_at = -1;
+                            for (int s = 0; s < n_acc; ++s) {
+                                const int32_t dt = draft_toks[s];
+                                if (dt == tok.eos || dt == end_sampling) { stop_at = s; break; }
+                                ++n;
+                                if (!on_token(dt)) { stop_at = s; break; }
+                                if (n >= g.max_tokens) { st.finish = "length"; stop_at = s; break; }
+                            }
+
+                            const int n_commit = (stop_at >= 0) ? (stop_at + 1) : (n_acc + 1);
+                            E.pos = p0 + n_commit;
+                            for (int j = 0; j < n_commit; ++j) {
+                                set_cell(p0 + j, verify_toks[j]);
+                                toks.push_back(verify_toks[j]);
+                            }
+                            for (int j = n_commit; j <= K; ++j) set_cell(p0 + j, -1);
+                            D->inject(E.taps_addr(), E.tap_stride(), p0, n_commit);
+                            lg = all_lg + (size_t) (n_commit - 1) * M.hp.n_vocab;
+
+                            if (stop_at >= 0) break;
+                            if (bonus == tok.eos || bonus == end_sampling) break;
+                            ++n;
+                            if (!on_token(bonus)) break;
+                            if (n >= g.max_tokens) { st.finish = "length"; break; }
+                            if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
+                            anchor = bonus;
+                        }
+                        last_logits.assign(lg, lg + M.hp.n_vocab);
+                    }
+                }
+            }
         }
-        last_logits.assign(lg, lg + M.hp.n_vocab);
+
         st.completion_tokens = n;
         st.t_prompt = t1 - t0;
         st.t_gen = now_s() - t1;
-        fprintf(stderr, "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s | %s\n", st.prompt_tokens,
-                st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt), n,
-                n / std::max(1e-9, st.t_gen), st.finish.c_str());
+        if (D && st.spec_steps > 0) {
+            fprintf(stderr,
+                    "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc) | %s\n",
+                    st.prompt_tokens, st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt), n,
+                    n / std::max(1e-9, st.t_gen), (double) (st.draft_accepted + st.spec_steps) / st.spec_steps,
+                    100.0 * st.draft_accepted / std::max(1, st.draft_proposed), st.finish.c_str());
+        } else {
+            fprintf(stderr, "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s | %s\n", st.prompt_tokens,
+                    st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt), n,
+                    n / std::max(1e-9, st.t_gen), st.finish.c_str());
+        }
         return st;
     }
 
 private:
     model & M;
     engine & E;
+    dspark * D;
+    int draft_n;
     tokenizer & tok;
     int32_t end_sampling;
     std::vector<int32_t> toks, cell_toks;
     std::vector<float> last_logits;
-    int dec_start = -1;   // positions >= dec_start were run one token per forward (conv history of each is kept)
+    int dec_start = -1;   // positions >= dec_start were run with full conv history kept
     struct checkpoint {
         std::vector<int32_t> toks;   // empty: unused slot
         std::vector<float> logits;   // after the last token
         uint64_t used = 0;
     };
-    std::vector<checkpoint> ckpts;   // slot i <-> engine state slot i
+    std::vector<checkpoint> ckpts;   // slot i <-> engine (+ dspark) state slot i
     uint64_t clock = 0;
 
     void set_cell(int p, int32_t t) {
@@ -124,9 +231,10 @@ private:
         }
         const size_t want = std::min(L, req.size() - 1);   // the last prompt token is always evaluated for its logits
         size_t start = 0;
+        const int max_rb = D ? std::min(engine::RING - 3, dspark::FRNN_RING - 1) : (engine::RING - 3);
         if (L == toks.size() && want == L) {
             start = L;
-        } else if (dec_start >= 0 && (int) want >= dec_start && E.pos - (int) want <= engine::RING - 3) {
+        } else if (dec_start >= 0 && (int) want >= dec_start && E.pos - (int) want <= max_rb) {
             start = want;
         } else {
             // deepest checkpoint that is a prefix of the request with its full-attention cells intact
@@ -141,6 +249,7 @@ private:
                 checkpoint & c = ckpts[best];
                 c.used = ++clock;
                 E.load_state(best);
+                if (D) D->load_state(best);
                 E.pos = (int) c.toks.size();
                 toks = c.toks;
                 dec_start = -1;
@@ -156,7 +265,9 @@ private:
         toks.resize(start);
         cached = (int) start;
         for (size_t p = start; p < req.size(); ++p) set_cell((int) p, req[p]);
-        const float * lg = E.prefill({req.begin() + start, req.end()});
+        const float * lg = E.prefill({req.begin() + start, req.end()}, [&](int p0, int cn) {
+            if (D) D->inject(E.taps_addr(), E.tap_stride(), p0, cn);
+        });
         toks = req;
         dec_start = (int) req.size();
         if (!ckpts.empty()) {   // checkpoint the end of this prompt (in a free or the least recently used slot)
@@ -166,6 +277,7 @@ private:
                 if (ckpts[i].toks.empty() || (!ckpts[slot].toks.empty() && ckpts[i].used < ckpts[slot].used)) slot = i;
             }
             E.save_state(slot);
+            if (D) D->save_state(slot);
             ckpts[slot] = {req, std::vector<float>(lg, lg + M.hp.n_vocab), ++clock};
         }
         return lg;
@@ -262,10 +374,11 @@ std::string sse(const ojson & j) { return "data: " + dump(j) + "\n\n"; }
 
 }  // namespace
 
-int run_server(model & M, engine & E, tokenizer & tok, const server_options & opt) {
-    auto S = std::make_shared<session>(M, E, tok, opt.cache_slots);
+int run_server(model & M, engine & E, tokenizer & tok, const server_options & opt, dspark * D) {
+    auto S = std::make_shared<session>(M, E, D, opt.draft_n, tok, opt.cache_slots);
+    const size_t ckpt_bytes = E.state_bytes() + (D ? D->state_bytes() : 0);
     fprintf(stderr, "prompt cache: %d checkpoint slot(s) x %.0f MiB (allocated on first use)\n", opt.cache_slots,
-            E.state_bytes() / 1048576.0);
+            ckpt_bytes / 1048576.0);
     httplib::Server svr;
 
     svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},

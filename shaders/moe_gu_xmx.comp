@@ -1,0 +1,168 @@
+#version 460
+// Batched MoE gate/up on XMX, dispatched over the (expert, j0) BN=32 tile worklist:
+//   grid: x = 32-row block (n_ff/32), y = tile_id (from moe_route indirect dispatch)
+//   16 subgroups of 16 (256 threads) arranged 4(M) x 4(N): each subgroup owns 8 gate + 8 up rows x 8 entries
+//   (acc_g, acc_u = 16 GRFs total -> zero register spills, high occupancy).
+//   shared uint SLM avoids Mesa's uvec4 load.slm.d32x3 overhead; IQ1_S stages its 4 KB grid in SLM.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+#include "quant.glsl"
+#define XQ(t, g) uvec4(0u)
+#define XM(t, g) vec2(0.0)
+#ifdef TYPE_IQ1_S
+#define IQ1S_SLM_GRID
+#endif
+#include "quantq.glsl"
+
+#define NTH 512u
+layout(local_size_x = NTH) in;
+
+layout(push_constant) uniform PC {
+    uint64_t Wq, Ws, Wh, Wg;
+    uint64_t X16, ACT16, CNT, OFF, LIST, TILES;
+    uint64_t es_q, es_s, es_h;
+    uint K, n_ff, blk_row, n_used;
+    float beta, lb;
+    uint xstride, astride;   // in f16 elements
+} pc;
+
+#define BM 64u
+#define BN 64u
+#define BK 128u
+#define BK_B 64u
+#define STR_A (BK / 2u + 4u)
+#define STR_B (BK_B / 2u + 4u)
+
+shared uint s_a[BM * STR_A];
+shared uint s_b[BN * STR_B];
+shared uint s_ent[BN];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    const uint sg_m = sg >> 3, sg_n = sg & 7u;   // 4 along M (8 gate + 8 up) x 8 along N (8 entries each)
+    const uint blk = gl_WorkGroupID.x;
+    const uint tile = PU32(pc.TILES).v[gl_WorkGroupID.y];
+    const uint e = tile >> 16, j0 = tile & 0xFFFFu;
+    const uint n_e = PU32(pc.CNT).v[e];
+    const uint nt = min(BN, n_e - j0);
+    const uint off = PU32(pc.OFF).v[e];
+
+    if (tid < nt) s_ent[tid] = PU32(pc.LIST).v[off + j0 + tid];
+#ifdef IQ1S_SLM_GRID
+    s_iq1s[tid] = PU32(pc.Wg).v[tid];
+    s_iq1s[tid + NTH] = PU32(pc.Wg).v[tid + NTH];
+#endif
+    barrier();
+
+    const uint r0 = blk * 32u;
+    const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+    const uint units_per_chunk = BK / UNIT;
+    const uint xstride8 = pc.xstride >> 3;
+    const uint astride8 = pc.astride >> 3;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_g =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_u =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < pc.K; k0 += BK) {
+        const uint u0 = k0 / UNIT;
+#ifdef TYPE_IQ1_S
+        {
+            // BM=64 x (BK/16=8) = 512 == NTH: direct 2-bit trit -> f16 selection (3 values per unit)
+            const uint i = tid >> 3, u = u0 + (tid & 7u);
+            const uint wrow = i < 32u ? (r0 + i) : (r0 + (i - 32u) + pc.n_ff);
+            const rowp P = row_base(Wq, Ws, Wh, wrow, pc.blk_row);
+            const uint b = u >> 4, ib = (u & 15u) >> 1, hf = u & 1u;
+            const float d = float(PF16(P.s).v[b]);
+            const uint qh = uint(PU16(P.h).v[b * 8u + ib]);
+            const uint qs = uint(PU16(P.q).v[u]);
+            const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
+            const float m = dl * ((qh & 0x8000u) != 0u ? -0.125 : 0.125);
+            const uint h01 = packHalf2x16(vec2(m - dl, m));
+            const uint h0 = h01 & 0xFFFFu, h1 = h01 >> 16;
+            const uint h2 = packHalf2x16(vec2(m + dl, 0.0)) & 0xFFFFu;
+            const uint h0s = h0 << 16, h1s = h1 << 16, h2s = h2 << 16;
+            const uint l0 = 2u * hf;
+            const uint base = i * STR_A + ((tid & 7u) << 3);
+            {
+                const uint idx0 = (qs & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
+                const uint p0 = (s_iq1s[idx0 >> 1] >> ((idx0 & 1u) << 4)) & 0xFFFFu;
+                [[unroll]] for (uint k = 0; k < 4u; ++k) {
+                    const uint c0 = (p0 >> (4u * k)) & 3u, c1 = (p0 >> (4u * k + 2u)) & 3u;
+                    s_a[base + k] = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
+                }
+            }
+            {
+                const uint idx1 = (qs >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8);
+                const uint p1 = (s_iq1s[idx1 >> 1] >> ((idx1 & 1u) << 4)) & 0xFFFFu;
+                [[unroll]] for (uint k = 0; k < 4u; ++k) {
+                    const uint c0 = (p1 >> (4u * k)) & 3u, c1 = (p1 >> (4u * k + 2u)) & 3u;
+                    s_a[base + 4u + k] = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
+                }
+            }
+        }
+#else
+        if (tid < BM * units_per_chunk) {
+            const uint i = tid / units_per_chunk, u = u0 + tid % units_per_chunk;
+            const uint wrow = i < 32u ? (r0 + i) : (r0 + (i - 32u) + pc.n_ff);
+            const WU w = wload(row_base(Wq, Ws, Wh, wrow, pc.blk_row), pc.Wg, u);
+            [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
+                const uint base = i * STR_A + ((wpos(u, r) - k0) >> 1);
+                [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) {
+                    const uvec4 pk = wexp(w, r, c);
+                    s_a[base + 4u * c]      = pk.x;
+                    s_a[base + 4u * c + 1u] = pk.y;
+                    s_a[base + 4u * c + 2u] = pk.z;
+                    s_a[base + 4u * c + 3u] = pk.w;
+                }
+            }
+        }
+#endif
+        [[unroll]] for (uint kh = 0; kh < BK; kh += BK_B) {
+            const uint k8_base = (k0 + kh) >> 3;
+            // BN=64 x 8 uvec4 = 512 == NTH: exactly 1 coalesced load per thread!
+            const uint col = tid >> 3, k8 = tid & 7u;
+            const uvec4 xv = col < nt ? PU32x4(pc.X16).v[(s_ent[col] / pc.n_used) * xstride8 + k8_base + k8] : uvec4(0u);
+            const uint bo = col * STR_B + 4u * k8;
+            s_b[bo] = xv.x; s_b[bo + 1u] = xv.y; s_b[bo + 2u] = xv.z; s_b[bo + 3u] = xv.w;
+            barrier();
+
+            if (8u * sg_n < nt) {
+                [[dont_unroll]] for (uint kk = 0; kk < BK_B / 16u; ++kk) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ag, au;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+                    const uint a_off = (kh >> 1) + 8u * kk;
+                    coopMatLoad(ag, s_a, (8u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(au, s_a, (32u + 8u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, s_b, (8u * sg_n) * STR_B + 8u * kk, STR_B, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc_g = coopMatMulAdd(ag, b, acc_g);
+                    acc_u = coopMatMulAdd(au, b, acc_u);
+                }
+            }
+            barrier();
+        }
+    }
+
+    // SiTU in registers, then store 32 x 64 f32 result into s_a (2048 uints <= 4352 uints)
+    if (8u * sg_n < nt) {
+        for (int k = 0; k < acc_g.length(); ++k) {
+            const float g = acc_g[k], u = acc_u[k];
+            acc_g[k] = pc.beta * tanh_safe(g / pc.beta) * sigmoidf(g) * (pc.lb * tanh_safe(u / pc.lb));
+        }
+        coopMatStore(acc_g, s_a, (8u * sg_m) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // Pack 32 rows per entry into 4 x uvec4 (8 f16 each), coalesced writes to ACT16
+    if (tid < nt * 4u) {
+        const uint col = tid >> 2, c8 = tid & 3u, rbase = c8 * 8u;
+        const vec2 v0 = vec2(uintBitsToFloat(s_a[(rbase + 0u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 1u) * 64u + col]));
+        const vec2 v1 = vec2(uintBitsToFloat(s_a[(rbase + 2u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 3u) * 64u + col]));
+        const vec2 v2 = vec2(uintBitsToFloat(s_a[(rbase + 4u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 5u) * 64u + col]));
+        const vec2 v3 = vec2(uintBitsToFloat(s_a[(rbase + 6u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 7u) * 64u + col]));
+        PU32x4(pc.ACT16).v[s_ent[col] * astride8 + blk * 4u + c8] =
+            uvec4(packHalf2x16(v0), packHalf2x16(v1), packHalf2x16(v2), packHalf2x16(v3));
+    }
+}

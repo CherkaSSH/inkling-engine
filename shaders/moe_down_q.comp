@@ -35,13 +35,17 @@ void main() {
     const uint row0 = wrow0 + rg * R;
 
     float acc[NT][R];
-    [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+    float wts[NT];
+    [[unroll]] for (uint t = 0; t < NT; ++t) {
+        wts[t] = 0.0;
+        [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+    }
 
     const uint units = pc.K / UNIT;
     [[unroll]] for (uint t = 0; t < NT; ++t) {
         if (t < pc.ntok) {
             const uint e = PU32(pc.IDS).v[t * pc.n_used + slot];
-            const float wt = PF32(pc.WTS).v[t * pc.n_used + slot];
+            wts[t] = PF32(pc.WTS).v[t * pc.n_used + slot];
             const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
             g_x = pc.ACT + (t * pc.n_used + slot) * pc.astride;
             rowp rp[R];
@@ -52,12 +56,12 @@ void main() {
                 const XU x = xload(0u, u);
                 [[unroll]] for (uint r = 0; r < R; ++r) d[r] += wdot(wload(rp[r], pc.Wg, u), x);
             }
-            [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = wt * d[r];
+            [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = d[r];
         }
     }
     [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) {
         const float v = subgroupClusteredAdd(acc[t][r], LPR);
-        if (lane == 0u) part[slot][t][rg * R + r] = v;
+        if (lane == 0u) part[slot][t][rg * R + r] = wts[t] * v;
     }
     barrier();
 

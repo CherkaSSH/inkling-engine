@@ -1,0 +1,58 @@
+#version 460
+// DSpark context KV store: per-head RMSNorm + NeoX RoPE on K_ctx, write K_ctx & V_ctx as f16 into draft KV cache.
+// grid: (ntok, 8) — x = token, y = kv head (0..7).
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t KV;       // [ntok][2048] f32 (K at 0..1023, V at 1024..2047)
+    uint64_t KNORM;    // [128] f32
+    uint64_t KC;       // [cells][8][128] f16
+    uint64_t VC;       // [cells][8][128] f16
+    uint pos0;
+    uint cells;
+    float rope_theta;
+    uint pad0;
+} pc;
+
+shared float sk[128];
+shared float red[8];
+shared float s_inv;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint pos = pc.pos0 + t;
+    const uint cell = pos % pc.cells;
+
+    const float kv = PF32(pc.KV).v[t * 2048u + h * 128u + i];
+    const float vv = PF32(pc.KV).v[t * 2048u + 1024u + h * 128u + i];
+
+    const float ss = subgroupAdd(kv * kv);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (i == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += red[s];
+        s_inv = inversesqrt(tot / 128.0 + 1e-6);
+    }
+    barrier();
+
+    sk[i] = kv * s_inv * PF32(pc.KNORM).v[i];
+    barrier();
+
+    const uint half_i = i & 63u;
+    const float freq = pow(pc.rope_theta, -float(2u * half_i) / 128.0);
+    const float angle = float(pos) * freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const float x1 = sk[half_i];
+    const float x2 = sk[half_i + 64u];
+    const float k_rot = (i < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+
+    const uint dst = (cell * 8u + h) * 128u + i;
+    PF16(pc.KC).v[dst] = float16_t(k_rot);
+    PF16(pc.VC).v[dst] = float16_t(vv);
+}

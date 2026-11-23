@@ -1,0 +1,51 @@
+#version 460
+// DSpark draft block Q/K per-head RMSNorm + NeoX RoPE in-place on fused QKV [B][5120] f32.
+// Layout per token: Q[0..3071] (24 heads), K[3072..4095] (8 heads), V[4096..5119] (8 heads).
+// grid: (B, 32) — x = token in block (0..7), y = head (0..23 Q, 24..31 K).
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV;
+    uint64_t QNORM;
+    uint64_t KNORM;
+    uint pos0;
+    float rope_theta;
+} pc;
+
+shared float sh[128];
+shared float red[8];
+shared float s_inv;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const bool is_q = h < 24u;
+    const uint off = t * 5120u + h * 128u;   // Q is [0..3071], K is [3072..4095] -> contiguous h*128!
+
+    const float v = PF32(pc.QKV).v[off + i];
+    const float ss = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (i == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += red[s];
+        s_inv = inversesqrt(tot / 128.0 + 1e-6);
+    }
+    barrier();
+
+    const float w = PF32(is_q ? pc.QNORM : pc.KNORM).v[i];
+    sh[i] = v * s_inv * w;
+    barrier();
+
+    const uint half_i = i & 63u;
+    const float freq = pow(pc.rope_theta, -float(2u * half_i) / 128.0);
+    const float angle = float(pc.pos0 + t) * freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const float x1 = sh[half_i];
+    const float x2 = sh[half_i + 64u];
+    PF32(pc.QKV).v[off + i] = (i < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+}

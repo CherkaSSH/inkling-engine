@@ -6,6 +6,7 @@
 
 class model;
 class engine;
+class dspark;
 class tokenizer;
 
 struct server_options {
@@ -16,6 +17,7 @@ struct server_options {
     sampler_params sp;      // defaults for unset sampling fields
     int max_tokens = 0;     // default completion budget (0: rest of the context)
     int cache_slots = 1;    // prompt-cache checkpoints (each holds conv rings + sliding-window KV)
+    int draft_n = 3;        // DSpark draft tokens per step (1..7)
 };
 
-int run_server(model & m, engine & e, tokenizer & tok, const server_options & opt);
+int run_server(model & m, engine & e, tokenizer & tok, const server_options & opt, dspark * draft = nullptr);

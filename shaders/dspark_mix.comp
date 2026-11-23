@@ -1,0 +1,75 @@
+#version 460
+// DSpark DFlare feature mixing + RMSNorm over 4 target taps [4][MAX_T][2304].
+// grid: (ntok, 4) — y = 0..2 for draft layers 0..2, y = 3 for Markov head f_rnn.
+#include "common.glsl"
+
+layout(local_size_x = 576) in;   // 576 * 4 = 2304
+
+layout(push_constant) uniform PC {
+    uint64_t TAPS;        // [4][tap_stride] f32 (tap_stride in floats = MAX_T * 2304)
+    uint64_t ALPHA;       // [4][4] f32 (softmaxed fuse weights)
+    uint64_t NW[4];       // [2304] f32 RMSNorm weights (3 dflare_norm + 1 dspark_norm)
+    uint64_t OUTQ;        // [3][ntok] q8_1 blobs (stride 3456 B), 0 if unused
+    uint64_t OUT16;       // [3][ntok][2304] f16, 0 if unused
+    uint64_t FRNN;        // [frnn_ring][2304] f32 ring buffer for f_rnn
+    uint tap_stride;      // floats per tap (= MAX_T * 2304)
+    uint ntok;
+    uint pos0;
+    uint frnn_ring;
+} pc;
+
+shared float red[36];
+shared float s_inv;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+
+    const vec4 a = PF32x4(pc.ALPHA).v[r];
+    const uint tap_stride4 = pc.tap_stride >> 2;
+    const uint t_off4 = t * 576u + tid;
+
+    vec4 x = a.x * PF32x4(pc.TAPS).v[0u * tap_stride4 + t_off4]
+           + a.y * PF32x4(pc.TAPS).v[1u * tap_stride4 + t_off4]
+           + a.z * PF32x4(pc.TAPS).v[2u * tap_stride4 + t_off4]
+           + a.w * PF32x4(pc.TAPS).v[3u * tap_stride4 + t_off4];
+
+    const float ss = subgroupAdd(dot(x, x));
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += red[i];
+        s_inv = inversesqrt(tot / 2304.0 + 1e-6);
+    }
+    barrier();
+
+    x *= s_inv * PF32x4(pc.NW[r]).v[tid];
+
+    if (r == 3u) {
+        const uint slot = (pc.pos0 + t) % pc.frnn_ring;
+        PF32x4(pc.FRNN).v[slot * 576u + tid] = x;
+        return;
+    }
+
+    if (pc.OUT16 != 0ul) {
+        const uint base = (r * pc.ntok + t) * 2304u + tid * 4u;
+        PF16(pc.OUT16).v[base + 0u] = float16_t(x.x);
+        PF16(pc.OUT16).v[base + 1u] = float16_t(x.y);
+        PF16(pc.OUT16).v[base + 2u] = float16_t(x.z);
+        PF16(pc.OUT16).v[base + 3u] = float16_t(x.w);
+    }
+    if (pc.OUTQ != 0ul) {
+        const vec4 av = abs(x);
+        const float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), 8u);
+        const float d = amax / 127.0;
+        const float id = d > 0.0 ? 1.0 / d : 0.0;
+        const ivec4 qi = ivec4(round(x * id));
+        const uint64_t ob = pc.OUTQ + uint64_t(r * pc.ntok + t) * 3456ul;
+        PU32(ob).v[tid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8)
+                        | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
+        const int s16 = subgroupClusteredAdd(qi.x + qi.y + qi.z + qi.w, 4u);
+        if ((tid & 3u) == 0u) PF32x2(ob + 2304ul).v[tid >> 2] = vec2(d, d * float(s16));
+    }
+}

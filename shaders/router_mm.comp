@@ -21,17 +21,14 @@ void main() {
     float acc[NT][R];
     [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
     for (uint u = lane; u < pc.K / 16u; u += LPR) {
-        float w[R][16];
-        uint k0, k1;
-        [[unroll]] for (uint r = 0; r < R; ++r) dq(rp[r], 0ul, u, w[r], k0, k1);
-        [[unroll]] for (uint t = 0; t < NT; ++t) {
-            if (t < nt) {
-                const uint base = (t0 + t) * pc.xstride / 4u;
-                const vec4 a0 = PF32x4(pc.X).v[base + k0 / 4u], a1 = PF32x4(pc.X).v[base + k0 / 4u + 1u];
-                const vec4 c0 = PF32x4(pc.X).v[base + k1 / 4u], c1 = PF32x4(pc.X).v[base + k1 / 4u + 1u];
-                [[unroll]] for (uint r = 0; r < R; ++r)
-                    acc[t][r] += dot(vec4(w[r][0], w[r][1], w[r][2], w[r][3]), a0) + dot(vec4(w[r][4], w[r][5], w[r][6], w[r][7]), a1)
-                               + dot(vec4(w[r][8], w[r][9], w[r][10], w[r][11]), c0) + dot(vec4(w[r][12], w[r][13], w[r][14], w[r][15]), c1);
+        [[unroll]] for (uint q = 0; q < 4u; ++q) {
+            vec4 w[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) w[r] = PF32x4(rp[r].q).v[4u * u + q];
+            [[unroll]] for (uint t = 0; t < NT; ++t) {
+                if (t < nt) {
+                    const vec4 xv = PF32x4(pc.X).v[(t0 + t) * (pc.xstride >> 2) + 4u * u + q];
+                    [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] += dot(w[r], xv);
+                }
             }
         }
     }

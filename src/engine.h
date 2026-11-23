@@ -3,6 +3,7 @@
 #include "model.h"
 #include "vk.h"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,7 +14,7 @@ inline const char * kv_name(kv_type k) { return k == kv_type::f16 ? "f16" : k ==
 
 class engine {
 public:
-    static constexpr int MAX_T = 128;        // tokens per forward call (prefill chunk)
+    static constexpr int MAX_T = 512;        // tokens per forward call (prefill chunk)
     static constexpr int NT = 8;             // token tile of the batched kernels; the decode MoE path takes <= NT tokens
     static constexpr int RING = 16;          // conv history ring (positions)
     static constexpr int NSPLIT_MAX = 64;
@@ -24,9 +25,14 @@ public:
     // Runs tokens at positions [pos, pos+n). Logits of the last token (all n if all_logits), unpadded vocab.
     const float * forward(const int32_t * toks, int n, bool all_logits);
     // process a long prompt in chunks of ubatch (<= MAX_T) tokens; returns the last token's logits
-    const float * prefill(const std::vector<int32_t> & toks);
+    const float * prefill(const std::vector<int32_t> & toks, const std::function<void(int, int)> & on_chunk = {});
     void kbench();   // development aid: isolated kernel timings
     void reset() { pos = 0; }
+    // Enable capturing DSpark target feature taps (visits 5, 23, 41, and final norm 48) in forward().
+    void enable_taps();
+    uint64_t taps_addr() const { return taps_buf.addr; }
+    uint32_t tap_stride() const { return (uint32_t) (MAX_T * hp.n_embd); }
+    const vk_pipeline & pipe(const std::string & name, uint32_t wg, uint32_t subgroup, std::vector<uint32_t> extra = {});
     // Prompt-cache checkpoints: copies of the state that a later position can overwrite for an earlier one, i.e.
     // the conv rings and the sliding-window KV slots. Full-attention cells are indexed by position, so a saved
     // state at position p stays usable as long as cells [0, p) still hold the same tokens (the caller tracks that).
@@ -47,10 +53,9 @@ private:
     vk_context & vk;
     const hparams & hp;
     std::unordered_map<std::string, vk_pipeline> pipes;
-    const vk_pipeline & pipe(const std::string & name, uint32_t wg, uint32_t subgroup, std::vector<uint32_t> extra = {});
 
     // buffers
-    vk_buffer act, conv, out_logits;
+    vk_buffer act, conv, out_logits, taps_buf{};
     std::vector<vk_buffer> saved;   // prompt-cache checkpoints
     void copy_state(int slot, bool save);
     std::vector<vk_buffer> kv_bufs;   // one K+V buffer per cache slot
@@ -58,8 +63,9 @@ private:
     uint64_t b_mix, b_msg, b_ctl, b_g, b_moe_in, b_moe_ctl, b_xn, b_moe_xn, b_inv_mix, b_inv_msg, b_inv_ffn;
     uint64_t b_qkv, b_q, b_r, b_attn, b_part, b_logit, b_ids, b_wts, b_counter, b_fin;
     uint64_t b_xnq, b_moeq, b_attnq, b_actq, b_finq;   // int8 activation blobs (shaders/common.glsl)
-    uint64_t b_x16;                                     // f16 activations for the XMX matmuls
-    uint64_t b_cnt, b_off, b_list, b_mo;                // batched MoE: routing groups, per-entry outputs
+    uint64_t b_x16, b_act16;                            // f16 activations for the XMX matmuls
+    uint64_t b_cnt, b_off, b_list, b_tiles, b_ind, b_mo; // batched MoE: routing groups, tile worklist, indirect args, per-entry outputs
+    VkDeviceSize o_ind = 0;
     uint8_t * h_emb;
     std::vector<uint64_t> k_cache, v_cache, ring;   // per slot
     std::vector<uint32_t> cells;                     // per slot
@@ -71,6 +77,7 @@ private:
     int ntok = 0;
     std::vector<std::string> ts_names;
     void dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool barrier = true);
+    void dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier = true);
 
     void mix(const std::vector<uint64_t> & states, uint64_t query, int nq, uint64_t out, const uint64_t * nw,
              uint64_t inv = 0, uint64_t outq = 0, bool barrier = true);

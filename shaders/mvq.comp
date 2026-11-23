@@ -26,8 +26,8 @@ layout(push_constant) uniform PC {
 
 uint64_t g_x;   // activation base of the current segment
 uint g_t0;      // first token of the current tile
-#define XQ(t, g) PU32x4(g_x + (g_t0 + (t)) * pc.xstride).v[g]
-#define XM(t, g) PF32x2(g_x + (g_t0 + (t)) * pc.xstride + pc.K).v[g]
+#define XQ(t, g) PU32x4(g_x).v[(g_t0 + (t)) * (pc.xstride >> 4) + (g)]
+#define XM(t, g) PF32x2(g_x).v[(g_t0 + (t)) * (pc.xstride >> 3) + (pc.K >> 3) + (g)]
 #include "quantq.glsl"
 
 void main() {
@@ -103,6 +103,7 @@ void main() {
                         float v = (acc[t][r] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3]) * 0.44721359549995793;
                         if (pc.blockstart == 0u) v += PF32(pc.E2).v[(t0 + t) * pc.ystride + row];
                         PF32(pc.Y).v[(t0 + t) * pc.ystride + row] = v;
+                        if (pc.ntok <= 12u) PF32(pc.E0).v[(pc.pos0 + t0 + t) % pc.ring * pc.ring_stride + pc.chan_off + row] = acc[t][r];
                     }
                 }
                 // slide the history window by nt positions
@@ -117,7 +118,7 @@ void main() {
         }
     }
 #if EPI == 2
-    if (lane == 0u && rows_ok) {
+    if (lane == 0u && rows_ok && pc.ntok > 12u) {
         [[unroll]] for (uint r = 0; r < R; ++r) {
             const uint row = row0 + r;
             if (row >= pc.M) break;

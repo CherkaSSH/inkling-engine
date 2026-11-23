@@ -61,7 +61,9 @@ void kv_store(uint64_t base, uint row, uint i, float x) {
 }
 
 void main() {
-    const uint wg = gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x, ty = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    const uint t0 = ty * 16u, t1 = min(pc.ntok, t0 + 16u);
+    if (t0 >= t1) return;
     if (wg < 16u) {
         const bool isv = wg >= 8u;
         const uint h = wg & 7u;
@@ -71,11 +73,13 @@ void main() {
         const uint ch = (isv ? 1024u : 0u) + c;       // ring channel
         const vec4 cw = PF32x4(isv ? pc.VCONV : pc.KCONV).v[c];
         float hist[3];
-        [[unroll]] for (uint k = 0; k < 3u; ++k) {
-            const int p = int(pc.pos0) - 3 + int(k);
-            hist[k] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * CONV_CH + ch] : 0.0;
+        if (ty == 0u) {
+            [[unroll]] for (uint k = 0; k < 3u; ++k) {
+                const int p = int(pc.pos0) - 3 + int(k);
+                hist[k] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * CONV_CH + ch] : 0.0;
+            }
         }
-        for (uint t = 0; t < pc.ntok; ++t) {
+        for (uint t = t0; t < t1; ++t) {
             float xs[4];
             [[unroll]] for (uint k = 0; k < 4u; ++k) {
                 const int tt = int(t) - 3 + int(k);
@@ -101,12 +105,15 @@ void main() {
                 kv_store(pc.VC, cell * N_KV + h, i, v);
             }
         }
-        for (uint t = pc.ntok > 3u ? pc.ntok - 3u : 0u; t < pc.ntok; ++t)   // the ring keeps the last 3 positions
-            PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * CONV_CH + ch] = PF32(pc.QKV).v[t * QKV_STRIDE + off + c];
+        // Only ty == 0 ever reads or writes RING (after reading hist[3] into registers), so no cross-WG race
+        if (ty == 0u) {
+            for (uint t = pc.ntok > 12u ? pc.ntok - 3u : 0u; t < pc.ntok; ++t)
+                PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * CONV_CH + ch] = PF32(pc.QKV).v[t * QKV_STRIDE + off + c];
+        }
     } else if (wg < 40u) {
         const uint h = wg - 16u;
         const float sc = PF32(pc.QCLIP).v[h * HD + i];
-        for (uint t = 0; t < pc.ntok; ++t) {
+        for (uint t = t0; t < t1; ++t) {
             float v = PF32(pc.QKV).v[t * QKV_STRIDE + OFF_Q + h * HD + i] * sc;
             const float nrm = sqrt(head_sum(v * v)) + 1e-6;
             v *= clamp(pc.qk_clip / nrm, 0.0, 1.0);
@@ -117,7 +124,7 @@ void main() {
             PF32(pc.QOUT).v[t * 3072u + h * HD + i] = v;
         }
     } else {
-        for (uint t = 0; t < pc.ntok; ++t) {
+        for (uint t = t0; t < t1; ++t) {
             const float tau = pc.full != 0u ? tau_of(pc.pos0 + t) : 1.0;
             [[unroll]] for (uint j = 0; j < 3u; ++j) {
                 const uint chn = i + 128u * j;        // head chn/16, r chn%16

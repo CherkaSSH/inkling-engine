@@ -1,0 +1,273 @@
+#version 460
+// DSpark Markov vocab logits + GPU greedy / probabilistic top-64 sampling (all in one command buffer!).
+//   PHASE == 0: Fused Q8_0 DP4A W_fold[n_vocab, 256] . latent_q8 + base_logits[step] + b_fold -> softcap(30)
+//               + per-WG (max_val, max_id) reduction. Writes LOGITS[row] when inv_temp > 0.
+//               grid: (256, 1), local_size = 128, subgroup = 16.
+//   PHASE == 1: 1 WG reduces 256 WG maxes -> global_max, argmax.
+//               Greedy (inv_temp == 0): sets PREV[0] = argmax, OUT_TOKS[step] = argmax.
+//               Probabilistic (inv_temp > 0): seeds CAND_VAL/ID[0] = (global_max, argmax), CAND_CNT[0] = 1.
+//               grid: (1, 1), local_size = 256, subgroup = 16.
+//   PHASE == 2: Probabilistic candidate filter: scans LOGITS[0..n_vocab-1] (in L2), appends
+//               row != argmax with val >= global_max - 10.0 / inv_temp into CAND_VAL/ID (cap 1024).
+//               grid: (64, 1), local_size = 256, subgroup = 16.
+//   PHASE == 3: Probabilistic top-64 extract + softmax(val * inv_temp) + draw using uniform u ->
+//               sets PREV[0], OUT_TOKS[step], and writes OUT_DRAWS[step] = [n_cand, ids[64], probs[64]].
+//               grid: (1, 1), local_size = 256, subgroup = 16.
+#include "common.glsl"
+
+#if PHASE == 0
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t WQ;        // [n_vocab][8][32] int8 (W_fold Q8_0)
+    uint64_t WS;        // [n_vocab][8] f16
+    uint64_t BFOLD;     // [n_vocab] f32
+    uint64_t BASE;      // [n_vocab] f32 (base_logits for this step)
+    uint64_t LATENT_Q8; // [384 B] q8_1 blob (K=256)
+    uint64_t LOGITS;    // [n_vocab] f32 scratch (written when inv_temp > 0)
+    uint64_t WG_MAX_V;  // [256] f32
+    uint64_t WG_MAX_I;  // [256] uint32
+    uint n_vocab;
+    float softcap;
+    float inv_temp;
+    uint pad0;
+} pc;
+
+shared uint sxq[64];     // 256 bytes = 64 uint32
+shared float sxd[8];     // 8 block scales (32-element blocks)
+shared float s_mv[16];
+shared uint s_mi[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint lane = tid & 7u;      // 0..7 (one Q8_0 block of 32 per lane!)
+    const uint r_in = tid >> 3;      // 0..15 (16 rows per iteration per WG)
+
+    if (tid < 64u) sxq[tid] = PU32(pc.LATENT_Q8).v[tid];
+    if (tid < 8u) sxd[tid] = PF32x2(pc.LATENT_Q8 + 256ul).v[tid * 2u].x;
+    barrier();
+
+    const uvec4 x0 = uvec4(sxq[lane * 8u + 0u], sxq[lane * 8u + 1u], sxq[lane * 8u + 2u], sxq[lane * 8u + 3u]);
+    const uvec4 x1 = uvec4(sxq[lane * 8u + 4u], sxq[lane * 8u + 5u], sxq[lane * 8u + 6u], sxq[lane * 8u + 7u]);
+    const float xd = sxd[lane];
+
+    float best_v = -1e30;
+    uint best_i = 0u;
+
+    const uint nwg = gl_NumWorkGroups.x;
+    const uint rows_per_wg = (pc.n_vocab + nwg - 1u) / nwg;
+    const uint r_beg = wg * rows_per_wg;
+    const uint r_end = min(r_beg + rows_per_wg, pc.n_vocab);
+
+    for (uint row = r_beg + r_in; row < r_end; row += 16u) {
+        const uint blk = row * 8u + lane;
+        const uvec4 w0 = PU32x4(pc.WQ).v[blk * 2u + 0u];
+        const uvec4 w1 = PU32x4(pc.WQ).v[blk * 2u + 1u];
+        const int dp = sdot4(w0.x, x0.x) + sdot4(w0.y, x0.y) + sdot4(w0.z, x0.z) + sdot4(w0.w, x0.w)
+                     + sdot4(w1.x, x1.x) + sdot4(w1.y, x1.y) + sdot4(w1.z, x1.z) + sdot4(w1.w, x1.w);
+        const float wd = float(PF16(pc.WS).v[blk]);
+        const float part = float(dp) * wd * xd;
+        const float dot_val = subgroupClusteredAdd(part, 8u);
+        if (lane == 0u) {
+            float v = PF32(pc.BASE).v[row] + PF32(pc.BFOLD).v[row] + dot_val;
+            if (pc.softcap > 0.0) v = pc.softcap * tanh_safe(v / pc.softcap);
+            if (pc.inv_temp > 0.0) PF32(pc.LOGITS).v[row] = v;
+            if (v > best_v) { best_v = v; best_i = row; }
+        }
+    }
+
+    // Reduce across the 16 row-leaders (lane == 0)
+    if (lane == 0u) {
+        s_mv[r_in] = best_v;
+        s_mi[r_in] = best_i;
+    }
+    barrier();
+    if (tid == 0u) {
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint k = 0u; k < 16u; ++k) {
+            if (s_mv[k] > bv) { bv = s_mv[k]; bi = s_mi[k]; }
+        }
+        PF32(pc.WG_MAX_V).v[wg] = bv;
+        PU32(pc.WG_MAX_I).v[wg] = bi;
+    }
+}
+
+#elif PHASE == 1
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t WG_MAX_V;  // [256] f32
+    uint64_t WG_MAX_I;  // [256] uint32
+    uint64_t PREV;      // [1] uint32
+    uint64_t OUT_TOKS;  // [n_draft] uint32
+    uint64_t CAND_V;    // [1024] f32
+    uint64_t CAND_I;    // [1024] uint32
+    uint64_t CAND_CNT;  // [1] uint32
+    uint step;
+    float inv_temp;
+} pc;
+
+shared float smv[16];
+shared uint smi[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const float v = PF32(pc.WG_MAX_V).v[tid];
+    const uint id = PU32(pc.WG_MAX_I).v[tid];
+
+    const float sg_max = subgroupMax(v);
+    const uvec4 ballot = subgroupBallot(v == sg_max);
+    const uint win_lane = subgroupBallotFindLSB(ballot);
+    const uint sg_id = subgroupBroadcast(id, win_lane);
+    if (gl_SubgroupInvocationID == 0u) {
+        smv[gl_SubgroupID] = sg_max;
+        smi[gl_SubgroupID] = sg_id;
+    }
+    barrier();
+    if (tid == 0u) {
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+            if (smv[k] > bv) { bv = smv[k]; bi = smi[k]; }
+        }
+        if (pc.inv_temp <= 0.0) {
+            PU32(pc.PREV).v[0] = bi;
+            PU32(pc.OUT_TOKS).v[pc.step] = bi;
+        } else {
+            PF32(pc.CAND_V).v[0] = bv;
+            PU32(pc.CAND_I).v[0] = bi;
+            PCU32(pc.CAND_CNT).v[0] = 1u;
+        }
+    }
+}
+
+#elif PHASE == 2
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t LOGITS;
+    uint64_t CAND_V;
+    uint64_t CAND_I;
+    uint64_t CAND_CNT;
+    uint n_vocab;
+    float inv_temp;
+} pc;
+
+void main() {
+    const float gmax = PF32(pc.CAND_V).v[0];
+    const uint argmax_id = PU32(pc.CAND_I).v[0];
+    const float thresh = gmax - 10.0 / pc.inv_temp;
+    const uint stride = gl_NumWorkGroups.x * 256u;
+
+    for (uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x; row < pc.n_vocab; row += stride) {
+        if (row == argmax_id) continue;
+        const float v = PF32(pc.LOGITS).v[row];
+        if (v >= thresh) {
+            const uint slot = atomicAdd(PCU32(pc.CAND_CNT).v[0], 1u);
+            if (slot < 1024u) {
+                PF32(pc.CAND_V).v[slot] = v;
+                PU32(pc.CAND_I).v[slot] = row;
+            }
+        }
+    }
+}
+
+#elif PHASE == 3
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t CAND_V;
+    uint64_t CAND_I;
+    uint64_t CAND_CNT;
+    uint64_t PREV;
+    uint64_t OUT_TOKS;
+    uint64_t OUT_DRAWS; // per step: 130 uint32/f32 = [n_cand, pad, ids[64], probs[64]]
+    uint step;
+    float inv_temp;
+    float uniform_u;
+    uint pad0;
+} pc;
+
+shared float s_cv[1024];
+shared uint s_ci[1024];
+shared float s_top_v[64];
+shared uint s_top_i[64];
+shared float s_probs[64];
+shared float smv[16];
+shared uint smi[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint cnt = min(PCU32(pc.CAND_CNT).v[0], 1024u);
+    for (uint i = tid; i < 1024u; i += 256u) {
+        if (i < cnt) {
+            s_cv[i] = PF32(pc.CAND_V).v[i];
+            s_ci[i] = PU32(pc.CAND_I).v[i];
+        } else {
+            s_cv[i] = -1e30;
+            s_ci[i] = 0u;
+        }
+    }
+    barrier();
+
+    const uint K = min(cnt, 64u);
+    for (uint k = 0u; k < K; ++k) {
+        float lv = -1e30;
+        uint li = 0u;
+        for (uint i = tid; i < cnt; i += 256u) {
+            const float vv = s_cv[i];
+            if (vv > lv) { lv = vv; li = i; }
+        }
+        const float sg_max = subgroupMax(lv);
+        const uint win = subgroupBallotFindLSB(subgroupBallot(lv == sg_max));
+        const uint sg_idx = subgroupBroadcast(li, win);
+        if (gl_SubgroupInvocationID == 0u) {
+            smv[gl_SubgroupID] = sg_max;
+            smi[gl_SubgroupID] = sg_idx;
+        }
+        barrier();
+        if (tid == 0u) {
+            float bv = -1e30;
+            uint bidx = 0u;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                if (smv[s] > bv) { bv = smv[s]; bidx = smi[s]; }
+            }
+            s_top_v[k] = bv;
+            s_top_i[k] = s_ci[bidx];
+            s_cv[bidx] = -1e30;   // mark consumed
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const float mx = s_top_v[0];
+        float sum = 0.0;
+        for (uint k = 0u; k < K; ++k) {
+            const float w = exp((s_top_v[k] - mx) * pc.inv_temp);
+            s_probs[k] = w;
+            sum += w;
+        }
+        const float inv_sum = 1.0 / sum;
+        float cum = 0.0;
+        uint chosen = s_top_i[K - 1u];
+        bool picked = false;
+        const uint64_t db = pc.OUT_DRAWS + uint64_t(pc.step) * 130ul * 4ul;
+        PU32(db).v[0] = K;
+        PU32(db).v[1] = 0u;
+        for (uint k = 0u; k < K; ++k) {
+            const float p = s_probs[k] * inv_sum;
+            PU32(db).v[2u + k] = s_top_i[k];
+            PF32(db).v[2u + 64u + k] = p;
+            cum += p;
+            if (!picked && cum >= pc.uniform_u) {
+                chosen = s_top_i[k];
+                picked = true;
+            }
+        }
+        PU32(pc.PREV).v[0] = chosen;
+        PU32(pc.OUT_TOKS).v[pc.step] = chosen;
+    }
+}
+#endif

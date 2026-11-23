@@ -30,28 +30,37 @@ float raw_sum(uint t, uint c) {
 void main() {
     const uint cl = gl_LocalInvocationID.x & 31u, tg = gl_LocalInvocationID.x >> 5;
     const uint c = gl_WorkGroupID.x * 32u + cl;
+    const uint ty = gl_WorkGroupID.y;
     const bool ok = c < pc.M;
-    if (tg == 0u && ok) {
-        [[unroll]] for (uint i = 0; i < 3u; ++i) {
-            const int p = int(pc.pos0) - 3 + int(i);
-            s_hist[cl][i] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * pc.ring_stride + pc.chan_off + c] : 0.0;
+    if (ty == 0u) {
+        if (tg == 0u && ok) {
+            [[unroll]] for (uint i = 0; i < 3u; ++i) {
+                const int p = int(pc.pos0) - 3 + int(i);
+                s_hist[cl][i] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * pc.ring_stride + pc.chan_off + c] : 0.0;
+            }
+        }
+        barrier();
+    }
+    if (!ok) return;
+    const uint tile_t0 = ty * 32u, tile_t1 = min(pc.ntok, tile_t0 + 32u);
+    const uint t0 = tile_t0 + tg * 4u, t1 = min(tile_t1, t0 + 4u);
+    if (t0 < t1) {
+        const vec4 cw = PF32x4(pc.CW).v[c];
+        float x[4];   // raws of t-3 .. t
+        [[unroll]] for (uint k = 0; k < 3u; ++k) {
+            const int tt = int(t0) - 3 + int(k);
+            x[k] = tt >= 0 ? raw_sum(uint(tt), c) : s_hist[cl][uint(tt + 3)];
+        }
+        for (uint t = t0; t < t1; ++t) {
+            x[3] = raw_sum(t, c);
+            const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
+            PF32(pc.Y).v[t * pc.M + c] = (pc.RES != 0ul ? PF32(pc.RES).v[t * pc.M + c] : 0.0) + v;
+            x[0] = x[1]; x[1] = x[2]; x[2] = x[3];
         }
     }
-    barrier();
-    if (!ok) return;
-    const vec4 cw = PF32x4(pc.CW).v[c];
-    const uint per = (pc.ntok + 7u) / 8u, t0 = tg * per, t1 = min(pc.ntok, t0 + per);
-    if (t0 >= t1) return;
-    float x[4];   // raws of t-3 .. t
-    [[unroll]] for (uint k = 0; k < 3u; ++k) {
-        const int tt = int(t0) - 3 + int(k);
-        x[k] = tt >= 0 ? raw_sum(uint(tt), c) : s_hist[cl][uint(tt + 3)];
-    }
-    for (uint t = t0; t < t1; ++t) {
-        x[3] = raw_sum(t, c);
-        const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
-        PF32(pc.Y).v[t * pc.M + c] = (pc.RES != 0ul ? PF32(pc.RES).v[t * pc.M + c] : 0.0) + v;
-        if (t + 3u >= pc.ntok) PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * pc.ring_stride + pc.chan_off + c] = x[3];
-        x[0] = x[1]; x[1] = x[2]; x[2] = x[3];
+    // Only ty == 0 ever reads or writes RING (after s_hist barrier), so no cross-WG race
+    if (ty == 0u && tg == 0u) {
+        for (uint t = pc.ntok > 12u ? pc.ntok - 3u : 0u; t < pc.ntok; ++t)
+            PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * pc.ring_stride + pc.chan_off + c] = raw_sum(t, c);
     }
 }

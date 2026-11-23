@@ -1,0 +1,147 @@
+#version 460
+// DSpark elementwise utilities:
+//   OP == 0: optional residual add (X[t] += ADD[t]) + RMSNorm(X[t], NW) -> optional O (f32) + OQ (q8_1, K=2304).
+//            grid: (ntok, 1), local_size = 576, subgroup = 16.
+//   OP == 1: SwiGLU silu(gate) * up -> OQ (q8_1, K=9216).
+//            grid: (36, ntok), local_size = 256, subgroup = 32.
+//   OP == 2: Quantize F32 transposed chunk SRC[c * n_vocab + row] (64 cols) -> Q8_0 (Wq, Ws) for W_fold [n_vocab, 256].
+//            grid: ((n_vocab + 3) / 4, 1), local_size = 256, subgroup = 32.
+#include "common.glsl"
+
+#if OP == 0
+layout(local_size_x = 576) in;
+
+layout(push_constant) uniform PC {
+    uint64_t X;       // [ntok][2304] f32 (updated in-place if ADD != 0)
+    uint64_t ADD;     // [ntok][2304] f32, or 0
+    uint64_t NW;      // [2304] f32
+    uint64_t O;       // [ntok][2304] f32, or 0
+    uint64_t OQ;      // [ntok] q8_1 blobs (stride 3456 B), or 0
+    uint x_off;       // starting token offset in X / ADD (e.g. 1 for final norm slots 1..n_draft)
+    uint pad0;
+} pc;
+
+shared float red[36];
+shared float s_inv;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint st = pc.x_off + t;
+
+    vec4 x = PF32x4(pc.X).v[st * 576u + tid];
+    if (pc.ADD != 0ul) {
+        x += PF32x4(pc.ADD).v[st * 576u + tid];
+        PF32x4(pc.X).v[st * 576u + tid] = x;
+    }
+
+    const float ss = subgroupAdd(dot(x, x));
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += red[i];
+        s_inv = inversesqrt(tot / 2304.0 + 1e-6);
+    }
+    barrier();
+
+    x *= s_inv * PF32x4(pc.NW).v[tid];
+    if (pc.O != 0ul) PF32x4(pc.O).v[t * 576u + tid] = x;
+    if (pc.OQ != 0ul) {
+        const vec4 av = abs(x);
+        const float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), 8u);
+        const float d = amax / 127.0;
+        const float id = d > 0.0 ? 1.0 / d : 0.0;
+        const ivec4 qi = ivec4(round(x * id));
+        const uint64_t ob = pc.OQ + uint64_t(t) * 3456ul;
+        PU32(ob).v[tid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8)
+                        | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
+        const int s16 = subgroupClusteredAdd(qi.x + qi.y + qi.z + qi.w, 4u);
+        if ((tid & 3u) == 0u) PF32x2(ob + 2304ul).v[tid >> 2] = vec2(d, d * float(s16));
+    }
+}
+
+#elif OP == 1
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t GU;      // [ntok][18432] f32 (gate [0..9215], up [9216..18431])
+    uint64_t OQ;      // [ntok] q8_1 blobs for K=9216 (stride 13824 B)
+} pc;
+
+shared int sqi[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x * 256u + tid;
+    const uint t = gl_WorkGroupID.y;
+
+    const float g = PF32(pc.GU).v[t * 18432u + col];
+    const float u = PF32(pc.GU).v[t * 18432u + 9216u + col];
+    const float val = (g / (1.0 + exp(-g))) * u;
+
+    const float amax = subgroupMax(abs(val));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const int qi = int(round(val * id));
+    sqi[tid] = qi;
+    const int s16 = subgroupClusteredAdd(qi, 16u);
+    barrier();
+
+    const uint64_t ob = pc.OQ + uint64_t(t) * 13824ul;
+    if ((tid & 3u) == 0u) {
+        const uint w = uint(sqi[tid + 0u] & 0xFF)
+                     | (uint(sqi[tid + 1u] & 0xFF) << 8)
+                     | (uint(sqi[tid + 2u] & 0xFF) << 16)
+                     | (uint(sqi[tid + 3u] & 0xFF) << 24);
+        PU32(ob).v[col >> 2] = w;
+    }
+    if ((tid & 15u) == 0u) {
+        PF32x2(ob + 9216ul).v[col >> 4] = vec2(d, d * float(s16));
+    }
+}
+
+#elif OP == 2
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t SRC;     // [64][n_vocab] f32 (column-major from mm_dense)
+    uint64_t WQ;      // [n_vocab][8][32] int8
+    uint64_t WS;      // [n_vocab][8] f16
+    uint n_vocab;
+    uint blk_off;     // starting Q8_0 block index in [0, 2, 4, 6]
+} pc;
+
+shared int sqi[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r_local = tid >> 6;         // 0..3 (4 rows per WG)
+    const uint c_local = tid & 63u;        // 0..63 (2 Q8_0 blocks per row)
+    const uint row = gl_WorkGroupID.x * 4u + r_local;
+    const uint lane = gl_SubgroupInvocationID; // 0..31
+
+    float val = 0.0;
+    if (row < pc.n_vocab) {
+        val = PF32(pc.SRC + uint64_t(c_local) * uint64_t(pc.n_vocab) * 4ul).v[row];
+    }
+
+    const float amax = subgroupMax(abs(val));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const int qi = int(round(val * id));
+    sqi[tid] = qi;
+    barrier();
+
+    if (row >= pc.n_vocab) return;
+    const uint blk = row * 8u + pc.blk_off + (c_local >> 5);
+    if (lane == 0u) PF16(pc.WS).v[blk] = float16_t(d);
+    if ((lane & 3u) == 0u) {
+        const uint w = uint(sqi[tid + 0u] & 0xFF)
+                     | (uint(sqi[tid + 1u] & 0xFF) << 8)
+                     | (uint(sqi[tid + 2u] & 0xFF) << 16)
+                     | (uint(sqi[tid + 3u] & 0xFF) << 24);
+        PU32(pc.WQ).v[blk * 8u + (lane >> 2)] = w;
+    }
+}
+#endif

@@ -24,7 +24,7 @@ layout(push_constant) uniform PC {
     uint invc_ts, ntok, pad1, pad2;
 } pc;
 
-shared float red[TT][2];
+shared float red[TT][4];
 shared float s_g[TT][64];
 
 void main() {
@@ -58,7 +58,11 @@ void main() {
         if (gl_SubgroupInvocationID == 0u) red[tt][gl_SubgroupID] = v;
     }
     barrier();
-    if (tid < nt) PF32(pc.G).v[((t0 + tid) * 4u + c) * rank + r] = red[tid][0] + red[tid][1];
+    if (tid < nt) {
+        float s = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; ++i) s += red[tid][i];
+        PF32(pc.G).v[((t0 + tid) * 4u + c) * rank + r] = s;
+    }
 #else
     for (uint i = tid; i < nt * 64u; i += 256u) s_g[i / 64u][i % 64u] = PF32(pc.G).v[((t0 + i / 64u) * 4u + c) * rank + i % 64u];
     barrier();

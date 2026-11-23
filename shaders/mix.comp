@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
     uint s_stride, o_stride, o_qstride, pad0;
 } pc;
 
-shared float red[18][24];
+shared float red[36][24];
 shared float s_val[24];
 
 void wg_sum(inout float v[24], const uint cnt) {

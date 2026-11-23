@@ -1,0 +1,131 @@
+#version 460
+// DSpark recurrent Markov head (RNNHead, rank R=256, hidden E=2304):
+//   PHASE == 0: static_ctx[i][row] = BIAS[row] + W_rnn[row, 512:5120] . [hidden[i], f_rnn]
+//               grid: (768, n_draft), local_size = 256, subgroup = 16.
+//   PHASE == 1: single RNN step `step`:
+//               reads prev_tok = PREV[0], w1_prev = markov_w1[prev_tok] (BF16),
+//               raw[0..767] = static_ctx[step] + W_rnn[:, 0:512] . [state, w1_prev],
+//               state = sigmoid(raw[0..255]) * state + (1 - sigmoid) * tanh(raw[256..511]),
+//               latent = tanh(raw[512..767]), quantize latent -> LATENT_Q8 (384 bytes).
+//               grid: (1, 1), local_size = 256, subgroup = 32.
+#include "common.glsl"
+
+#if PHASE == 0
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t WRNN;      // [768][5120] f16
+    uint64_t BIAS;      // [768] f32
+    uint64_t HID;       // [n_draft][2304] f32 (final normed draft hidden for slots 1..n_draft)
+    uint64_t FRNN;      // [frnn_ring][2304] f32
+    uint64_t STATIC;    // [n_draft][768] f32
+    uint frnn_slot;     // (pos0 - 1) % frnn_ring
+    uint pad0;
+} pc;
+
+shared float red[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;   // 0..767
+    const uint i = gl_WorkGroupID.y;     // 0..n_draft-1
+
+    const uint64_t wbase = pc.WRNN + uint64_t(row * 5120u + 512u) * 2ul;
+    const uint64_t hbase = pc.HID + uint64_t(i * 2304u) * 4ul;
+    const uint64_t fbase = pc.FRNN + uint64_t(pc.frnn_slot * 2304u) * 4ul;
+
+    float sum = 0.0;
+    // hidden[i] (2304 elements): 9 elements per thread
+    for (uint k = tid; k < 2304u; k += 256u) {
+        sum += float(PF16(wbase).v[k]) * PF32(hbase).v[k];
+    }
+    // f_rnn (2304 elements): 9 elements per thread
+    for (uint k = tid; k < 2304u; k += 256u) {
+        sum += float(PF16(wbase).v[2304u + k]) * PF32(fbase).v[k];
+    }
+
+    const float s = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0u) {
+        float tot = PF32(pc.BIAS).v[row];
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) tot += red[g];
+        PF32(pc.STATIC).v[i * 768u + row] = tot;
+    }
+}
+
+#elif PHASE == 1
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t WRNN;      // [768][5120] f16
+    uint64_t W1;        // [n_vocab][256] bf16 (uint16)
+    uint64_t STATIC;    // [n_draft][768] f32
+    uint64_t STATE;     // [256] f32 (recurrent state)
+    uint64_t PREV;      // [1] uint32 (previous token id)
+    uint64_t LATENT_Q8; // [384 B] q8_1 blob for K=256
+    uint step;          // 0..n_draft-1 (step == 0 starts with state = 0)
+    uint pad0;
+} pc;
+
+shared float s_in[512];
+shared int sqi[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint prev_tok = PU32(pc.PREV).v[0];
+
+    const float old_state = (pc.step == 0u) ? 0.0 : PF32(pc.STATE).v[tid];
+    const uint16_t b16 = PU16(pc.W1 + uint64_t(prev_tok) * 512ul).v[tid];
+    const float w1_val = uintBitsToFloat(uint(b16) << 16);
+
+    s_in[tid] = old_state;
+    s_in[256u + tid] = w1_val;
+    barrier();
+
+    const uint64_t w0 = pc.WRNN + uint64_t((0u + tid) * 5120u) * 2ul;
+    const uint64_t w1 = pc.WRNN + uint64_t((256u + tid) * 5120u) * 2ul;
+    const uint64_t w2 = pc.WRNN + uint64_t((512u + tid) * 5120u) * 2ul;
+
+    float rg = PF32(pc.STATIC).v[pc.step * 768u + tid];
+    float rc = PF32(pc.STATIC).v[pc.step * 768u + 256u + tid];
+    float ro = PF32(pc.STATIC).v[pc.step * 768u + 512u + tid];
+
+    for (uint k = 0u; k < 512u; k += 4u) {
+        const float x0 = s_in[k + 0u], x1 = s_in[k + 1u], x2 = s_in[k + 2u], x3 = s_in[k + 3u];
+        rg += float(PF16(w0).v[k + 0u]) * x0 + float(PF16(w0).v[k + 1u]) * x1
+            + float(PF16(w0).v[k + 2u]) * x2 + float(PF16(w0).v[k + 3u]) * x3;
+        rc += float(PF16(w1).v[k + 0u]) * x0 + float(PF16(w1).v[k + 1u]) * x1
+            + float(PF16(w1).v[k + 2u]) * x2 + float(PF16(w1).v[k + 3u]) * x3;
+        ro += float(PF16(w2).v[k + 0u]) * x0 + float(PF16(w2).v[k + 1u]) * x1
+            + float(PF16(w2).v[k + 2u]) * x2 + float(PF16(w2).v[k + 3u]) * x3;
+    }
+
+    const float gate = sigmoidf(rg);
+    const float cand = tanh_safe(rc);
+    const float new_state = gate * old_state + (1.0 - gate) * cand;
+    const float latent = tanh_safe(ro);
+
+    PF32(pc.STATE).v[tid] = new_state;
+
+    // Quantize latent[0..255] to q8_1 blob (subgroup_size = 32 -> 8 blocks of 32)
+    const float amax = subgroupMax(abs(latent));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const int qi = int(round(latent * id));
+    sqi[tid] = qi;
+    const int s16 = subgroupClusteredAdd(qi, 16u);
+    barrier();
+
+    if ((tid & 3u) == 0u) {
+        const uint w = uint(sqi[tid + 0u] & 0xFF)
+                     | (uint(sqi[tid + 1u] & 0xFF) << 8)
+                     | (uint(sqi[tid + 2u] & 0xFF) << 16)
+                     | (uint(sqi[tid + 3u] & 0xFF) << 24);
+        PU32(pc.LATENT_Q8).v[tid >> 2] = w;
+    }
+    if ((tid & 15u) == 0u) {
+        PF32x2(pc.LATENT_Q8 + 256ul).v[tid >> 4] = vec2(d, d * float(s16));
+    }
+}
+#endif

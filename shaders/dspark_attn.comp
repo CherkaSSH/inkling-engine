@@ -1,0 +1,136 @@
+#version 460
+// DSpark bidirectional block attention over context KV [lo, pos0) + block KV [0..B-1] (B = 8).
+// Reads context KV ONCE for all 8 block queries!
+// Workgroup: 384 threads = 24 subgroups of 16. Subgroup sg = q*3 + h owns query token q (0..7), GQA head h (0..2).
+// grid: (8 kv_heads, nsplit, 1).
+// Writes unnormalized partials (m, l, o[128]) at PART[((q * 24 + 3*g + h) * nsplit + y) * 130].
+#include "common.glsl"
+
+layout(local_size_x = 384) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV;     // [8][5120] f32: Q at 0, K at 3072, V at 4096
+    uint64_t KC;      // [cells][8][128] f16
+    uint64_t VC;      // [cells][8][128] f16
+    uint64_t PART;    // [8 * 24 * nsplit * 130] f32
+    uint pos0;        // number of committed context tokens before the block
+    uint cells;       // KV cache capacity (swa_cells or n_ctx)
+    uint window;      // 0 = full, >0 = sliding window before pos0 (1024)
+    uint nsplit;
+    float scale;      // 1 / sqrt(128)
+    uint pad0;
+} pc;
+
+#define KTILE 16u
+shared float s_k[KTILE][128];
+shared float s_v[KTILE][128];
+
+void main() {
+    const uint g = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;             // 0..23
+    const uint q = sg / 3u;                    // 0..7 (query token in block)
+    const uint h = sg - q * 3u;                // 0..2 (GQA head within KV group g)
+    const uint lane = gl_SubgroupInvocationID; // 0..15 (owns dims lane*8 .. lane*8+7)
+    const uint d0 = lane * 8u;
+
+    // Load 1 query head for token q into registers (8 floats/lane)
+    float qr[8];
+    {
+        const uint qoff = q * 5120u + (3u * g + h) * 128u + d0;
+        const vec4 q0 = PF32x4(pc.QKV).v[qoff >> 2];
+        const vec4 q1 = PF32x4(pc.QKV).v[(qoff >> 2) + 1u];
+        qr[0] = q0.x; qr[1] = q0.y; qr[2] = q0.z; qr[3] = q0.w;
+        qr[4] = q1.x; qr[5] = q1.y; qr[6] = q1.z; qr[7] = q1.w;
+    }
+
+    float m = -1e30;
+    float l = 0.0;
+    float o[8];
+    [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = 0.0;
+
+    // Context positions [lo, pos0) split across nsplit workgroups
+    const uint lo = (pc.window != 0u && pc.pos0 > pc.window) ? (pc.pos0 - pc.window) : 0u;
+    const uint nctx = pc.pos0 - lo;
+    const uint chunk = (nctx + pc.nsplit - 1u) / pc.nsplit;
+    const uint beg = lo + y * chunk;
+    const uint end = min(beg + chunk, pc.pos0);
+
+    // Process context KV in tiles of 16 keys
+    for (uint base = beg; base < end; base += KTILE) {
+        const uint nt = min(KTILE, end - base);
+        // First 256 threads cooperatively load nt x 128 f16 -> s_k, s_v (1 chunk of 8 floats per thread)
+        if (tid < nt * 16u) {
+            const uint j = tid >> 4;
+            const uint c8 = tid & 15u;
+            const uint cell = (base + j) % pc.cells;
+            const uint64_t row_off = uint64_t((cell * 8u + g) * 128u + c8 * 8u) * 2ul;
+            const uvec4 kv = PU32x4(pc.KC + row_off).v[0];
+            const uvec4 vv = PU32x4(pc.VC + row_off).v[0];
+            const vec2 k0 = unpackHalf2x16(kv.x), k1 = unpackHalf2x16(kv.y), k2 = unpackHalf2x16(kv.z), k3 = unpackHalf2x16(kv.w);
+            const vec2 v0 = unpackHalf2x16(vv.x), v1 = unpackHalf2x16(vv.y), v2 = unpackHalf2x16(vv.z), v3 = unpackHalf2x16(vv.w);
+            const uint sd0 = c8 * 8u;
+            s_k[j][sd0 + 0u] = k0.x; s_k[j][sd0 + 1u] = k0.y; s_k[j][sd0 + 2u] = k1.x; s_k[j][sd0 + 3u] = k1.y;
+            s_k[j][sd0 + 4u] = k2.x; s_k[j][sd0 + 5u] = k2.y; s_k[j][sd0 + 6u] = k3.x; s_k[j][sd0 + 7u] = k3.y;
+            s_v[j][sd0 + 0u] = v0.x; s_v[j][sd0 + 1u] = v0.y; s_v[j][sd0 + 2u] = v1.x; s_v[j][sd0 + 3u] = v1.y;
+            s_v[j][sd0 + 4u] = v2.x; s_v[j][sd0 + 5u] = v2.y; s_v[j][sd0 + 6u] = v3.x; s_v[j][sd0 + 7u] = v3.y;
+        }
+        barrier();
+
+        for (uint j = 0u; j < nt; ++j) {
+            float dot_p = 0.0;
+            [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[j][d0 + d];
+            const float sc = subgroupAdd(dot_p) * pc.scale;
+            const float mn = max(m, sc);
+            const float alpha = exp(m - mn);
+            const float w = exp(sc - mn);
+            l = l * alpha + w;
+            [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = o[d] * alpha + w * s_v[j][d0 + d];
+            m = mn;
+        }
+        barrier();
+    }
+
+    // Last split also attends bidirectionally to all 8 block tokens (from QKV)
+    if (y == pc.nsplit - 1u) {
+        if (tid < 128u) {
+            const uint j = tid >> 4;     // 0..7 (block token)
+            const uint c8 = tid & 15u;   // 0..15 (8-float chunk)
+            const uint koff = j * 5120u + 3072u + g * 128u + c8 * 8u;
+            const uint voff = j * 5120u + 4096u + g * 128u + c8 * 8u;
+            const vec4 k0 = PF32x4(pc.QKV).v[koff >> 2];
+            const vec4 k1 = PF32x4(pc.QKV).v[(koff >> 2) + 1u];
+            const vec4 v0 = PF32x4(pc.QKV).v[voff >> 2];
+            const vec4 v1 = PF32x4(pc.QKV).v[(voff >> 2) + 1u];
+            const uint sd0 = c8 * 8u;
+            s_k[j][sd0 + 0u] = k0.x; s_k[j][sd0 + 1u] = k0.y; s_k[j][sd0 + 2u] = k0.z; s_k[j][sd0 + 3u] = k0.w;
+            s_k[j][sd0 + 4u] = k1.x; s_k[j][sd0 + 5u] = k1.y; s_k[j][sd0 + 6u] = k1.z; s_k[j][sd0 + 7u] = k1.w;
+            s_v[j][sd0 + 0u] = v0.x; s_v[j][sd0 + 1u] = v0.y; s_v[j][sd0 + 2u] = v0.z; s_v[j][sd0 + 3u] = v0.w;
+            s_v[j][sd0 + 4u] = v1.x; s_v[j][sd0 + 5u] = v1.y; s_v[j][sd0 + 6u] = v1.z; s_v[j][sd0 + 7u] = v1.w;
+        }
+        barrier();
+
+        for (uint bj = 0u; bj < 8u; ++bj) {
+            float dot_p = 0.0;
+            [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[bj][d0 + d];
+            const float sc = subgroupAdd(dot_p) * pc.scale;
+            const float mn = max(m, sc);
+            const float alpha = exp(m - mn);
+            const float w = exp(sc - mn);
+            l = l * alpha + w;
+            [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = o[d] * alpha + w * s_v[bj][d0 + d];
+            m = mn;
+        }
+    }
+
+    // Store partials
+    const uint pbase = ((q * 24u + 3u * g + h) * pc.nsplit + y) * 130u;
+    if (lane == 0u) {
+        PF32(pc.PART).v[pbase + 0u] = m;
+        PF32(pc.PART).v[pbase + 1u] = l;
+    }
+    [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+        PF32(pc.PART).v[pbase + 2u + d0 + d] = o[d];
+    }
+}

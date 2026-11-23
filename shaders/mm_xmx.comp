@@ -4,11 +4,10 @@
 // Weight tiles are dequantized to f16 in shared memory; activation blocks are loaded by the cooperative
 // matrix loads straight from memory (every subgroup reads the same blocks, so they come from cache).
 // 8x8x16 f16 cooperative matrices accumulate in f32.
-//   tile: BM = 64 rows x BN = 32 tokens, K in steps of BK = 128 (a whole number of units for every type);
-//         measured best of 16..128 x 32..64 x 128..256 on the Arc 140T
-//   workgroup: 8 subgroups of 16; subgroup s owns rows 8s..8s+7 x all 4 token blocks
-//   grid: (token tiles, row tiles); token tiles vary fastest so a weight tile's readers run together
-// Token columns past ntok read stale activation rows (inside the MAX_T buffer); their results are dropped.
+//   tile: BM = 64 rows x BN = 64 tokens, K in steps of BK = 64 (128 for Q6_K whose units span 128);
+//         activations staged in SLM (64x64) so all coopMatLoad hit SLM and each loaded block feeds multiple DPAS.
+//   workgroup: 8 subgroups of 16 arranged 4(M) x 2(N); each subgroup owns 16 rows x 32 tokens (acc[2][4], 64 GRFs).
+//   grid: (token tiles, row tiles); token tiles vary fastest so a weight tile's readers run together.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
@@ -17,8 +16,7 @@
 #define XM(t, g) vec2(0.0)
 #include "quantq.glsl"
 
-// 8 subgroups of 16 (subgroup size 8 measured the same: Mesa lowers the coopmat loads to scalar loads either way)
-#define NTH 128u
+#define NTH 256u
 layout(local_size_x = NTH) in;
 
 layout(push_constant) uniform PC {
@@ -28,54 +26,92 @@ layout(push_constant) uniform PC {
 } pc;
 
 #define BM 64u
-#define BN 32u
+#define BN 64u
+#ifdef TYPE_Q6_K
 #define BK 128u
-// f16 weight tile packed 8 halves per uvec4; rows padded by one uvec4 so coopmat row loads spread over
-// banks. After the K loop it holds the f32 result tile, row-major [row][token].
-#define TSTR (BK / 8u + 1u)
-shared uvec4 s_a[BM * TSTR];
+#else
+#define BK 64u
+#endif
+#define BK_B 64u
+#define STR_A (BK / 2u + 4u)
+#define STR_B (BK_B / 2u + 4u)
+shared uint s_a[BM * STR_A];
+shared uint s_b[BN * STR_B];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    const uint sg_m = sg >> 2, sg_n = sg & 3u;   // 4 along M (16 rows each) x 4 along N (16 cols each)
     const uint c0 = gl_WorkGroupID.x * BN, r0 = pc.r_begin + gl_WorkGroupID.y * BM;
     const uint ncol = min(BN, pc.ntok - c0);
     const uint units_per_chunk = BK / UNIT;
-    PF16 X = PF16(pc.X);
+    const uint xstride8 = pc.xstride >> 3;
 
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[4];
-    [[unroll]] for (uint j = 0; j < 4u; ++j) acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0; i < 2u; ++i)
+        [[unroll]] for (uint j = 0; j < 2u; ++j)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
     for (uint k0 = 0; k0 < pc.K; k0 += BK) {
-        // weights: BM rows x units_per_chunk units, dequantized to f16 (prefetching the next chunk's units
-        // into registers measured slower: register pressure)
         const uint u0 = k0 / UNIT;
         [[dont_unroll]] for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
             const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
             const WU w = wload(row_base(pc.Wq, pc.Ws, pc.Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
             [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
-                const uint base = i * TSTR + (wpos(u, r) - k0) / 8u;
-                [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) s_a[base + c] = wexp(w, r, c);
+                const uint base = i * STR_A + ((wpos(u, r) - k0) >> 1);
+                [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) {
+                    const uvec4 pk = wexp(w, r, c);
+                    s_a[base + 4u * c]      = pk.x;
+                    s_a[base + 4u * c + 1u] = pk.y;
+                    s_a[base + 4u * c + 2u] = pk.z;
+                    s_a[base + 4u * c + 3u] = pk.w;
+                }
             }
         }
-        barrier();
-        [[dont_unroll]] for (uint kk = 0; kk < BK / 16u; ++kk) {
-            coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
-            coopMatLoad(a, s_a, (8u * sg) * TSTR + 2u * kk, TSTR, gl_CooperativeMatrixLayoutRowMajor);
-            [[unroll]] for (uint j = 0; j < 4u; ++j) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
-                coopMatLoad(b, X.v, (c0 + 8u * j) * pc.xstride + k0 + 16u * kk, pc.xstride, gl_CooperativeMatrixLayoutColumnMajor);
-                acc[j] = coopMatMulAdd(a, b, acc[j]);
+        [[unroll]] for (uint kh = 0; kh < BK; kh += BK_B) {
+            const uint k8_base = (k0 + kh) >> 3;
+            [[dont_unroll]] for (uint s = 0; s < 2u; ++s) {
+                const uint idx = s * NTH + tid;
+                const uint col = idx >> 3, k8 = idx & 7u;
+                const uint tok = min(c0 + col, pc.ntok - 1u);
+                const uvec4 xv = PU32x4(pc.X).v[tok * xstride8 + k8_base + k8];
+                const uint bo = col * STR_B + 4u * k8;
+                s_b[bo] = xv.x; s_b[bo + 1u] = xv.y; s_b[bo + 2u] = xv.z; s_b[bo + 3u] = xv.w;
             }
+            barrier();
+            [[dont_unroll]] for (uint kk = 0; kk < BK_B / 16u; ++kk) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a0, a1;
+                const uint a_off = (kh >> 1) + 8u * kk;
+                coopMatLoad(a0, s_a, (16u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, s_a, (16u * sg_m + 8u) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0; j < 2u; ++j) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+                    coopMatLoad(b, s_b, (16u * sg_n + 8u * j) * STR_B + 8u * kk, STR_B, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[0][j] = coopMatMulAdd(a0, b, acc[0][j]);
+                    acc[1][j] = coopMatMulAdd(a1, b, acc[1][j]);
+                }
+            }
+            barrier();
         }
-        barrier();
     }
-    // result tile through shared memory (in uvec4 units: row stride BN / 4)
-    [[unroll]] for (uint j = 0; j < 4u; ++j)
-        coopMatStore(acc[j], s_a, (8u * sg) * (BN / 4u) + 2u * j, BN / 4u, gl_CooperativeMatrixLayoutRowMajor);
+    if (sg_n < 2u) {
+        [[unroll]] for (uint j = 0; j < 2u; ++j) {
+            coopMatStore(acc[0][j], s_a, (16u * sg_m) * 32u + 16u * sg_n + 8u * j, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[1][j], s_a, (16u * sg_m + 8u) * 32u + 16u * sg_n + 8u * j, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    } else {
+        [[unroll]] for (uint j = 0; j < 2u; ++j) {
+            coopMatStore(acc[0][j], s_b, (16u * sg_m) * 32u + 16u * (sg_n - 2u) + 8u * j, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[1][j], s_b, (16u * sg_m + 8u) * 32u + 16u * (sg_n - 2u) + 8u * j, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
     barrier();
-    for (uint idx = tid; idx < BM * BN; idx += NTH) {
-        const uint i = idx % BM, j = idx / BM;   // consecutive threads write consecutive rows of one token
-        if (j < ncol && r0 + i < pc.M)
-            PF32(pc.Y).v[(c0 + j) * pc.ystride + pc.yoff + r0 + i] = uintBitsToFloat(s_a[(i * BN + j) / 4u][j % 4u]);
+    [[dont_unroll]] for (uint idx = tid; idx < BM * 32u; idx += NTH) {
+        const uint i = idx & 63u, j = idx >> 6;
+        if (r0 + i < pc.M) {
+            if (j < ncol)
+                PF32(pc.Y).v[(c0 + j) * pc.ystride + pc.yoff + r0 + i] = uintBitsToFloat(s_a[i * 32u + j]);
+            if (j + 32u < ncol)
+                PF32(pc.Y).v[(c0 + j + 32u) * pc.ystride + pc.yoff + r0 + i] = uintBitsToFloat(s_b[i * 32u + j]);
+        }
     }
 }
