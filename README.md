@@ -7,7 +7,7 @@ Everything runs on the iGPU through Vulkan compute; the CPU only tokenizes, look
 ## Build and run
 
 ```sh
-nix-shell                      # shaderc, vulkan headers/loader, cmake, ninja
+nix-shell                      # shaderc, vulkan headers/loader, cpp-httplib, nlohmann_json, cmake, ninja
 cmake -B build -G Ninja && ninja -C build
 ./build/inkling -p "Explain the Monty Hall problem."            # chat-formatted prompt, streams the reply
 ./build/inkling -i                                               # interactive chat
@@ -24,6 +24,30 @@ template), `--raw` (prompt fed verbatim, special tokens parsed), `--ubatch N` (p
 Supported weight types: Q4_K, Q6_K, Q8_0, Q5_0, Q2_0, IQ1_S (+ f32/f16 small tensors). Tested files:
 `lmstudio-community/Inkling-2-Mini-Q4_K_M.gguf` (16.0 GiB on GPU) and `AtomicChat/Inkling-2-Mini-AD-IQ1_S.gguf`
 (6.2 GiB on GPU).
+
+### OpenAI-compatible server
+
+```sh
+./build/inkling --serve 127.0.0.1:8080              # add --cache-slots 2 to keep one more prompt checkpoint
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low","stream":true}'
+```
+
+- Endpoints: `POST /v1/chat/completions`, `POST /v1/completions` (raw prompt, control tokens parsed),
+  `GET /v1/models`, `GET /health`, `POST /apply-template` (rendered prompt, as llama.cpp).
+- Chat requests are rendered exactly like the GGUF chat template (`src/chat.cpp`; `tools/template_parity.py` checks
+  it against jinja2). Supported: `stream` (+ `stream_options.include_usage`), `max_tokens` /
+  `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `reasoning_effort` (a level
+  name or 0..0.99), `tools` / `tool_calls` / `tool` messages. The reply's thinking is returned as
+  `reasoning_content`; tool calls as `tool_calls` with `finish_reason: "tool_calls"`. Not supported: `n > 1`,
+  logprobs, images.
+- **Prompt caching.** One request runs at a time. A request reuses the longest prefix of the previous one that
+  can be restored: an extension of the previous conversation (send `reasoning_content` back and the whole
+  previous reply is reused), a short rollback into the generated tail, or a checkpoint saved at the end of each
+  prompt (a follow-up turn without the reasoning, an edited or regenerated last message). A checkpoint holds
+  the state later positions overwrite: the conv rings and the sliding-window KV, ~200 MiB with f16 KV.
+  `usage.prompt_tokens_details.cached_tokens` reports the reuse. Measured on AD-IQ1_S: a 3.8K-token prompt takes
+  47 s cold and 3.2 s for the follow-up turn.
 
 ## Design
 

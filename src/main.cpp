@@ -1,6 +1,8 @@
 // inkling: Inkling 2 Mini inference on the Intel Arc iGPU (Vulkan).
+#include "chat.h"
 #include "engine.h"
 #include "sampler.h"
+#include "server.h"
 #include "tokenizer.h"
 #include "util.h"
 
@@ -32,6 +34,10 @@ static void usage() {
             "  --kbench        isolated kernel launch-shape sweep (development)\n"
             "  --ubatch N      prompt tokens per forward pass (1..128, default 128)\n"
             "  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n"
+            "  --serve [HOST:]PORT  OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)\n"
+            "                  with prompt caching; -n sets the default max_tokens (default: rest of the context)\n"
+            "  --cache-slots N prompt-cache checkpoints kept by the server (default 1; each holds the conv rings and\n"
+            "                  the sliding-window KV, ~210 MiB with f16 KV, ~65 MiB with tq4)\n"
             "  -v              verbose\n",
             k_default_model);
 }
@@ -41,19 +47,14 @@ static std::string expand(std::string p) {
     return p;
 }
 
-static std::string effort_str(float e) {
-    if (e == 0.0f) return "0";
-    char b[32];
-    snprintf(b, sizeof b, "%g", e);
-    return b;
-}
-
 int main(int argc, char ** argv) {
-    std::string model_path = k_default_model, prompt, logits_path;
+    std::string model_path = k_default_model, prompt, logits_path, serve;
     int n_new = 512, n_ctx = 16384, pp = 512, tg = 128, ubatch = engine::MAX_T;
+    bool n_new_set = false;
+    int cache_slots = 1;
     kv_type kv = kv_type::f16;
     bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false;
-    float effort = 0.9f;
+    double effort = 0.9;
     sampler_params sp;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -62,14 +63,14 @@ int main(int argc, char ** argv) {
         else if (a == "-p") prompt = next();
         else if (a == "-f") { FILE * f = fopen(next().c_str(), "rb"); if (!f) die("cannot open prompt file"); char buf[4096]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) prompt.append(buf, r); fclose(f); }
         else if (a == "-i") interactive = true;
-        else if (a == "-n") n_new = std::stoi(next());
+        else if (a == "-n") { n_new = std::stoi(next()); n_new_set = true; }
         else if (a == "-c") n_ctx = std::stoi(next());
         else if (a == "--temp") sp.temp = std::stof(next());
         else if (a == "--top-k") sp.top_k = std::stoi(next());
         else if (a == "--top-p") sp.top_p = std::stof(next());
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = std::stoull(next());
-        else if (a == "--effort") effort = std::stof(next());
+        else if (a == "--effort") effort = std::stod(next());
         else if (a == "--raw") raw = true;
         else if (a == "--bench") bench = true;
         else if (a == "--pp") pp = std::stoi(next());
@@ -86,6 +87,8 @@ int main(int argc, char ** argv) {
             else if (k == "tq3") kv = kv_type::tq3;
             else die("--kv must be f16, tq4 or tq3");
         }
+        else if (a == "--serve") serve = next();
+        else if (a == "--cache-slots") cache_slots = std::stoi(next());
         else if (a == "-v") verbose = true;
         else { usage(); return 1; }
     }
@@ -93,7 +96,7 @@ int main(int argc, char ** argv) {
 
     auto format_user = [&](const std::string & msg, bool first) {
         std::string s;
-        if (first) s += "<|message_system|><|content_text|>Thinking effort level: " + effort_str(effort) + "<|end_message|>";
+        if (first) s += "<|message_system|><|content_text|>Thinking effort level: " + effort_text(effort) + "<|end_message|>";
         s += "<|message_user|><|content_text|>" + msg + "<|end_message|>";
         return s;
     };
@@ -116,6 +119,21 @@ int main(int argc, char ** argv) {
     engine E(M, vk, bench ? std::max(n_ctx, pp + tg + 16) : n_ctx, kv, true);
     if (ubatch < 1 || ubatch > engine::MAX_T) die("--ubatch must be 1..%d", engine::MAX_T);
     E.ubatch = ubatch;
+
+    if (!serve.empty()) {
+        server_options so;
+        const auto colon = serve.rfind(':');
+        if (colon != std::string::npos) so.host = serve.substr(0, colon);
+        so.port = std::stoi(serve.substr(colon == std::string::npos ? 0 : colon + 1));
+        const auto slash = model_path.rfind('/');
+        so.model_id = model_path.substr(slash == std::string::npos ? 0 : slash + 1);
+        if (so.model_id.size() > 5 && so.model_id.ends_with(".gguf")) so.model_id.resize(so.model_id.size() - 5);
+        so.effort = effort;
+        so.sp = sp;
+        so.max_tokens = n_new_set ? n_new : 0;
+        so.cache_slots = std::max(0, cache_slots);
+        return run_server(M, E, tok, so);
+    }
 
     if (bench) {
         std::vector<int32_t> ids;

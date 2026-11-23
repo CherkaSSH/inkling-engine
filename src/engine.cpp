@@ -177,7 +177,37 @@ engine::~engine() {
     for (auto & b : kv_bufs) vk.free(b);
     vk.free(conv);
     vk.free(out_logits);
+    for (auto & b : saved) vk.free(b);
 }
+
+size_t engine::state_bytes() const {
+    size_t bytes = conv.size;
+    for (size_t s = 0; s < kv_bufs.size(); ++s)
+        if (slot_swa[s]) bytes += kv_bufs[s].size;
+    return bytes;
+}
+
+void engine::copy_state(int slot, bool save) {
+    if ((int) saved.size() <= slot) saved.resize(slot + 1);
+    vk_buffer & dst = saved[slot];
+    if (!dst.buf) dst = vk.alloc(state_bytes(), "prompt-cache checkpoint");
+    std::vector<const vk_buffer *> parts{&conv};
+    for (size_t s = 0; s < kv_bufs.size(); ++s)
+        if (slot_swa[s]) parts.push_back(&kv_bufs[s]);
+    VkCommandBuffer c = vk.begin();
+    VkDeviceSize off = 0;
+    for (auto * b : parts) {
+        const VkBufferCopy r{save ? 0 : off, save ? off : 0, b->size};
+        vkCmdCopyBuffer(c, save ? b->buf : dst.buf, save ? dst.buf : b->buf, 1, &r);
+        off += b->size;
+    }
+    vk.end(c);
+    vk.submit_wait(c);
+    vk.free_cmd(c);
+}
+
+void engine::save_state(int slot) { copy_state(slot, true); }
+void engine::load_state(int slot) { copy_state(slot, false); }
 
 const vk_pipeline & engine::pipe(const std::string & name, uint32_t wg, uint32_t subgroup, std::vector<uint32_t> extra) {
     std::string key = name + "/" + std::to_string(wg);

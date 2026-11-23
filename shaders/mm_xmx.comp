@@ -17,7 +17,9 @@
 #define XM(t, g) vec2(0.0)
 #include "quantq.glsl"
 
-layout(local_size_x = 128) in;
+// 8 subgroups of 16 (subgroup size 8 measured the same: Mesa lowers the coopmat loads to scalar loads either way)
+#define NTH 128u
+layout(local_size_x = NTH) in;
 
 layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg, X, Y;
@@ -47,7 +49,7 @@ void main() {
         // weights: BM rows x units_per_chunk units, dequantized to f16 (prefetching the next chunk's units
         // into registers measured slower: register pressure)
         const uint u0 = k0 / UNIT;
-        [[dont_unroll]] for (uint idx = tid; idx < BM * units_per_chunk; idx += 128u) {
+        [[dont_unroll]] for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
             const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
             const WU w = wload(row_base(pc.Wq, pc.Ws, pc.Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
             [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
@@ -71,7 +73,7 @@ void main() {
     [[unroll]] for (uint j = 0; j < 4u; ++j)
         coopMatStore(acc[j], s_a, (8u * sg) * (BN / 4u) + 2u * j, BN / 4u, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
-    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+    for (uint idx = tid; idx < BM * BN; idx += NTH) {
         const uint i = idx % BM, j = idx / BM;   // consecutive threads write consecutive rows of one token
         if (j < ncol && r0 + i < pc.M)
             PF32(pc.Y).v[(c0 + j) * pc.ystride + pc.yoff + r0 + i] = uintBitsToFloat(s_a[(i * BN + j) / 4u][j % 4u]);

@@ -10,6 +10,9 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2 -march=native")
 
 find_package(Vulkan REQUIRED)
 find_program(GLSLC glslc REQUIRED)
+# OpenAI-compatible server: header-only cpp-httplib (no TLS) and nlohmann_json
+find_path(HTTPLIB_INCLUDE httplib.h REQUIRED)
+find_package(nlohmann_json 3 REQUIRED)
 
 # ---- shader variants -------------------------------------------------------------------------
 # name | source | defines
@@ -102,8 +105,9 @@ target_include_directories(unicode PUBLIC third_party/unicode)
 target_compile_options(unicode PRIVATE -O2)
 
 add_executable(inkling
-  src/main.cpp src/gguf.cpp src/vk.cpp src/model.cpp src/engine.cpp src/tokenizer.cpp src/sampler.cpp)
+  src/main.cpp src/gguf.cpp src/vk.cpp src/model.cpp src/engine.cpp src/tokenizer.cpp src/sampler.cpp
+  src/chat.cpp src/server.cpp)
 add_dependencies(inkling shaders)
-target_include_directories(inkling PRIVATE src ${CMAKE_BINARY_DIR})
-target_link_libraries(inkling PRIVATE Vulkan::Vulkan unicode pthread)
+target_include_directories(inkling PRIVATE src ${CMAKE_BINARY_DIR} ${HTTPLIB_INCLUDE})
+target_link_libraries(inkling PRIVATE Vulkan::Vulkan unicode pthread nlohmann_json::nlohmann_json)
 target_compile_options(inkling PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)

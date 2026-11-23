@@ -27,6 +27,12 @@ public:
     const float * prefill(const std::vector<int32_t> & toks);
     void kbench();   // development aid: isolated kernel timings
     void reset() { pos = 0; }
+    // Prompt-cache checkpoints: copies of the state that a later position can overwrite for an earlier one, i.e.
+    // the conv rings and the sliding-window KV slots. Full-attention cells are indexed by position, so a saved
+    // state at position p stays usable as long as cells [0, p) still hold the same tokens (the caller tracks that).
+    void save_state(int slot);
+    void load_state(int slot);
+    size_t state_bytes() const;
 
     int pos = 0;
     int n_ctx;
@@ -45,6 +51,8 @@ private:
 
     // buffers
     vk_buffer act, conv, out_logits;
+    std::vector<vk_buffer> saved;   // prompt-cache checkpoints
+    void copy_state(int slot, bool save);
     std::vector<vk_buffer> kv_bufs;   // one K+V buffer per cache slot
     uint64_t b_emb, b_A, b_B, b_F, b_h6, b_h12[2], b_out17[2];
     uint64_t b_mix, b_msg, b_ctl, b_g, b_moe_in, b_moe_ctl, b_xn, b_moe_xn, b_inv_mix, b_inv_msg, b_inv_ffn;
