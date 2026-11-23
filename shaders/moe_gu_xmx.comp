@@ -1,8 +1,8 @@
 #version 460
-// Batched MoE gate/up on XMX, dispatched over the (expert, j0) BN=32 tile worklist:
-//   grid: x = 32-row block (n_ff/32), y = tile_id (from moe_route indirect dispatch)
-//   16 subgroups of 16 (256 threads) arranged 4(M) x 4(N): each subgroup owns 8 gate + 8 up rows x 8 entries
-//   (acc_g, acc_u = 16 GRFs total -> zero register spills, high occupancy).
+// Batched MoE gate/up on XMX, dispatched over the (expert, j0) tile worklist of 64 entries (moe_route.comp):
+//   grid: x = 32-row block (n_ff/32), y = tile_id (indirect dispatch)
+//   32 subgroups of 16 (512 threads) arranged 4(M) x 8(N): each subgroup owns 8 gate + 8 up rows x 8 entries
+//   (acc_g, acc_u: 16 GRFs).
 //   shared uint SLM avoids Mesa's uvec4 load.slm.d32x3 overhead; IQ1_S stages its 4 KB grid in SLM.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require

@@ -1,8 +1,8 @@
 #version 460
-// Batched MoE down projection on XMX, dispatched over the (expert, j0) BN=32 tile worklist:
-//   grid: x = 64-row tile, y = tile_id (from moe_route indirect dispatch)
-//   16 subgroups of 16 (256 threads) arranged 4(M) x 4(N): each subgroup owns 16 rows x 8 entries
-//   (acc[2] = 16 GRFs total -> zero register spills, high occupancy).
+// Batched MoE down projection on XMX, dispatched over the (expert, j0) tile worklist of 64 entries (moe_route.comp):
+//   grid: x = 64-row tile, y = tile_id (indirect dispatch)
+//   32 subgroups of 16 (512 threads) arranged 4(M) x 8(N): each subgroup owns 16 rows x 8 entries
+//   (acc0, acc1: 16 GRFs).
 //   shared uint SLM avoids Mesa's uvec4 load.slm.d32x3 overhead.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require

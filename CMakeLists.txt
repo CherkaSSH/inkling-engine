@@ -35,9 +35,9 @@ endmacro()
 
 # quantized weights
 #   mvq                    DP4A matvec on int8 activations, ntok tokens in tiles of NT (NT=1: single-token decode)
-#   moe_gu/moe_down        DP4A decode MoE (token-major, <= 8 tokens)
-#   moe_gu_mm/moe_down_mm  DP4A batched MoE grouped by expert (prefill; ~8 entries per expert per chunk is too
-#                          few columns for XMX tiles)
+#   moe_gu/moe_down        DP4A decode MoE (token-major, 1 token)
+#   moe_gu_mm/moe_down_mm  DP4A MoE grouped by expert (2..16 tokens: verify batches, short tails)
+#   moe_gu_xmx/moe_down_xmx XMX MoE grouped by expert (> 16 tokens, prefill)
 #   mm_dense               XMX f16 matmul for batched dense projections (prefill)
 set(QTYPES Q4_K Q6_K Q8_0 Q5_0 Q2_0 IQ1_S)
 foreach(T ${QTYPES})

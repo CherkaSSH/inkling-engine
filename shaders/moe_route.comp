@@ -1,7 +1,7 @@
 #version 460
 // Group (token, slot) routing entries by expert for the batched MoE kernels. One workgroup.
 //   ids[t][slot] -> cnt[e], off[e] (exclusive prefix), list[off[e] .. off[e]+cnt[e]) = t * n_used + slot
-// Also builds the (expert, j0) worklist of BN=32 tiles in TILES and indirect dispatch commands in IND.
+// Also builds the (expert, j0) worklist of 64-entry tiles in TILES and indirect dispatch commands in IND.
 #include "common.glsl"
 
 layout(local_size_x = 256) in;

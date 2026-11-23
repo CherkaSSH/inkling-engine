@@ -506,7 +506,7 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         dispatch(pipe(std::string("moe_down_") + tname(wd.type) + "_n" + std::to_string(nt) + "_l" + std::to_string(lpr_d) + "_r" +
                           std::to_string(R_ROWS), 128, 16),
                  &d, (wd.M + rpw - 1) / rpw);
-    } else if (ntok > 16) {  // XMX MoE grouped by expert via BN=32 tile worklist + indirect dispatch
+    } else if (ntok > 16) {  // XMX MoE grouped by expert: 64-entry tile worklist + indirect dispatch
         route_push r{b_ids, b_cnt, b_off, b_list, b_tiles, b_ind,
                      (uint32_t) ntok * hp.n_expert_used, (uint32_t) hp.n_expert, n_ff / 32, (wd.M + 63) / 64};
         dispatch(pipe("moe_route", 256, 32), &r, 1, 1, 1, false);
