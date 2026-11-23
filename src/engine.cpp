@@ -29,7 +29,7 @@ struct mix_push {
 };
 struct ctrl_push {
     uint64_t W, CUR, MSG, G, OUT, INVC, INVM;
-    uint32_t cur_cs, cur_ts, cbase, out_cs, out_ts, n, rank, invc_cs, invc_ts, pad0, pad1, pad2;
+    uint32_t cur_cs, cur_ts, cbase, out_cs, out_ts, n, rank, invc_cs, invc_ts, ntok, pad1, pad2;
 };
 struct prep_push {
     uint64_t QKV, KC, VC, RING, KCONV, VCONV, QCLIP, RCLIP, QOUT, ROUT;
@@ -42,6 +42,8 @@ struct attn_push {
     float scale, pad2;
 };
 struct comb_push { uint64_t PART, QKV, OUT, OUTQ; uint32_t nsplit, pad; };
+struct router_mm_push { uint64_t W, X, Y; uint32_t K, M, blk_row, ntok, xstride; };
+struct topk_push { uint64_t LOGITS, BIAS, IDS, WTS; uint32_t n_expert; float scale; };
 struct router_push {
     uint64_t W, X, Y, BIAS, IDS, WTS, COUNTER;
     uint32_t K, M, blk_row, ntok, xstride, nwg;
@@ -55,11 +57,15 @@ struct gumm_push {
     uint32_t xstride, astride;
 };
 struct dmm_push {
-    uint64_t Wq, Ws, Wh, Wg, ACT, WTS, MO, CNT, OFF, LIST, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, ACT, MO, CNT, OFF, LIST, es_q, es_s, es_h;
     uint32_t K, M, blk_row, astride;
 };
-struct comb_moe_push {
-    uint64_t MO, Y, RES, RING, CW;
+struct xmx_push {   // mm_xmx.comp
+    uint64_t Wq, Ws, Wh, Wg, X, Y;
+    uint32_t K, M, blk_row, ntok, xstride, ystride, yoff, r_begin;
+};
+struct conv_push {  // moe_combine.comp
+    uint64_t MO, Y, RES, RING, CW, WTS;
     uint32_t M, n_used, ntok, pos0, ring, ring_stride, chan_off, pad;
 };
 
@@ -119,6 +125,7 @@ engine::engine(model & m, vk_context & vk_, int n_ctx_, kv_type kv_, bool verbos
     size_t o_fin = take(V);
     size_t o_xnq = take(T * 3 * blob(E)), o_moeq = take(T * blob(E)), o_attnq = take(T * blob(3072));
     size_t o_actq = take(T * 8 * blob(hp.n_ff_exp)), o_finq = take(T * blob(E));
+    size_t o_x16 = take(T * std::max<size_t>(3 * E, 3072) * 2);   // f16 activations for the XMX matmuls
     size_t o_cnt = take(hp.n_expert * 4), o_off = take(hp.n_expert * 4), o_list = take(T * 8 * 4), o_mo = take(T * 8 * V / T);
     act = vk.alloc(off, "activations");
     memset(act.host, 0, off);
@@ -131,6 +138,7 @@ engine::engine(model & m, vk_context & vk_, int n_ctx_, kv_type kv_, bool verbos
     b_qkv = a + o_qkv; b_q = a + o_q; b_r = a + o_r; b_attn = a + o_attn; b_part = a + o_part;
     b_logit = a + o_logit; b_ids = a + o_ids; b_wts = a + o_wts; b_counter = a + o_counter; b_fin = a + o_fin;
     b_xnq = a + o_xnq; b_moeq = a + o_moeq; b_attnq = a + o_attnq; b_actq = a + o_actq; b_finq = a + o_finq;
+    b_x16 = a + o_x16;
     b_cnt = a + o_cnt; b_off = a + o_off; b_list = a + o_list; b_mo = a + o_mo;
     h_emb = act.host + o_emb;
 
@@ -217,6 +225,32 @@ void engine::norm(const uint64_t * src, uint32_t s_stride, const uint64_t * nw, 
     dispatch(pipe("norm", 576, 32, {1, (uint32_t) n}), &p, ntok);
 }
 
+// batched dense matmul on XMX: Y[t][yoff + r] = W[r] . X[t] for rows [r_begin, r_end), f16 X with stride xstride halves
+void engine::xmx_dense(const gpu_mat & w, uint64_t X, uint32_t xstride, uint32_t r_begin, uint32_t r_end, uint64_t Y,
+                       uint32_t ystride, uint32_t yoff, bool barrier) {
+    xmx_push p{};
+    p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.X = X; p.Y = Y;
+    p.K = w.K; p.M = r_end; p.blk_row = w.blk_row; p.ntok = ntok; p.xstride = xstride; p.ystride = ystride; p.yoff = yoff;
+    p.r_begin = r_begin;
+    dispatch(pipe(std::string("mm_dense_") + tname(w.type), 128, 16), &p, (ntok + 31) / 32, (r_end - r_begin + 63) / 64, 1, barrier);
+}
+
+// f16 copy of n f32 values (n a multiple of 8) for the XMX matmul's activation loads
+void engine::to_f16(uint64_t X, uint32_t n, uint64_t Y) {
+    struct { uint64_t X, Y; uint32_t n8, pad; } p{X, Y, n / 8, 0};
+    dispatch(pipe("to_f16", 256, 16), &p, (n / 8 + 255) / 256);
+}
+
+// batched short conv (+ residual) over raw sums of n_used per-token slices of MO (weighted by WTS if set)
+void engine::conv_res(uint64_t mo, uint32_t n_used, uint64_t wts, uint64_t res, uint64_t ring_slot, uint64_t conv_w,
+                      uint32_t chan_off, uint64_t Y) {
+    conv_push c{};
+    c.MO = mo; c.Y = Y; c.RES = res; c.RING = ring_slot; c.CW = conv_w; c.WTS = wts;
+    c.M = hp.n_embd; c.n_used = n_used; c.ntok = ntok; c.pos0 = (uint32_t) pos; c.ring = RING; c.ring_stride = CONV_CH;
+    c.chan_off = chan_off;
+    dispatch(pipe("moe_combine", 256, 32), &c, (hp.n_embd + 31) / 32);
+}
+
 void engine::mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint32_t b1, uint32_t b2, uint64_t Y,
                  uint32_t ystride, uint32_t yoff, int epi, const mvq_epi & e, int n, bool barrier) {
     mv_push p{};
@@ -266,19 +300,32 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         c.W = L.ctrl; c.CUR = b_mix; c.MSG = b_msg; c.G = b_g; c.OUT = b_ctl; c.INVC = b_inv_mix; c.INVM = b_inv_msg;
         c.cur_cs = L.attn_res_nq == 3 ? E : 0; c.cur_ts = L.attn_res_nq * E; c.cbase = 0;
         c.invc_cs = L.attn_res_nq == 3 ? 1 : 0; c.invc_ts = L.attn_res_nq;
-        c.out_cs = E; c.out_ts = 3 * E; c.n = E; c.rank = hp.gate_rank;
-        dispatch(pipe("ctrl_down", 64, 32), &c, hp.gate_rank, 3, ntok);
-        dispatch(pipe("ctrl_apply", 256, 32), &c, (E + 255) / 256, 3, ntok);
+        c.out_cs = E; c.out_ts = 3 * E; c.n = E; c.rank = hp.gate_rank; c.ntok = ntok;
+        const uint32_t tt = ntok == 1 ? 1 : 8, tiles = (ntok + tt - 1) / tt;   // ctrl.comp TT
+        dispatch(pipe("ctrl_down_t" + std::to_string(tt), 64, 32), &c, hp.gate_rank, 3, tiles);
+        dispatch(pipe("ctrl_apply_t" + std::to_string(tt), 256, 32), &c, (E + 255) / 256, 3, tiles);
         const uint64_t src[3] = {b_ctl, b_ctl + E * 4, b_ctl + 2 * E * 4};
         norm(src, 3 * E, nw, 3, b_xn, b_xnq);
     }
     uint64_t X[3];
     for (int j = 0; j < 3; ++j) X[j] = b_xnq + (nin == 3 ? j : 0) * blob(E);
 
-    // ---- fused projections (rows pick their input segment) --------------------------------------
-    for (size_t gi = 0; gi < L.attn_in.size(); ++gi) {
-        const auto & g = L.attn_in[gi];
-        mvq(g.w, X, nin * blob(E), g.b1, g.b2, b_qkv, QKV_STRIDE, g.yoff, 0, {}, ntok, gi + 1 == L.attn_in.size());
+    // ---- fused projections ----------------------------------------------------------------------
+    if (ntok <= NT) {   // DP4A matvec, rows pick their input segment
+        for (size_t gi = 0; gi < L.attn_in.size(); ++gi) {
+            const auto & g = L.attn_in[gi];
+            mvq(g.w, X, nin * blob(E), g.b1, g.b2, b_qkv, QKV_STRIDE, g.yoff, 0, {}, ntok, gi + 1 == L.attn_in.size());
+        }
+    } else {            // XMX matmul on f16 activations, one dispatch per input segment
+        to_f16(b_xn, ntok * nin * E, b_x16);
+        for (const auto & g : L.attn_in) {
+            const uint32_t bounds[4] = {0, g.b1, g.b2, g.w.M};
+            for (int s = 0; s < 3; ++s) {
+                if (bounds[s] == bounds[s + 1]) continue;
+                xmx_dense(g.w, b_x16 + (nin == 3 ? s : 0) * E * 2, nin * E, bounds[s], bounds[s + 1], b_qkv, QKV_STRIDE, g.yoff, false);
+            }
+        }
+        vk.barrier(cb);
     }
 
     // ---- conv / clip / cache write -------------------------------------------------------------
@@ -310,11 +357,15 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
     }
     // ---- output projection + post-conv + residual (or new block) -------------------------------
     const bool block_start = ip % hp.block_size == 0;
-    {
+    if (ntok <= NT) {
         const uint64_t Xa[3] = {b_attnq, b_attnq, b_attnq};
         mvq_epi e;
         e.ring = ring[slot]; e.conv_w = L.attn_post_conv; e.res = in; e.chan_off = 2048; e.blockstart = block_start;
         mvq(L.wo, Xa, blob(3072), L.wo.M, L.wo.M, b_F, E, 0, 2, e, ntok);
+    } else {            // XMX matmul to raw outputs, then the short conv + residual
+        to_f16(b_attn, ntok * 3072, b_x16);
+        xmx_dense(L.wo, b_x16, 3072, 0, L.wo.M, b_mo, E, 0, true);
+        conv_res(b_mo, 1, 0, block_start ? 0 : in, ring[slot], L.attn_post_conv, 2048, b_F);
     }
     if (block_start) blocks.push_back(in);
 
@@ -329,12 +380,13 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         ctrl_push c{};
         c.W = L.ctrl; c.CUR = b_moe_in; c.MSG = b_msg; c.G = b_g; c.OUT = b_moe_ctl; c.INVC = b_inv_ffn; c.INVM = b_inv_msg;
         c.cur_cs = 0; c.cur_ts = E; c.cbase = 3; c.out_cs = 0; c.out_ts = E; c.n = E; c.rank = hp.gate_rank;
-        c.invc_cs = 0; c.invc_ts = 1;
-        dispatch(pipe("ctrl_down", 64, 32), &c, hp.gate_rank, 1, ntok);
-        dispatch(pipe("ctrl_apply", 256, 32), &c, (E + 255) / 256, 1, ntok);
+        c.invc_cs = 0; c.invc_ts = 1; c.ntok = ntok;
+        const uint32_t tt = ntok == 1 ? 1 : 8, tiles = (ntok + tt - 1) / tt;
+        dispatch(pipe("ctrl_down_t" + std::to_string(tt), 64, 32), &c, hp.gate_rank, 1, tiles);
+        dispatch(pipe("ctrl_apply_t" + std::to_string(tt), 256, 32), &c, (E + 255) / 256, 1, tiles);
         norm(&b_moe_ctl, E, &L.ffn_norm, 1, b_moe_xn, b_moeq);
     }
-    {   // router (f32 weights and input, as the reference) + top-k
+    if (ntok <= NT) {   // router (f32 weights and input, as the reference); its last workgroup does the top-k
         router_push p{};
         p.W = L.router.q; p.X = b_moe_xn; p.Y = b_logit; p.BIAS = L.probs_b; p.IDS = b_ids; p.WTS = b_wts; p.COUNTER = b_counter;
         p.K = L.router.K; p.M = L.router.M; p.blk_row = L.router.blk_row; p.ntok = ntok; p.xstride = E;
@@ -342,6 +394,11 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         // one 16-lane group per workgroup (2 rows): 64 workgroups keep the 1.2 MB of router weights streaming
         p.nwg = (L.router.M + 1) / 2;
         dispatch(pipe("router_n" + std::to_string(nt), 16, 16), &p, p.nwg);
+    } else {            // batch: (row tile, token tile) workgroups, then a per-token top-k
+        router_mm_push p{L.router.q, b_moe_xn, b_logit, L.router.K, L.router.M, L.router.blk_row, (uint32_t) ntok, E};
+        dispatch(pipe("router_mm", 64, 16), &p, L.router.M / 8, (ntok + NT - 1) / NT);
+        topk_push k{b_logit, L.probs_b, b_ids, b_wts, (uint32_t) hp.n_expert, hp.expert_scale};
+        dispatch(pipe("topk", 32, 32), &k, ntok);
     }
     const auto & wg = L.gate_up;
     const auto & wd = L.down;
@@ -378,19 +435,14 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
                  hp.n_expert);
 
         dmm_push d{};
-        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.WTS = b_wts; d.MO = b_mo;
+        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.MO = b_mo;
         d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h;
         d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = blob(wd.K);
         const uint32_t rows = MV_WG / lpr_d * R_ROWS;
         dispatch(pipe(std::string("moe_down_mm_") + tname(wd.type) + "_l" + std::to_string(lpr_d) + "_r" + std::to_string(R_ROWS),
                       MV_WG, 16),
                  &d, (wd.M + rows - 1) / rows, hp.n_expert);
-
-        comb_moe_push c{};
-        c.MO = b_mo; c.Y = out; c.RES = b_F; c.RING = ring[slot]; c.CW = L.ffn_post_conv;
-        c.M = wd.M; c.n_used = hp.n_expert_used; c.ntok = ntok; c.pos0 = pos0; c.ring = RING; c.ring_stride = CONV_CH;
-        c.chan_off = 4352;
-        dispatch(pipe("moe_combine", 256, 32), &c, (wd.M + 31) / 32);
+        conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
     }
     return out;
 }

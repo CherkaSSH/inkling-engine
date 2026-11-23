@@ -1,0 +1,37 @@
+#version 460
+// Per-token expert selection for batches (one subgroup of 32 per token): top-8 of sigmoid(logit) + bias,
+// weights = sigmoid(logit) / sum * scale. (Single-token decode does this in router.comp's last workgroup.)
+#include "common.glsl"
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PC { uint64_t LOGITS, BIAS, IDS, WTS; uint n_expert; float scale; } pc;
+
+void main() {
+    const uint t = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    float sel[4], prob[4];
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+        const uint e = lane + 32u * j;
+        prob[j] = sigmoidf(PF32(pc.LOGITS).v[t * pc.n_expert + e]);
+        sel[j] = prob[j] + PF32(pc.BIAS).v[e];
+    }
+    float wsum = 0.0, wsel[8];
+    uint isel[8];
+    [[unroll]] for (uint k = 0; k < 8u; ++k) {
+        float best = -1e30; uint bj = 0u;
+        [[unroll]] for (uint j = 0; j < 4u; ++j) if (sel[j] > best) { best = sel[j]; bj = j; }
+        const float gmax = subgroupMax(best);
+        const uint cand = best == gmax ? lane + bj * 32u : 0xFFFFFFFFu;
+        const uint win = subgroupMin(cand);
+        float pwin = 0.0;
+        [[unroll]] for (uint j = 0; j < 4u; ++j) if (win == cand && j == bj) { pwin = prob[j]; sel[j] = -1e30; }
+        pwin = subgroupMax(pwin);
+        wsel[k] = pwin; isel[k] = win; wsum += pwin;
+    }
+    if (lane < 8u) {
+        const float inv = pc.scale / (wsum + 1e-20);
+        float w = 0.0; uint id = 0u;
+        [[unroll]] for (uint k = 0; k < 8u; ++k) if (k == lane) { w = wsel[k]; id = isel[k]; }
+        PU32(pc.IDS).v[t * 8u + lane] = id;
+        PF32(pc.WTS).v[t * 8u + lane] = w * inv;
+    }
+}

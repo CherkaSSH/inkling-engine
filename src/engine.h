@@ -50,7 +50,8 @@ private:
     uint64_t b_mix, b_msg, b_ctl, b_g, b_moe_in, b_moe_ctl, b_xn, b_moe_xn, b_inv_mix, b_inv_msg, b_inv_ffn;
     uint64_t b_qkv, b_q, b_r, b_attn, b_part, b_logit, b_ids, b_wts, b_counter, b_fin;
     uint64_t b_xnq, b_moeq, b_attnq, b_actq, b_finq;   // int8 activation blobs (shaders/common.glsl)
-    uint64_t b_cnt, b_off, b_list, b_mo;                // batched MoE: routing groups, per-entry down outputs
+    uint64_t b_x16;                                     // f16 activations for the XMX matmuls
+    uint64_t b_cnt, b_off, b_list, b_mo;                // batched MoE: routing groups, per-entry outputs
     uint8_t * h_emb;
     std::vector<uint64_t> k_cache, v_cache, ring;   // per slot
     std::vector<uint32_t> cells;                     // per slot
@@ -71,6 +72,11 @@ private:
         uint64_t ring = 0, conv_w = 0, res = 0;
         uint32_t chan_off = 0, blockstart = 0, rows = 0;   // rows: override M (0 = all rows)
     };
+    void xmx_dense(const gpu_mat & w, uint64_t X, uint32_t xstride, uint32_t r_begin, uint32_t r_end, uint64_t Y,
+                   uint32_t ystride, uint32_t yoff, bool barrier);
+    void to_f16(uint64_t X, uint32_t n, uint64_t Y);
+    void conv_res(uint64_t mo, uint32_t n_used, uint64_t wts, uint64_t res, uint64_t ring_slot, uint64_t conv_w,
+                  uint32_t chan_off, uint64_t Y);
     void mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint32_t b1, uint32_t b2, uint64_t Y, uint32_t ystride,
              uint32_t yoff, int epi, const mvq_epi & e, int n, bool barrier = true);
     uint64_t layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<uint64_t> & blocks,

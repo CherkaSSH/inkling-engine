@@ -2,12 +2,15 @@
 // Loop message controllers (inkling2_loop):
 //   g      = down . [cur * inv_cur; msg * inv_msg]               (rank 64; inv_* = 1/rms from the mix kernels)
 //   out    = cur - tanh(forget . g) * cur + tanh(gain . g) * msg
-// PHASE 0 (down):  grid x = rank row, y = controller, z = token; 64 threads, 9 x 8 halves each
-// PHASE 1 (apply): grid x = row tiles over n_embd (256 rows / wg), y = controller, z = token
+// Each workgroup handles a tile of up to TT tokens: weights stream once per tile (outer loop), per-token
+// accumulators stay in registers (inner loop, statically indexed).
+// PHASE 0 (down):  grid x = rank row, y = controller, z = token tile; 64 threads, 9 x 8 halves each
+// PHASE 1 (apply): grid x = row tiles over n_embd (256 rows / wg), y = controller, z = token tile
 // Weights per controller (f16, contiguous): down[rank][2n], gain[n][rank], forget[n][rank]
 // (f32 weights were measured: KL change at noise level for 2x the controller bandwidth)
 #include "common.glsl"
 
+// TT: tokens per workgroup (compile-time: 1 for decode, 8 for batches)
 #if PHASE == 0
 layout(local_size_x = 64) in;
 #else
@@ -18,62 +21,72 @@ layout(push_constant) uniform PC {
     uint64_t W, CUR, MSG, G, OUT, INVC, INVM;
     uint cur_cs, cur_ts, cbase, out_cs;
     uint out_ts, n, rank, invc_cs;
-    uint invc_ts, pad0, pad1, pad2;
+    uint invc_ts, ntok, pad1, pad2;
 } pc;
 
-shared float red[2];
-shared float s_g[64];
+shared float red[TT][2];
+shared float s_g[TT][64];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    const uint c = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    const uint c = gl_WorkGroupID.y, t0 = gl_WorkGroupID.z * TT, nt = min(TT, pc.ntok - t0);
     const uint n = pc.n, rank = pc.rank;
     const uint64_t W = pc.W + uint64_t(c + pc.cbase) * uint64_t(rank * 2u * n + 2u * n * rank) * 2u;
-    const uint cur_off = c * pc.cur_cs + t * pc.cur_ts;
-    const uint msg_off = (t * 4u + c + pc.cbase) * n;
 #if PHASE == 0
-    const float ic = PF32(pc.INVC).v[c * pc.invc_cs + t * pc.invc_ts];
-    const float im = PF32(pc.INVM).v[t * 4u + c + pc.cbase];
     const uint r = gl_WorkGroupID.x;
     const uint64_t wr = W + uint64_t(r) * 2u * n * 2u;
-    float d = 0.0;
+    float d[TT];
+    [[unroll]] for (uint tt = 0; tt < TT; ++tt) d[tt] = 0.0;
     // 2n = 4608 halves = 576 x uvec4; thread tid takes uvec4 tid, tid+64, ...
-    [[unroll]] for (uint j = 0; j < 9u; ++j) {
-        const uint idx = tid + 64u * j;            // uvec4 index -> elements 8*idx .. 8*idx+7
+    for (uint j = 0; j < 9u; ++j) {
+        const uint idx = tid + 64u * j, e = 8u * idx;   // elements e .. e+7
         const uvec4 wv = PU32x4(wr).v[idx];
-        const uint e = 8u * idx;
+        const vec4 w0 = vec4(unpackHalf2x16(wv.x), unpackHalf2x16(wv.y)), w1 = vec4(unpackHalf2x16(wv.z), unpackHalf2x16(wv.w));
         const bool second = e >= n;
-        const uint xo = second ? msg_off + e - n : cur_off + e;
         const uint64_t base = second ? pc.MSG : pc.CUR;
-        const vec4 x0 = PF32x4(base).v[xo / 4u], x1 = PF32x4(base).v[xo / 4u + 1u];
-        d += (second ? im : ic) * (dot(vec4(unpackHalf2x16(wv.x), unpackHalf2x16(wv.y)), x0) +
-                                   dot(vec4(unpackHalf2x16(wv.z), unpackHalf2x16(wv.w)), x1));
+        [[unroll]] for (uint tt = 0; tt < TT; ++tt) {
+            if (tt < nt) {
+                const uint t = t0 + tt;
+                const uint xo = second ? (t * 4u + c + pc.cbase) * n + e - n : c * pc.cur_cs + t * pc.cur_ts + e;
+                const float s = second ? PF32(pc.INVM).v[t * 4u + c + pc.cbase] : PF32(pc.INVC).v[c * pc.invc_cs + t * pc.invc_ts];
+                d[tt] += s * (dot(w0, PF32x4(base).v[xo / 4u]) + dot(w1, PF32x4(base).v[xo / 4u + 1u]));
+            }
+        }
     }
-    d = subgroupAdd(d);
-    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = d;
+    [[unroll]] for (uint tt = 0; tt < TT; ++tt) {
+        const float v = subgroupAdd(d[tt]);
+        if (gl_SubgroupInvocationID == 0u) red[tt][gl_SubgroupID] = v;
+    }
     barrier();
-    if (tid == 0u) {
-        float s = 0.0;
-        for (uint i = 0; i < gl_NumSubgroups; ++i) s += red[i];
-        PF32(pc.G).v[(t * 4u + c) * rank + r] = s;
-    }
+    if (tid < nt) PF32(pc.G).v[((t0 + tid) * 4u + c) * rank + r] = red[tid][0] + red[tid][1];
 #else
-    if (tid < rank) s_g[tid] = PF32(pc.G).v[(t * 4u + c) * rank + tid];
+    for (uint i = tid; i < nt * 64u; i += 256u) s_g[i / 64u][i % 64u] = PF32(pc.G).v[((t0 + i / 64u) * 4u + c) * rank + i % 64u];
     barrier();
     const uint i = gl_WorkGroupID.x * 256u + tid;
     if (i >= n) return;
     const uint64_t wg = W + uint64_t(rank) * 2u * n * 2u + uint64_t(i) * rank * 2u;
     const uint64_t wf = wg + uint64_t(n) * rank * 2u;
-    float gs = 0.0, fs = 0.0;
-    [[unroll]] for (uint k = 0; k < 64u; k += 8u) {
-        const uvec4 pg = PU32x4(wg + k * 2u).v[0];
-        const uvec4 pf = PU32x4(wf + k * 2u).v[0];
-        const vec4 ga = vec4(s_g[k], s_g[k + 1u], s_g[k + 2u], s_g[k + 3u]);
-        const vec4 gb = vec4(s_g[k + 4u], s_g[k + 5u], s_g[k + 6u], s_g[k + 7u]);
-        gs += dot(vec4(unpackHalf2x16(pg.x), unpackHalf2x16(pg.y)), ga) + dot(vec4(unpackHalf2x16(pg.z), unpackHalf2x16(pg.w)), gb);
-        fs += dot(vec4(unpackHalf2x16(pf.x), unpackHalf2x16(pf.y)), ga) + dot(vec4(unpackHalf2x16(pf.z), unpackHalf2x16(pf.w)), gb);
+    float gs[TT], fs[TT];
+    [[unroll]] for (uint tt = 0; tt < TT; ++tt) { gs[tt] = 0.0; fs[tt] = 0.0; }
+    for (uint k = 0; k < 64u; k += 8u) {
+        const uvec4 pg = PU32x4(wg + k * 2u).v[0], pf = PU32x4(wf + k * 2u).v[0];
+        const vec4 g0 = vec4(unpackHalf2x16(pg.x), unpackHalf2x16(pg.y)), g1 = vec4(unpackHalf2x16(pg.z), unpackHalf2x16(pg.w));
+        const vec4 f0 = vec4(unpackHalf2x16(pf.x), unpackHalf2x16(pf.y)), f1 = vec4(unpackHalf2x16(pf.z), unpackHalf2x16(pf.w));
+        [[unroll]] for (uint tt = 0; tt < TT; ++tt) {
+            if (tt < nt) {
+                const vec4 ga = vec4(s_g[tt][k], s_g[tt][k + 1u], s_g[tt][k + 2u], s_g[tt][k + 3u]);
+                const vec4 gb = vec4(s_g[tt][k + 4u], s_g[tt][k + 5u], s_g[tt][k + 6u], s_g[tt][k + 7u]);
+                gs[tt] += dot(g0, ga) + dot(g1, gb);
+                fs[tt] += dot(f0, ga) + dot(f1, gb);
+            }
+        }
     }
-    const float x = PF32(pc.CUR).v[cur_off + i], m = PF32(pc.MSG).v[msg_off + i];
-    PF32(pc.OUT).v[c * pc.out_cs + t * pc.out_ts + i] = x - tanh_safe(fs) * x + tanh_safe(gs) * m;
+    [[unroll]] for (uint tt = 0; tt < TT; ++tt) {
+        if (tt < nt) {
+            const uint t = t0 + tt;
+            const float x = PF32(pc.CUR).v[c * pc.cur_cs + t * pc.cur_ts + i], m = PF32(pc.MSG).v[(t * 4u + c + pc.cbase) * n + i];
+            PF32(pc.OUT).v[c * pc.out_cs + t * pc.out_ts + i] = x - tanh_safe(fs[tt]) * x + tanh_safe(gs[tt]) * m;
+        }
+    }
 #endif
 }

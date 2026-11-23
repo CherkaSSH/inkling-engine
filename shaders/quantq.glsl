@@ -188,3 +188,40 @@ float wdot(WU w, XU x) {
 #else
 #error "no integer-dot kernel for this type"
 #endif
+
+// ---- f16 expansion of a weight unit (XMX path), in chunks of 8 halves packed into a uvec4.
+// A unit is WRUNS runs of WRUNLEN chunks; run r starts at row element wpos(u, r). wexp(w, r, c) packs
+// run r's chunk c: s * q + m over its 8 quant bytes.
+uvec4 pk8(uint w0, uint w1, bool sgn, float s, float m) {
+    const vec4 a = sgn ? vec4(ivec4(int(w0 << 24), int(w0 << 16), int(w0 << 8), int(w0)) >> 24) : vec4((uvec4(w0) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 b = sgn ? vec4(ivec4(int(w1 << 24), int(w1 << 16), int(w1 << 8), int(w1)) >> 24) : vec4((uvec4(w1) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 x = a * s + m, y = b * s + m;
+    return uvec4(packHalf2x16(x.xy), packHalf2x16(x.zw), packHalf2x16(y.xy), packHalf2x16(y.zw));
+}
+#if defined(TYPE_Q4_K)
+#define WRUNS 2u
+#define WRUNLEN 2u
+uint wpos(uint u, uint r) { return (u >> 3) * 256u + 64u * ((u >> 1) & 3u) + 16u * (u & 1u) + 32u * r; }
+uvec4 wexp(WU w, uint r, uint c) {
+    const uvec4 q = r == 0u ? w.a : w.b;
+    return pk8(q[2u * c], q[2u * c + 1u], false, r == 0u ? w.f.x : w.f.y, r == 0u ? -w.f.z : -w.f.w);
+}
+#elif defined(TYPE_Q6_K)
+#define WRUNS 2u
+#define WRUNLEN 1u
+uint wpos(uint u, uint r) { return q6_ka(u) + 64u * r; }
+uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * r], w.a[2u * r + 1u], true, r == 0u ? w.f.x : w.f.y, 0.0); }
+#elif defined(TYPE_Q8_0) || defined(TYPE_Q5_0)
+#define WRUNS 1u
+#define WRUNLEN 4u
+uint wpos(uint u, uint r) { return 32u * u; }
+uvec4 wexp(WU w, uint r, uint c) {
+    const uvec4 q = c < 2u ? w.a : w.b;
+    return pk8(q[2u * (c & 1u)], q[2u * (c & 1u) + 1u], true, w.f.x, 0.0);
+}
+#elif defined(TYPE_Q2_0) || defined(TYPE_IQ1_S)
+#define WRUNS 1u
+#define WRUNLEN 2u
+uint wpos(uint u, uint r) { return 16u * u; }
+uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * c], w.a[2u * c + 1u], true, w.f.x, w.f.y); }
+#endif

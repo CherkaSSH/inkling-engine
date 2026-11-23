@@ -1,6 +1,6 @@
 #version 460
 // Batched MoE down projection grouped by expert: workgroup (row tile, expert e) walks the routing entries
-// of e in tiles of NT staged in shared memory; writes wt * (W_e[row] . act[entry]) to MO[entry][row]
+// of e in tiles of NT staged in shared memory; writes W_e[row] . act[entry] to MO[entry][row]
 // (entry = t * n_used + slot). Groups of LPR lanes own R consecutive rows.
 #include "common.glsl"
 #include "quant.glsl"
@@ -9,7 +9,7 @@ layout(local_size_x_id = 0) in;
 
 layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg;
-    uint64_t ACT, WTS, MO, CNT, OFF, LIST;
+    uint64_t ACT, MO, CNT, OFF, LIST;
     uint64_t es_q, es_s, es_h;
     uint K, M, blk_row, astride;
 } pc;
@@ -65,13 +65,10 @@ void main() {
         }
         [[unroll]] for (uint j = 0; j < NT; ++j) [[unroll]] for (uint r = 0; r < R; ++r) acc[j][r] = subgroupClusteredAdd(acc[j][r], LPR);
         if (lane == 0u && row0 < pc.M) {
-            [[unroll]] for (uint j = 0; j < NT; ++j) {
-                if (j < nt) {
-                    const float wt = PF32(pc.WTS).v[s_ent[j]];
+            [[unroll]] for (uint j = 0; j < NT; ++j)
+                if (j < nt)
                     [[unroll]] for (uint r = 0; r < R; ++r)
-                        if (row0 + r < pc.M) PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = wt * acc[j][r];
-                }
-            }
+                        if (row0 + r < pc.M) PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = acc[j][r];
         }
     }
 }

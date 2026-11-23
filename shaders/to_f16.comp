@@ -1,0 +1,17 @@
+#version 460
+// Y[i] = f16(X[i]) for n elements (n a multiple of 8): activations for the XMX matmul
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t X, Y;
+    uint n8, pad;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n8) return;
+    const vec4 a = PF32x4(pc.X).v[2u * i], b = PF32x4(pc.X).v[2u * i + 1u];
+    PU32x4(pc.Y).v[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}

@@ -1,7 +1,8 @@
 #version 460
-// Batched MoE epilogue. The short conv is a FIR filter on the raw sums, so tokens are independent:
-//   raw[t] = sum_slot MO[t * n_used + slot][c]
-//   y[t][c] = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)
+// Batched short-conv epilogue (MoE down outputs, or the attention output projection with n_used = 1).
+// The short conv is a FIR filter on the raw sums, so tokens are independent:
+//   raw[t] = sum_slot wt[t][slot] * MO[t * n_used + slot][c]          (wt = 1 when WTS == 0)
+//   y[t][c] = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)   (no res when RES == 0)
 // A workgroup owns 32 channels for all tokens (8 token groups x 32 channels): history from the ring is
 // read into shared memory before anyone writes the last 3 positions' raws back (ring slots can alias).
 // grid: x = channel tiles of 32
@@ -10,7 +11,7 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
-    uint64_t MO, Y, RES, RING, CW;
+    uint64_t MO, Y, RES, RING, CW, WTS;
     uint M, n_used, ntok, pos0;
     uint ring, ring_stride, chan_off, pad;
 } pc;
@@ -19,7 +20,10 @@ shared float s_hist[32][3];
 
 float raw_sum(uint t, uint c) {
     float s = 0.0;
-    for (uint k = 0; k < pc.n_used; ++k) s += PF32(pc.MO).v[(t * pc.n_used + k) * pc.M + c];
+    for (uint k = 0; k < pc.n_used; ++k) {
+        const uint ent = t * pc.n_used + k;
+        s += (pc.WTS != 0ul ? PF32(pc.WTS).v[ent] : 1.0) * PF32(pc.MO).v[ent * pc.M + c];
+    }
     return s;
 }
 
@@ -46,7 +50,7 @@ void main() {
     for (uint t = t0; t < t1; ++t) {
         x[3] = raw_sum(t, c);
         const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
-        PF32(pc.Y).v[t * pc.M + c] = PF32(pc.RES).v[t * pc.M + c] + v;
+        PF32(pc.Y).v[t * pc.M + c] = (pc.RES != 0ul ? PF32(pc.RES).v[t * pc.M + c] : 0.0) + v;
         if (t + 3u >= pc.ntok) PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * pc.ring_stride + pc.chan_off + c] = x[3];
         x[0] = x[1]; x[1] = x[2]; x[2] = x[3];
     }

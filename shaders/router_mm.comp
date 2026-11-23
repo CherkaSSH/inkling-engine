@@ -1,0 +1,44 @@
+#version 460
+// Batched MoE router logits: f32 weights x f32 input; workgroup = (8-row tile, NT-token tile), so each
+// weight row is read once per token tile and each token's input once per row tile. Top-k: topk.comp.
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x_id = 0) in;   // 4 lane groups of LPR lanes, R rows each
+
+layout(push_constant) uniform PC {
+    uint64_t W, X, Y;
+    uint K, M, blk_row, ntok, xstride;
+} pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row0 = (gl_WorkGroupID.x * (gl_WorkGroupSize.x / LPR) + tid / LPR) * R;
+    const uint lane = tid % LPR;
+    const uint t0 = gl_WorkGroupID.y * NT, nt = min(NT, pc.ntok - t0);
+    rowp rp[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(pc.W, 0ul, 0ul, min(row0 + r, pc.M - 1u), pc.blk_row);
+    float acc[NT][R];
+    [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+    for (uint u = lane; u < pc.K / 16u; u += LPR) {
+        float w[R][16];
+        uint k0, k1;
+        [[unroll]] for (uint r = 0; r < R; ++r) dq(rp[r], 0ul, u, w[r], k0, k1);
+        [[unroll]] for (uint t = 0; t < NT; ++t) {
+            if (t < nt) {
+                const uint base = (t0 + t) * pc.xstride / 4u;
+                const vec4 a0 = PF32x4(pc.X).v[base + k0 / 4u], a1 = PF32x4(pc.X).v[base + k0 / 4u + 1u];
+                const vec4 c0 = PF32x4(pc.X).v[base + k1 / 4u], c1 = PF32x4(pc.X).v[base + k1 / 4u + 1u];
+                [[unroll]] for (uint r = 0; r < R; ++r)
+                    acc[t][r] += dot(vec4(w[r][0], w[r][1], w[r][2], w[r][3]), a0) + dot(vec4(w[r][4], w[r][5], w[r][6], w[r][7]), a1)
+                               + dot(vec4(w[r][8], w[r][9], w[r][10], w[r][11]), c0) + dot(vec4(w[r][12], w[r][13], w[r][14], w[r][15]), c1);
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = subgroupClusteredAdd(acc[t][r], LPR);
+    if (lane == 0u) {
+        [[unroll]] for (uint r = 0; r < R; ++r)
+            [[unroll]] for (uint t = 0; t < NT; ++t)
+                if (t < nt && row0 + r < pc.M) PF32(pc.Y).v[(t0 + t) * pc.M + row0 + r] = acc[t][r];
+    }
+}

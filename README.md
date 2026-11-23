@@ -35,9 +35,13 @@ Supported weight types: Q4_K, Q6_K, Q8_0, Q5_0, Q2_0, IQ1_S (+ f32/f16 small ten
 - **Decode matvecs** (`shaders/mvq.comp`, `moe_gu_q.comp`, `moe_down_q.comp`): activations are quantized to int8 per
   32 elements by the producing kernel; weights are unpacked to packed int8 lanes and multiplied with the 4x8-bit
   dot product (DP4A). Lanes per row and rows per lane group were tuned with `--kbench`.
-- **Prefill** processes 128-token chunks: dense matvecs loop over 8-token tiles inside a workgroup; the MoE groups
-  (token, slot) entries by expert (`moe_route.comp`) so each expert's weights are read once per chunk
-  (`moe_gu_mm.comp`, `moe_down_mm.comp`, `moe_combine.comp`).
+- **Prefill** processes 128-token chunks. Dense projections run on the XMX units (`shaders/mm_xmx.comp`): 64x128
+  weight tiles are dequantized to f16 in shared memory and multiplied with f16 activations by 8x8x16 cooperative
+  matrices (f32 accumulate). The MoE groups (token, slot) entries by expert (`moe_route.comp`) so each expert's
+  weights are read once per chunk; it stays on DP4A (`moe_gu_mm.comp`, `moe_down_mm.comp`), because a chunk gives
+  each expert ~8 entries, too few columns to fill XMX tiles (an XMX version measured 2.5x slower).
+  The router weighting, short convolution and residual of the MoE and the attention output run in
+  `moe_combine.comp`.
 - **Model specifics** implemented in kernels: depth attention over block outputs (`mix.comp`), loop message
   controllers (`ctrl.comp`), causal short convolutions with dynamic taps and a 16-position history ring, relative
   position bias + per-query sink logits in split-K attention (`attn*.comp`), SiTU activation, sigmoid router with
@@ -62,9 +66,11 @@ KL divergence of the next-token distribution, Q4_K_M:
 
 | | decode tok/s | prefill tok/s | GPU memory |
 |---|---:|---:|---:|
-| Q4_K_M, this engine | 17.9 | ~80 | 16.0 GiB weights + 0.7 GiB KV (16K ctx, f16) |
-| AD-IQ1_S, this engine | 18.9 | ~80 | 6.2 GiB weights |
+| Q4_K_M, this engine | 16.4 - 17.9 | 103 - 105 | 16.0 GiB weights + 0.7 GiB KV (16K ctx, f16) |
+| AD-IQ1_S, this engine | 17.3 - 18.9 | 101 | 6.2 GiB weights |
 | Q4_K_M, upstream llama.cpp Vulkan | 9.6 | 111 | |
+
+Prefill is pp512, decode tg32 after it. Numbers move by up to ~10% with the laptop's power profile and temperature.
 
 The GPU streams ~88 GB/s from this memory (`--kbench` stream probe); a decode step reads ~3.3 GB for Q4_K_M.
 

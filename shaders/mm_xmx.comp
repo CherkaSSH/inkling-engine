@@ -1,0 +1,79 @@
+#version 460
+// Batched quantized matmul on the XMX units (prefill dense projections):
+//   Y[t][yoff + row] = W[row] . X[t]   for rows [r_begin, M); X is f16, rows of xstride halves
+// Weight tiles are dequantized to f16 in shared memory; activation blocks are loaded by the cooperative
+// matrix loads straight from memory (every subgroup reads the same blocks, so they come from cache).
+// 8x8x16 f16 cooperative matrices accumulate in f32.
+//   tile: BM = 64 rows x BN = 32 tokens, K in steps of BK = 128 (a whole number of units for every type);
+//         measured best of 16..128 x 32..64 x 128..256 on the Arc 140T
+//   workgroup: 8 subgroups of 16; subgroup s owns rows 8s..8s+7 x all 4 token blocks
+//   grid: (token tiles, row tiles); token tiles vary fastest so a weight tile's readers run together
+// Token columns past ntok read stale activation rows (inside the MAX_T buffer); their results are dropped.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+#include "quant.glsl"
+#define XQ(t, g) uvec4(0u)
+#define XM(t, g) vec2(0.0)
+#include "quantq.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t Wq, Ws, Wh, Wg, X, Y;
+    uint K, M, blk_row, ntok;
+    uint xstride, ystride, yoff, r_begin;
+} pc;
+
+#define BM 64u
+#define BN 32u
+#define BK 128u
+// f16 weight tile packed 8 halves per uvec4; rows padded by one uvec4 so coopmat row loads spread over
+// banks. After the K loop it holds the f32 result tile, row-major [row][token].
+#define TSTR (BK / 8u + 1u)
+shared uvec4 s_a[BM * TSTR];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    const uint c0 = gl_WorkGroupID.x * BN, r0 = pc.r_begin + gl_WorkGroupID.y * BM;
+    const uint ncol = min(BN, pc.ntok - c0);
+    const uint units_per_chunk = BK / UNIT;
+    PF16 X = PF16(pc.X);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint j = 0; j < 4u; ++j) acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < pc.K; k0 += BK) {
+        // weights: BM rows x units_per_chunk units, dequantized to f16 (prefetching the next chunk's units
+        // into registers measured slower: register pressure)
+        const uint u0 = k0 / UNIT;
+        [[dont_unroll]] for (uint idx = tid; idx < BM * units_per_chunk; idx += 128u) {
+            const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
+            const WU w = wload(row_base(pc.Wq, pc.Ws, pc.Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
+            [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
+                const uint base = i * TSTR + (wpos(u, r) - k0) / 8u;
+                [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) s_a[base + c] = wexp(w, r, c);
+            }
+        }
+        barrier();
+        [[dont_unroll]] for (uint kk = 0; kk < BK / 16u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, s_a, (8u * sg) * TSTR + 2u * kk, TSTR, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
+                coopMatLoad(b, X.v, (c0 + 8u * j) * pc.xstride + k0 + 16u * kk, pc.xstride, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[j] = coopMatMulAdd(a, b, acc[j]);
+            }
+        }
+        barrier();
+    }
+    // result tile through shared memory (in uvec4 units: row stride BN / 4)
+    [[unroll]] for (uint j = 0; j < 4u; ++j)
+        coopMatStore(acc[j], s_a, (8u * sg) * (BN / 4u) + 2u * j, BN / 4u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        const uint i = idx % BM, j = idx / BM;   // consecutive threads write consecutive rows of one token
+        if (j < ncol && r0 + i < pc.M)
+            PF32(pc.Y).v[(c0 + j) * pc.ystride + pc.yoff + r0 + i] = uintBitsToFloat(s_a[(i * BN + j) / 4u][j % 4u]);
+    }
+}
