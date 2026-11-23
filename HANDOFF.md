@@ -64,10 +64,16 @@ to 2250 MHz changed nothing. The GuC SLPC profile is already `base` (`power_savi
 - f32 controllers gave no fidelity gain; the f32 router did (keep it).
 - Native Vulkan memory types 2/3 are a 2 GiB pool: use type 0. CPU reads of the "cached" type run at ~16 MB/s, so
   logits use imported host memory.
+- Decode overhead (Q4_K_M, ~50 ms/token): dropping every barrier (wrong results) gives ~37 ms, the bandwidth floor.
+  That ~12 ms is the ramp-up/tail of each dependent dispatch, mostly around the big matvecs: in isolation
+  (`--kbench`) moe_gu runs 254 us at 94 GB/s and moe_down Q5_0 200 us, in the graph 332 and 241 us. Skipping the
+  prep -> attention -> combine barriers (the fusion candidate) gained < 1% (noise is ~5% run to run), so kernel
+  fusion of the small kernels is not worth it. Compute-only barriers instead of compute+transfer+indirect: +4%.
+- Decode attention split size 32 / 64 / 128 positions per split: no difference at 2K context.
 
 ## To do
-1. Decode: fuse small kernels (attn_prep+attn+attn_combine, mix/norm into neighbours) to cut dispatches and pipeline
-   switches; the GPU likely idles between the ~700 short dispatches per token (inferred from ~10 W draw, not profiled).
+1. Decode is at the dependency-chain floor: kernels run at bandwidth, small-kernel fusion is bounded at < 1%. What is
+   left needs overlapping dependent big kernels (e.g. expert-granular gate/up -> down handoff) or fewer weight bytes.
    IQ1_S: try requantizing its Q8_0 attention to Q4_K.
 2. The speculative loop exists twice (`src/main.cpp` generate, `src/server.cpp` session::generate); merge them.
 3. Fidelity: prompt 2 of `tools/fidelity.sh` is an outlier (KL 0.027 vs CPU, 0.012 vs llama.cpp Vulkan).
