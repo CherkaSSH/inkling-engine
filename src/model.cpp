@@ -68,7 +68,8 @@ static void dequant_row(uint32_t type, const uint8_t * src, float * y, int64_t k
 
 // ---- parallel helper ----------------------------------------------------------------------------
 template <class F> static void parallel_rows(int64_t n, F && f) {
-    const int nt = (int) std::min<int64_t>(8, std::max<int64_t>(1, n / 64));
+    const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+    const int nt = (int) std::min<int64_t>(hw, std::max<int64_t>(1, n / 64));
     if (nt == 1) { f(0, n); return; }
     std::vector<std::thread> th;
     for (int i = 0; i < nt; ++i) {
@@ -100,7 +101,125 @@ uint64_t model::upload_f32(const gguf_tensor & t) {
 
 static float bf16_to_f32(uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; memcpy(&f, &u, 4); return f; }
 
-gpu_mat model::upload_mat(const std::vector<const gguf_tensor *> & parts, bool force_f16) {
+static inline int round_clamp(float v, int hi) {
+    if (v <= 0.0f) return 0;
+    const int i = (int) (v + 0.5f);
+    return i > hi ? hi : i;
+}
+
+// Weighted least-squares 4-bit asymmetric quantizer for one 32-element sub-block (matches llama.cpp make_qkx2_quants).
+static float make_q4_subblock(const float * x, float & min_out) {
+    float xmin = x[0], xmax = x[0], sum_w = 0.0f, sum_x = 0.0f, sum_x2 = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        xmin = std::min(xmin, x[i]);
+        xmax = std::max(xmax, x[i]);
+        sum_x2 += x[i] * x[i];
+    }
+    if (xmin > 0.0f) xmin = 0.0f;
+    if (xmax == xmin) { min_out = 0.0f; return 0.0f; }
+
+    const float av_x = sqrtf(sum_x2 * (1.0f / 32.0f));
+    float w[32];
+    for (int i = 0; i < 32; ++i) {
+        w[i] = av_x + fabsf(x[i]);
+        sum_w += w[i];
+        sum_x += w[i] * x[i];
+    }
+
+    const float inv_range = 1.0f / (xmax - xmin);
+    float best_scale = (xmax - xmin) * (1.0f / 15.0f), best_min = xmin, best_mad = 1e30f;
+    for (int step = -4; step <= 4; ++step) {
+        const float is = (15.0f + 0.2f * step) * inv_range;
+        float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+        uint8_t L[32];
+        for (int i = 0; i < 32; ++i) {
+            const int l = round_clamp(is * (x[i] - xmin), 15);
+            L[i] = (uint8_t) l;
+            const float wl = w[i] * (float) l;
+            sum_l += wl;
+            sum_l2 += wl * (float) l;
+            sum_xl += wl * x[i];
+        }
+        const float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D <= 0.0f) continue;
+        float sc = (sum_w * sum_xl - sum_x * sum_l) / D;
+        float mn = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+        if (mn > 0.0f) {
+            mn = 0.0f;
+            sc = sum_xl / sum_l2;
+        }
+        if (sc <= 0.0f) continue;
+        float mad = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float diff = sc * (float) L[i] + mn - x[i];
+            mad += w[i] * diff * diff;
+        }
+        if (mad < best_mad) {
+            best_mad = mad;
+            best_scale = sc;
+            best_min = mn;
+        }
+    }
+    min_out = -best_min;
+    return best_scale;
+}
+
+static void quantize_q8_0_to_q4_k_row(const uint8_t * src_q8, uint8_t * dst_q4k, int64_t K) {
+    float x[256];
+    for (int64_t b = 0; b < K / 256; ++b) {
+        for (int sb = 0; sb < 8; ++sb) {
+            const uint8_t * blk = src_q8 + (b * 8 + sb) * 34;
+            const float d8 = fp16_to_f32(*(const uint16_t *) blk);
+            for (int i = 0; i < 32; ++i) x[sb * 32 + i] = d8 * (int8_t) blk[2 + i];
+        }
+        float scales[8], mins[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int sb = 0; sb < 8; ++sb) {
+            scales[sb] = make_q4_subblock(x + sb * 32, mins[sb]);
+            max_scale = std::max(max_scale, scales[sb]);
+            max_min = std::max(max_min, mins[sb]);
+        }
+        const uint16_t d_h = f32_to_fp16(max_scale * (1.0f / 63.0f));
+        const uint16_t dmin_h = f32_to_fp16(max_min * (1.0f / 63.0f));
+        const float d = fp16_to_f32(d_h);
+        const float dmin = fp16_to_f32(dmin_h);
+        const float inv_d = d > 0.0f ? 1.0f / d : 0.0f;
+        const float inv_dm = dmin > 0.0f ? 1.0f / dmin : 0.0f;
+
+        uint8_t ls[8], lm[8];
+        for (int sb = 0; sb < 8; ++sb) {
+            ls[sb] = (uint8_t) round_clamp(scales[sb] * inv_d, 63);
+            lm[sb] = (uint8_t) round_clamp(mins[sb] * inv_dm, 63);
+        }
+
+        uint8_t * out = dst_q4k + b * 144;
+        memcpy(out, &d_h, 2);
+        memcpy(out + 2, &dmin_h, 2);
+        uint8_t * sc = out + 4;
+        for (int j = 0; j < 4; ++j) {
+            sc[j] = (uint8_t) (ls[j] | ((ls[j + 4] >> 4) << 6));
+            sc[j + 4] = (uint8_t) (lm[j] | ((lm[j + 4] >> 4) << 6));
+            sc[j + 8] = (uint8_t) ((ls[j + 4] & 0xF) | ((lm[j + 4] & 0xF) << 4));
+        }
+        uint8_t * qs = out + 16;
+        for (int c = 0; c < 4; ++c) {
+            const float sc0 = d * ls[2 * c], mn0 = dmin * lm[2 * c];
+            const float sc1 = d * ls[2 * c + 1], mn1 = dmin * lm[2 * c + 1];
+            const float is0 = sc0 > 0.0f ? 1.0f / sc0 : 0.0f;
+            const float is1 = sc1 > 0.0f ? 1.0f / sc1 : 0.0f;
+            const float * x0 = x + c * 64;
+            const float * x1 = x0 + 32;
+            uint8_t * q = qs + c * 32;
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t q0 = (uint8_t) round_clamp((x0[l] + mn0) * is0, 15);
+                const uint8_t q1 = (uint8_t) round_clamp((x1[l] + mn1) * is1, 15);
+                q[l] = (uint8_t) (q0 | (q1 << 4));
+            }
+        }
+    }
+}
+
+gpu_mat model::upload_mat(const std::vector<const gguf_tensor *> & parts, bool force_f16, bool force_q4k) {
     const gguf_tensor & p0 = *parts[0];
     gpu_mat m;
     m.K = (uint32_t) p0.ne[0];
@@ -132,6 +251,30 @@ gpu_mat model::upload_mat(const std::vector<const gguf_tensor *> & parts, bool f
                 }
             });
             row0 += p->ne[1];
+        }
+        return m;
+    }
+
+    if (force_q4k && type == T_Q8_0 && (m.K % 256) == 0) {
+        m.type = T_Q4_K;
+        m.blk_row = m.K / 256;
+        const int64_t nb = m.blk_row;
+        m.es_q = (uint64_t) M * nb * 144;
+        auto aq = gpu_alloc(m.es_q * E);
+        m.q = aq.addr;
+        int64_t row0 = 0;
+        for (auto * p : parts) {
+            const int64_t rows = p->ne[1];
+            const size_t src_row = row_bytes(T_Q8_0, p->ne[0]);
+            parallel_rows(rows * E, [&](int64_t r0, int64_t r1) {
+                for (int64_t rr = r0; rr < r1; ++rr) {
+                    const int64_t e = rr / rows, r = rr % rows;
+                    const uint8_t * src = p->data + rr * src_row;
+                    uint8_t * dst = aq.host + (e * M + row0 + r) * nb * 144;
+                    quantize_q8_0_to_q4_k_row(src, dst, m.K);
+                }
+            });
+            row0 += rows;
         }
         return m;
     }
@@ -196,7 +339,7 @@ gpu_mat model::upload_mat(const std::vector<const gguf_tensor *> & parts, bool f
     return m;
 }
 
-model::model(const std::string & path, vk_context & vk_, bool verbose) : vk(vk_) {
+model::model(const std::string & path, vk_context & vk_, bool verbose, bool requant_attn) : vk(vk_) {
     const double t0 = now_s();
     file = std::make_unique<gguf_file>(path);
     const gguf_file & f = *file;
@@ -313,11 +456,11 @@ model::model(const std::string & path, vk_context & vk_, bool verbose) : vk(vk_)
             if (g.b2 == UINT32_MAX) g.b2 = row;
             if (g.b1 == UINT32_MAX) g.b1 = g.b2;
             g.yoff = ps[i].off;
-            g.w = upload_mat(ts);
+            g.w = upload_mat(ts, false, requant_attn);
             L.attn_in.push_back(g);
             i = j;
         }
-        L.wo = upload_mat({&T("attn_output.weight")});
+        L.wo = upload_mat({&T("attn_output.weight")}, false, requant_attn);
         L.q_clip = upload_f32(T("attn_q_clip.weight"));
         L.rel_clip = upload_f32(T("attn_rel_clip.weight"));
         L.rel_bias = upload_f32(T("attn_rel_bias.weight"));

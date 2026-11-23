@@ -318,8 +318,8 @@ void dspark::xmx_run(VkCommandBuffer cb, const gpu_mat & w, uint64_t X16, uint32
     p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.X = X16; p.Y = Y;
     p.K = w.K; p.M = r_end; p.blk_row = w.blk_row; p.ntok = (uint32_t) n;
     p.xstride = xstride; p.ystride = ystride; p.yoff = 0; p.r_begin = 0;
-    dispatch(cb, E.pipe(std::string("mm_dense_") + tname(w.type), 256, 16),
-             &p, sizeof(p), ((uint32_t) n + 63) / 64, (r_end + 63) / 64, 1, barrier);
+    dispatch(cb, E.pipe(std::string("mm_dense_") + tname(w.type), 256, 8),
+             &p, sizeof(p), ((uint32_t) n + 127) / 128, (r_end + 63) / 64, 1, barrier);
 }
 
 void dspark::fold_output_proj(const gguf_tensor & w_ho, const gguf_tensor & b_ho) {

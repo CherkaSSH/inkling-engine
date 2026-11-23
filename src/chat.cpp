@@ -229,6 +229,7 @@ output_parser::delta output_parser::push(int32_t id) {
         body += tok.decode(id);
     } else {   // body text (or stray text outside a message: treat as content)
         if (st == state::outside) k = kind::content;
+        d.content_token = (k == kind::content);
         emit(d, tok.decode(id));
     }
     return d;

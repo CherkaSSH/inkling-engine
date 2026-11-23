@@ -37,6 +37,7 @@ public:
     struct delta {
         std::string reasoning, content;
         std::vector<tool_call> calls;
+        bool content_token = false;
         bool empty() const { return reasoning.empty() && content.empty() && calls.empty(); }
     };
     delta push(int32_t id);   // one generated token (the end-of-sampling token is not pushed)

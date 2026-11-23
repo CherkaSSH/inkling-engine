@@ -1,10 +1,10 @@
 #version 460
 // XMX FlashAttention for f16 KV-cache prefill (ntok > NT):
 //   grid: x = query head (0..23), y = Q-tile of BQ=32 tokens
-//   32 subgroups of 16 (512 threads) arranged 4(M) x 8(N):
+//   32 subgroups of 8 (256 threads) arranged 4(M) x 8(N):
 //     o_acc[2] = 16 GRFs (8 Q rows x 16 D cols per subgroup)
 //     s_acc    =  8 GRFs (8 Q rows x 8 KV cols per subgroup) -> 24 GRFs total, zero spills!
-//   Softmax: 1 subgroup (16 lanes) = 1 Q row (4 KV cols/lane), all 32 Q rows in parallel.
+//   Softmax: 1 subgroup (8 lanes) = 1 Q row (8 KV cols/lane in 2x4 chunks), all 32 Q rows in parallel.
 //   V is staged transposed [128 x 64] (paired consecutive KV rows per uint) so coopMatLoad(vb, ColumnMajor)
 //   uses wide 32-bit SLM loads instead of 16-bit scalar gathers.
 //   Fuses: zero sink logit (init m=0, l=1), relative bias, online softmax, sigmoid output gate,
@@ -14,7 +14,7 @@
 #include "common.glsl"
 #include "attn_layout.glsl"
 
-#define NTH 512u
+#define NTH 256u
 layout(local_size_x = NTH) in;
 
 layout(push_constant) uniform PC {
@@ -44,9 +44,10 @@ void main() {
     const uint h = gl_WorkGroupID.x, g = h / 3u;
     const uint t0 = gl_WorkGroupID.y * BQ, nt = min(BQ, pc.ntok - t0);
 
-    // Stage Q [32 x 128] f32 -> f16 into s_q (512 uvec4 = 1/thread)
-    {
-        const uint row = tid >> 4, d8 = tid & 15u;
+    // Stage Q [32 x 128] f32 -> f16 into s_q (512 uvec4 = 2/thread)
+    [[dont_unroll]] for (uint s = 0; s < 2u; ++s) {
+        const uint idx = s * NTH + tid;
+        const uint row = idx >> 4, d8 = idx & 15u;
         const uint t = min(t0 + row, pc.ntok - 1u);
         const uint qo = (t * 3072u + h * HD + 8u * d8) >> 2;
         const vec4 v0 = PF32x4(pc.Q).v[qo], v1 = PF32x4(pc.Q).v[qo + 1u];
@@ -71,7 +72,7 @@ void main() {
     o_acc[0] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     o_acc[1] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
-    // Softmax thread mapping: 1 full subgroup (16 lanes) = 1 Q row (4 KV cols/lane)
+    // Softmax thread mapping: 1 full subgroup (8 lanes) = 1 Q row (8 KV cols/lane in 2x4 chunks)
     const uint q_row = sg, k_lane = gl_SubgroupInvocationID;
     const uint p_q = pc.pos0 + t0 + q_row;
     const uint lo_q = (pc.window != 0u && p_q + 1u > pc.window) ? (p_q + 1u - pc.window) : 0u;
@@ -88,8 +89,8 @@ void main() {
         const uint nkv = min(BKV, kv_hi - k0);
         if (tid == 0u) s_need = 0u;
 
-        // 1. Load K [64 x 128] f16 into s_kv (1024 uvec4 = 2/thread, coalesced)
-        [[dont_unroll]] for (uint s = 0; s < 2u; ++s) {
+        // 1. Load K [64 x 128] f16 into s_kv (1024 uvec4 = 4/thread, coalesced)
+        [[dont_unroll]] for (uint s = 0; s < 4u; ++s) {
             const uint idx = s * NTH + tid;
             const uint k_row = idx >> 4, d8 = idx & 15u;
             const uint pos = k0 + min(k_row, nkv - 1u);
@@ -117,30 +118,31 @@ void main() {
         barrier();
 
         // 4. Relative bias, masking, online softmax, pack P [32 x 64] f16 -> s_p
-        const uint sbo = q_row * 64u + 4u * k_lane;
-        const uint pos_base = k0 + 4u * k_lane;
         const bool row_ok = q_row < nt;
-        const bool check_rel = row_ok && (pos_base + 3u + pc.extent > p_q) && (pos_base <= p_q);
-
-        float sv[4];
         uint vmask = 0u;
         float mx = -1e30;
-        [[dont_unroll]] for (uint j = 0; j < 4u; ++j) {
-            const uint pos = pos_base + j;
-            const bool valid = row_ok && (pos >= lo_q) && (pos <= p_q) && (pos < kv_hi);
-            float sc = -1e30;
-            if (valid) {
-                vmask |= (1u << j);
-                sc = uintBitsToFloat(s_kv[sbo + j]) * pc.scale - sink_q;
-                const uint dist = p_q - pos;
-                if (check_rel && dist < pc.extent) {
-                    const uint rb = dist * 4u;
-                    [[dont_unroll]] for (uint r4 = 0; r4 < 4u; ++r4)
-                        sc += dot(s_r[q_row * 4u + r4], PF32x4(pc.RELB).v[rb + r4]);
+        [[dont_unroll]] for (uint c = 0; c < 2u; ++c) {
+            const uint col0 = 32u * c + 4u * k_lane;
+            const uint sbo = q_row * 64u + col0;
+            const uint pos_base = k0 + col0;
+            const bool check_rel = row_ok && (pos_base + 3u + pc.extent > p_q) && (pos_base <= p_q);
+            [[dont_unroll]] for (uint j = 0; j < 4u; ++j) {
+                const uint pos = pos_base + j;
+                const bool valid = row_ok && (pos >= lo_q) && (pos <= p_q) && (pos < kv_hi);
+                float sc = -1e30;
+                if (valid) {
+                    vmask |= (1u << (4u * c + j));
+                    sc = uintBitsToFloat(s_kv[sbo + j]) * pc.scale - sink_q;
+                    const uint dist = p_q - pos;
+                    if (check_rel && dist < pc.extent) {
+                        const uint rb = dist * 4u;
+                        [[dont_unroll]] for (uint r4 = 0; r4 < 4u; ++r4)
+                            sc += dot(s_r[q_row * 4u + r4], PF32x4(pc.RELB).v[rb + r4]);
+                    }
+                    mx = max(mx, sc);
                 }
-                mx = max(mx, sc);
+                s_kv[sbo + j] = floatBitsToUint(sc);
             }
-            sv[j] = sc;
         }
         mx = subgroupMax(mx);
         const float m_new = max(m_row, mx);
@@ -150,17 +152,23 @@ void main() {
             if (f_scale < 1.0) atomicOr(s_need, 1u);
         }
 
-        const vec4 pv = vec4((vmask & 1u) != 0u ? exp(sv[0] - m_new) : 0.0,
-                             (vmask & 2u) != 0u ? exp(sv[1] - m_new) : 0.0,
-                             (vmask & 4u) != 0u ? exp(sv[2] - m_new) : 0.0,
-                             (vmask & 8u) != 0u ? exp(sv[3] - m_new) : 0.0);
-        const float l_sum = subgroupAdd((pv.x + pv.y) + (pv.z + pv.w));
-        l_row = l_row * f_scale + l_sum;
+        float l_sum = 0.0;
+        [[dont_unroll]] for (uint c = 0; c < 2u; ++c) {
+            const uint col0 = 32u * c + 4u * k_lane;
+            const uint sbo = q_row * 64u + col0;
+            const uint vm = (vmask >> (4u * c)) & 15u;
+            const vec4 pv = vec4(
+                (vm & 1u) != 0u ? exp(uintBitsToFloat(s_kv[sbo])      - m_new) : 0.0,
+                (vm & 2u) != 0u ? exp(uintBitsToFloat(s_kv[sbo + 1u]) - m_new) : 0.0,
+                (vm & 4u) != 0u ? exp(uintBitsToFloat(s_kv[sbo + 2u]) - m_new) : 0.0,
+                (vm & 8u) != 0u ? exp(uintBitsToFloat(s_kv[sbo + 3u]) - m_new) : 0.0);
+            l_sum += (pv.x + pv.y) + (pv.z + pv.w);
+            const uint pbo = q_row * STR_P + 16u * c + 2u * k_lane;
+            s_p[pbo]      = packHalf2x16(pv.xy);
+            s_p[pbo + 1u] = packHalf2x16(pv.zw);
+        }
+        l_row = l_row * f_scale + subgroupAdd(l_sum);
         m_row = m_new;
-
-        const uint pbo = q_row * STR_P + 2u * k_lane;
-        s_p[pbo]      = packHalf2x16(pv.xy);
-        s_p[pbo + 1u] = packHalf2x16(pv.zw);
         barrier();
 
         // 5. Rescale o_acc if any Q row raised its max (32 x 128 f32 = 4096 uints == s_kv size)
@@ -168,7 +176,7 @@ void main() {
             coopMatStore(o_acc[0], s_kv, (8u * sg_m) * 128u + 16u * sg_n,      128u, gl_CooperativeMatrixLayoutRowMajor);
             coopMatStore(o_acc[1], s_kv, (8u * sg_m) * 128u + 16u * sg_n + 8u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();
-            [[dont_unroll]] for (uint s = 0; s < 8u; ++s) {
+            [[dont_unroll]] for (uint s = 0; s < 16u; ++s) {
                 const uint idx = s * NTH + tid;
                 const float fs = s_fscale[idx >> 7];
                 if (fs < 1.0) s_kv[idx] = floatBitsToUint(uintBitsToFloat(s_kv[idx]) * fs);
@@ -179,9 +187,10 @@ void main() {
             barrier();
         }
 
-        // 6. Load V [64 x 128] f16 transposed into V^T [128 x 64] f16 in s_kv (512 row-pairs = 1/thread, coalesced)
-        {
-            const uint kp = tid >> 4, d8 = tid & 15u;   // kp in 0..31 (row pair 2*kp, 2*kp+1), d8 in 0..15
+        // 6. Load V [64 x 128] f16 transposed into V^T [128 x 64] f16 in s_kv (512 row-pairs = 2/thread, coalesced)
+        [[dont_unroll]] for (uint s = 0; s < 2u; ++s) {
+            const uint idx = s * NTH + tid;
+            const uint kp = idx >> 4, d8 = idx & 15u;   // kp in 0..31 (row pair 2*kp, 2*kp+1), d8 in 0..15
             const uint pos0_k = k0 + min(2u * kp, nkv - 1u);
             const uint pos1_k = k0 + min(2u * kp + 1u, nkv - 1u);
             const uvec4 v0 = PU32x4(pc.VC).v[((pos0_k % pc.cells) * N_KV + g) * 16u + d8];
@@ -211,27 +220,30 @@ void main() {
         barrier();
     }
 
-    // 8. Final normalize (1/l), sigmoid output gate, write f16 directly to OUT16 (512 uvec4 = 1/thread)
+    // 8. Final normalize (1/l), sigmoid output gate, write f16 directly to OUT16 (512 uvec4 = 2/thread)
     if (k_lane == 0u) s_l[q_row] = 1.0 / l_row;
     coopMatStore(o_acc[0], s_kv, (8u * sg_m) * 128u + 16u * sg_n,      128u, gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(o_acc[1], s_kv, (8u * sg_m) * 128u + 16u * sg_n + 8u, 128u, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
 
-    const uint r = tid >> 4, d8 = tid & 15u;
-    if (r < nt) {
-        const uint t = t0 + r;
-        const float invl = s_l[r];
-        const uint obo = r * 128u + 8u * d8;
-        const vec4 o0 = vec4(uintBitsToFloat(s_kv[obo]),      uintBitsToFloat(s_kv[obo + 1u]),
-                             uintBitsToFloat(s_kv[obo + 2u]), uintBitsToFloat(s_kv[obo + 3u])) * invl;
-        const vec4 o1 = vec4(uintBitsToFloat(s_kv[obo + 4u]), uintBitsToFloat(s_kv[obo + 5u]),
-                             uintBitsToFloat(s_kv[obo + 6u]), uintBitsToFloat(s_kv[obo + 7u])) * invl;
-        const uint go = (t * QKV_STRIDE + OFF_G + h * HD + 8u * d8) >> 2;
-        const vec4 g0 = PF32x4(pc.QKV).v[go], g1 = PF32x4(pc.QKV).v[go + 1u];
-        const vec4 y0 = o0 / (1.0 + exp(-g0));
-        const vec4 y1 = o1 / (1.0 + exp(-g1));
-        PU32x4(pc.OUT16).v[(t * 3072u + h * HD) / 8u + d8] = uvec4(
-            packHalf2x16(y0.xy), packHalf2x16(y0.zw), packHalf2x16(y1.xy), packHalf2x16(y1.zw)
-        );
+    [[dont_unroll]] for (uint s = 0; s < 2u; ++s) {
+        const uint idx = s * NTH + tid;
+        const uint r = idx >> 4, d8 = idx & 15u;
+        if (r < nt) {
+            const uint t = t0 + r;
+            const float invl = s_l[r];
+            const uint obo = r * 128u + 8u * d8;
+            const vec4 o0 = vec4(uintBitsToFloat(s_kv[obo]),      uintBitsToFloat(s_kv[obo + 1u]),
+                                 uintBitsToFloat(s_kv[obo + 2u]), uintBitsToFloat(s_kv[obo + 3u])) * invl;
+            const vec4 o1 = vec4(uintBitsToFloat(s_kv[obo + 4u]), uintBitsToFloat(s_kv[obo + 5u]),
+                                 uintBitsToFloat(s_kv[obo + 6u]), uintBitsToFloat(s_kv[obo + 7u])) * invl;
+            const uint go = (t * QKV_STRIDE + OFF_G + h * HD + 8u * d8) >> 2;
+            const vec4 g0 = PF32x4(pc.QKV).v[go], g1 = PF32x4(pc.QKV).v[go + 1u];
+            const vec4 y0 = o0 / (1.0 + exp(-g0));
+            const vec4 y1 = o1 / (1.0 + exp(-g1));
+            PU32x4(pc.OUT16).v[(t * 3072u + h * HD) / 8u + d8] = uvec4(
+                packHalf2x16(y0.xy), packHalf2x16(y0.zw), packHalf2x16(y1.xy), packHalf2x16(y1.zw)
+            );
+        }
     }
 }

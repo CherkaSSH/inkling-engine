@@ -3,12 +3,14 @@
 #include "chat.h"
 #include "dspark.h"
 #include "engine.h"
+#include "generate.h"
 #include "tokenizer.h"
 #include "util.h"
 
 #include <httplib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <ctime>
 #include <functional>
 #include <memory>
@@ -29,6 +31,60 @@ std::string random_id(const char * prefix) {
     char b[32];
     snprintf(b, sizeof b, "%016llx", (unsigned long long) rng());
     return std::string(prefix) + b;
+}
+
+ojson bytes_json(const std::string & s) {
+    ojson a = ojson::array();
+    for (unsigned char c : s) a.push_back((int) c);
+    return a;
+}
+
+float compute_logprob(const float * logits, int n_vocab, int32_t tok_id, int top_k,
+                      std::vector<std::pair<float, int32_t>> & top) {
+    float mx = logits[0];
+    for (int i = 1; i < n_vocab; ++i) mx = std::max(mx, logits[i]);
+    double sum = 0.0;
+    for (int i = 0; i < n_vocab; ++i) sum += exp((double) logits[i] - (double) mx);
+    const double lse = (double) mx + log(sum);
+    top.clear();
+    if (top_k > 0) {
+        top.reserve((size_t) top_k + 1);
+        float min_v = -1e30f;
+        int min_idx = 0;
+        for (int i = 0; i < n_vocab; ++i) {
+            const float v = logits[i];
+            if ((int) top.size() < top_k) {
+                top.push_back({v, i});
+                if ((int) top.size() == top_k) {
+                    min_idx = 0;
+                    for (int j = 1; j < top_k; ++j)
+                        if (top[j].first < top[min_idx].first) min_idx = j;
+                    min_v = top[min_idx].first;
+                }
+            } else if (v > min_v) {
+                top[min_idx] = {v, i};
+                min_idx = 0;
+                for (int j = 1; j < top_k; ++j)
+                    if (top[j].first < top[min_idx].first) min_idx = j;
+                min_v = top[min_idx].first;
+            }
+        }
+        std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (auto & p : top) p.first = (float) ((double) p.first - lse);
+    }
+    return (float) ((double) logits[tok_id] - lse);
+}
+
+ojson chat_logprob_entry(const tokenizer & tok, const float * logits, int n_vocab, int32_t id, int top_k) {
+    std::vector<std::pair<float, int32_t>> top;
+    const float lp = compute_logprob(logits, n_vocab, id, top_k, top);
+    const std::string piece = tok.decode(id);
+    ojson top_arr = ojson::array();
+    for (const auto & [tlp, tid] : top) {
+        const std::string tp = tok.decode(tid);
+        top_arr.push_back({{"token", tp}, {"logprob", tlp}, {"bytes", bytes_json(tp)}});
+    }
+    return {{"token", piece}, {"logprob", lp}, {"bytes", bytes_json(piece)}, {"top_logprobs", std::move(top_arr)}};
 }
 
 struct gen_params {
@@ -62,135 +118,47 @@ public:
         end_sampling = tok.find("<|content_model_end_sampling|>");
     }
     std::mutex mu;
+    int n_vocab() const { return M.hp.n_vocab; }
 
     // Runs the prompt and samples until a stop token, max_tokens, or on_token returning false. on_token gets each
-    // generated token (not the end-of-sampling token).
-    gen_stats generate(const std::vector<int32_t> & ids, const gen_params & g, const std::function<bool(int32_t)> & on_token) {
+    // generated token (not the end-of-sampling token) along with the target logits for that token.
+    gen_stats generate(const std::vector<int32_t> & ids, const gen_params & g,
+                       const std::function<bool(int32_t, const float *)> & on_token) {
         gen_stats st;
         st.prompt_tokens = (int) ids.size();
         const double t0 = now_s();
         const float * lg = eval_prompt(ids, st.cached_tokens);
         const double t1 = now_s();
         sampler sm(g.sp);
-        int n = 0;
 
-        if (!D) {
-            while (true) {
-                if (n >= g.max_tokens) { st.finish = "length"; break; }
-                const int32_t next = sm.sample(lg, M.hp.n_vocab);
-                if (next == tok.eos || next == end_sampling) break;
-                ++n;
-                if (!on_token(next)) break;
-                if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
-                set_cell(E.pos, next);
-                lg = E.forward(&next, 1, false);
-                toks.push_back(next);
-            }
-            last_logits.assign(lg, lg + M.hp.n_vocab);
-        } else {
-            // Speculative decoding with DSpark
-            std::vector<int32_t> draft_toks, verify_toks;
-            std::vector<dspark_draw> draws;
-            float uniforms[dspark::MAX_DRAFT];
-
-            if (n >= g.max_tokens) {
-                st.finish = "length";
-                last_logits.assign(lg, lg + M.hp.n_vocab);
-            } else {
-                int32_t anchor = sm.sample(lg, M.hp.n_vocab);
-                if (anchor == tok.eos || anchor == end_sampling) {
-                    last_logits.assign(lg, lg + M.hp.n_vocab);
-                } else {
-                    ++n;
-                    bool keep_going = on_token(anchor);
-                    if (keep_going && n >= g.max_tokens) { st.finish = "length"; keep_going = false; }
-                    if (keep_going && E.pos >= E.n_ctx) { st.finish = "length"; keep_going = false; }
-                    if (!keep_going) {
-                        last_logits.assign(lg, lg + M.hp.n_vocab);
-                    } else {
-                        while (true) {
-                            const int room_ctx = E.n_ctx - E.pos - 1;
-                            const int room_gen = g.max_tokens - n;
-                            const int K = std::min({draft_n, room_ctx, room_gen - 1});
-                            const int p0 = E.pos;
-                            if (K <= 0) {
-                                set_cell(p0, anchor);
-                                lg = E.forward(&anchor, 1, false);
-                                D->inject(E.taps_addr(), E.tap_stride(), p0, 1);
-                                toks.push_back(anchor);
-                                if (n >= g.max_tokens) { st.finish = "length"; break; }
-                                anchor = sm.sample(lg, M.hp.n_vocab);
-                                if (anchor == tok.eos || anchor == end_sampling) break;
-                                ++n;
-                                if (!on_token(anchor)) break;
-                                if (n >= g.max_tokens) { st.finish = "length"; break; }
-                                if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
-                                continue;
-                            }
-
-                            if (sm.temp() > 0.0f) {
-                                for (int s = 0; s < K; ++s) uniforms[s] = sm.next_uniform();
-                            }
-                            D->draft(anchor, p0, K, sm.temp(), uniforms, draft_toks, sm.temp() > 0.0f ? &draws : nullptr);
-
-                            verify_toks.resize(K + 1);
-                            verify_toks[0] = anchor;
-                            for (int s = 0; s < K; ++s) verify_toks[s + 1] = draft_toks[s];
-
-                            const float * all_lg = E.forward(verify_toks.data(), K + 1, true);
-                            int32_t bonus = -1;
-                            const int n_acc = sm.verify_draft(all_lg, M.hp.n_vocab, K, draft_toks.data(),
-                                                              sm.temp() > 0.0f ? draws.data() : nullptr, bonus);
-                            st.draft_proposed += K;
-                            st.draft_accepted += n_acc;
-                            ++st.spec_steps;
-
-                            int stop_at = -1;
-                            for (int s = 0; s < n_acc; ++s) {
-                                const int32_t dt = draft_toks[s];
-                                if (dt == tok.eos || dt == end_sampling) { stop_at = s; break; }
-                                ++n;
-                                if (!on_token(dt)) { stop_at = s; break; }
-                                if (n >= g.max_tokens) { st.finish = "length"; stop_at = s; break; }
-                            }
-
-                            const int n_commit = (stop_at >= 0) ? (stop_at + 1) : (n_acc + 1);
-                            E.pos = p0 + n_commit;
-                            for (int j = 0; j < n_commit; ++j) {
-                                set_cell(p0 + j, verify_toks[j]);
-                                toks.push_back(verify_toks[j]);
-                            }
-                            for (int j = n_commit; j <= K; ++j) set_cell(p0 + j, -1);
-                            D->inject(E.taps_addr(), E.tap_stride(), p0, n_commit);
-                            lg = all_lg + (size_t) (n_commit - 1) * M.hp.n_vocab;
-
-                            if (stop_at >= 0) break;
-                            if (bonus == tok.eos || bonus == end_sampling) break;
-                            ++n;
-                            if (!on_token(bonus)) break;
-                            if (n >= g.max_tokens) { st.finish = "length"; break; }
-                            if (E.pos >= E.n_ctx) { st.finish = "length"; break; }
-                            anchor = bonus;
-                        }
-                        last_logits.assign(lg, lg + M.hp.n_vocab);
-                    }
+        const decode_result r = decode_tokens(
+            E, D, draft_n, sm, M.hp.n_vocab, tok.eos, end_sampling, g.max_tokens, lg, on_token,
+            [&](int p0, const int32_t * committed, int n_commit, int n_invalidated) {
+                for (int j = 0; j < n_commit; ++j) {
+                    set_cell(p0 + j, committed[j]);
+                    toks.push_back(committed[j]);
                 }
-            }
-        }
-
-        st.completion_tokens = n;
+                for (int j = 0; j < n_invalidated; ++j) set_cell(p0 + n_commit + j, -1);
+            });
+        last_logits.assign(r.last_logits, r.last_logits + M.hp.n_vocab);
+        if (r.hit_length) st.finish = "length";
+        st.completion_tokens = r.generated;
+        st.draft_proposed = r.draft_proposed;
+        st.draft_accepted = r.draft_accepted;
+        st.spec_steps = r.spec_steps;
         st.t_prompt = t1 - t0;
         st.t_gen = now_s() - t1;
         if (D && st.spec_steps > 0) {
             fprintf(stderr,
                     "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc) | %s\n",
-                    st.prompt_tokens, st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt), n,
-                    n / std::max(1e-9, st.t_gen), (double) (st.draft_accepted + st.spec_steps) / st.spec_steps,
+                    st.prompt_tokens, st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt),
+                    st.completion_tokens, st.completion_tokens / std::max(1e-9, st.t_gen),
+                    (double) (st.draft_accepted + st.spec_steps) / st.spec_steps,
                     100.0 * st.draft_accepted / std::max(1, st.draft_proposed), st.finish.c_str());
         } else {
             fprintf(stderr, "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s | %s\n", st.prompt_tokens,
-                    st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt), n,
-                    n / std::max(1e-9, st.t_gen), st.finish.c_str());
+                    st.cached_tokens, (st.prompt_tokens - st.cached_tokens) / std::max(1e-9, st.t_prompt),
+                    st.completion_tokens, st.completion_tokens / std::max(1e-9, st.t_gen), st.finish.c_str());
         }
         return st;
     }
@@ -432,73 +400,101 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
         if ((int) ids->size() >= E.n_ctx) throw bad_request("prompt is " + std::to_string(ids->size()) + " tokens; context is " + std::to_string(E.n_ctx));
         const gen_params g = parse_gen(b, opt, (int) ids->size(), E.n_ctx);
         const bool stream = opt_get<bool>(b, "stream", false);
+        const bool want_lp = opt_get<bool>(b, "logprobs", false);
+        int top_lp = 0;
+        if (b.contains("top_logprobs") && !b["top_logprobs"].is_null()) {
+            top_lp = opt_get<int>(b, "top_logprobs", 0);
+            if (!want_lp) throw bad_request("'top_logprobs' requires 'logprobs: true'");
+            if (top_lp < 0 || top_lp > 20) throw bad_request("'top_logprobs' must be between 0 and 20");
+        }
         const bool usage_chunk = stream && b.contains("stream_options") && opt_get<bool>(b["stream_options"], "include_usage", false);
         const std::string id = random_id("chatcmpl-");
         const long created = (long) time(nullptr);
 
-        // runs the request; emit(delta json) streams a chunk (returns false if the client went away)
-        auto run = [&tok, S, ids, g, id, created, model_id = opt.model_id](const std::function<bool(const ojson &)> & emit,
-                                                                           std::string & content, std::string & reasoning,
-                                                                           ojson & calls) {
+        // runs the request; emit(delta, logprobs) streams a chunk (returns false if the client went away)
+        auto run = [&tok, S, ids, g, want_lp, top_lp](const std::function<bool(const ojson &, const ojson &)> & emit,
+                                                      std::string & content, std::string & reasoning, ojson & calls,
+                                                      ojson & lp_all) {
             std::lock_guard<std::mutex> lk(S->mu);
             output_parser parser(tok);
             stop_filter stops(g.stop);
             bool stop_hit = false, alive = true;
-            auto handle = [&](const output_parser::delta & d, bool final) {
+            ojson pending_lp = ojson::array();
+            auto handle = [&](const output_parser::delta & d, bool final, ojson * lp_entry) {
                 ojson delta = ojson::object();
                 if (!d.reasoning.empty()) { reasoning += d.reasoning; delta["reasoning_content"] = d.reasoning; }
                 std::string text = stop_hit ? "" : stops.push(d.content, stop_hit);
                 if (final && !stop_hit) text += stops.flush();
                 if (!text.empty()) { content += text; delta["content"] = text; }
+                if (lp_entry && !stop_hit) {
+                    lp_all.push_back(*lp_entry);
+                    pending_lp.push_back(std::move(*lp_entry));
+                }
                 for (const auto & c : d.calls) {
                     ojson tc = {{"index", calls.size()}, {"id", random_id("call_")}, {"type", "function"},
                                 {"function", {{"name", c.name}, {"arguments", c.arguments}}}};
                     calls.push_back(tc);
                     delta["tool_calls"].push_back(tc);
                 }
-                if (!delta.empty()) alive = emit(delta) && alive;
+                if (!delta.empty() || (final && !pending_lp.empty())) {
+                    ojson lp_chunk = nullptr;
+                    if (want_lp && !pending_lp.empty()) {
+                        lp_chunk = {{"content", std::move(pending_lp)}};
+                        pending_lp = ojson::array();
+                    }
+                    alive = emit(delta, lp_chunk) && alive;
+                }
             };
-            gen_stats st = S->generate(*ids, g, [&](int32_t t) {
-                handle(parser.push(t), false);
+            gen_stats st = S->generate(*ids, g, [&](int32_t t, const float * lg) {
+                const auto d = parser.push(t);
+                ojson lp_entry;
+                ojson * lp_ptr = nullptr;
+                if (want_lp && d.content_token && !stop_hit) {
+                    lp_entry = chat_logprob_entry(tok, lg, S->n_vocab(), t, top_lp);
+                    lp_ptr = &lp_entry;
+                }
+                handle(d, false, lp_ptr);
                 return alive && !stop_hit;
             });
-            handle(parser.flush(), true);
+            handle(parser.flush(), true, nullptr);
             if (!calls.empty()) st.finish = "tool_calls";
             return st;
         };
 
         if (!stream) {
             std::string content, reasoning;
-            ojson calls = ojson::array();
-            const gen_stats st = run([](const ojson &) { return true; }, content, reasoning, calls);
+            ojson calls = ojson::array(), lp_all = ojson::array();
+            const gen_stats st = run([](const ojson &, const ojson &) { return true; }, content, reasoning, calls, lp_all);
             ojson msg = {{"role", "assistant"}, {"content", content}};
             if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
             if (!calls.empty()) {
                 msg["tool_calls"] = calls;
                 for (auto & c : msg["tool_calls"]) c.erase("index");   // index belongs to stream deltas only
             }
+            const ojson lp_obj = want_lp ? ojson{{"content", std::move(lp_all)}} : ojson(nullptr);
             const ojson j = {{"id", id},
                              {"object", "chat.completion"},
                              {"created", created},
                              {"model", opt.model_id},
-                             {"choices", ojson::array({{{"index", 0}, {"message", msg}, {"logprobs", nullptr}, {"finish_reason", st.finish}}})},
+                             {"choices", ojson::array({{{"index", 0}, {"message", msg}, {"logprobs", lp_obj}, {"finish_reason", st.finish}}})},
                              {"usage", usage_json(st)}};
             res.set_content(dump(j), "application/json");
             return;
         }
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider("text/event-stream", [run, id, created, usage_chunk, model_id = opt.model_id](size_t, httplib::DataSink & sink) {
-            auto chunk = [&](const ojson & delta, const ojson & finish) {
+            auto chunk = [&](const ojson & delta, const ojson & lp, const ojson & finish) {
                 return ojson{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model_id},
-                             {"choices", ojson::array({{{"index", 0}, {"delta", delta}, {"logprobs", nullptr}, {"finish_reason", finish}}})}};
+                             {"choices", ojson::array({{{"index", 0}, {"delta", delta}, {"logprobs", lp}, {"finish_reason", finish}}})}};
             };
             auto write = [&](const std::string & s) { return sink.write(s.data(), s.size()); };
             std::string content, reasoning;
-            ojson calls = ojson::array();
-            bool alive = write(sse(chunk({{"role", "assistant"}, {"content", ""}}, nullptr)));
-            const gen_stats st = run([&](const ojson & d) { return alive = alive && write(sse(chunk(d, nullptr))); }, content, reasoning, calls);
+            ojson calls = ojson::array(), lp_all = ojson::array();
+            bool alive = write(sse(chunk({{"role", "assistant"}, {"content", ""}}, nullptr, nullptr)));
+            const gen_stats st = run([&](const ojson & d, const ojson & lp) { return alive = alive && write(sse(chunk(d, lp, nullptr))); },
+                                     content, reasoning, calls, lp_all);
             if (alive) {
-                write(sse(chunk(ojson::object(), st.finish)));
+                write(sse(chunk(ojson::object(), nullptr, st.finish)));
                 if (usage_chunk)
                     write(sse({{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model_id},
                                {"choices", ojson::array()}, {"usage", usage_json(st)}}));
@@ -527,23 +523,72 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
         if ((int) ids->size() >= E.n_ctx) throw bad_request("prompt longer than the context");
         const gen_params g = parse_gen(b, opt, (int) ids->size(), E.n_ctx);
         const bool stream = opt_get<bool>(b, "stream", false);
+        int top_lp = -1;
+        if (b.contains("logprobs") && !b["logprobs"].is_null()) {
+            if (b["logprobs"].is_boolean()) top_lp = b["logprobs"].get<bool>() ? 0 : -1;
+            else top_lp = opt_get<int>(b, "logprobs", -1);
+            if (top_lp < -1 || top_lp > 20) throw bad_request("'logprobs' must be between 0 and 20");
+        }
         const std::string id = random_id("cmpl-");
         const long created = (long) time(nullptr);
 
-        auto run = [&tok, S, ids, g](const std::function<bool(const std::string &)> & emit, std::string & text) {
+        struct cmpl_lp {
+            ojson tokens = ojson::array();
+            ojson token_logprobs = ojson::array();
+            ojson top_logprobs = ojson::array();
+            ojson text_offset = ojson::array();
+            bool empty() const { return tokens.empty(); }
+            ojson to_json() const {
+                return {{"tokens", tokens}, {"token_logprobs", token_logprobs},
+                        {"top_logprobs", top_logprobs}, {"text_offset", text_offset}};
+            }
+            void clear() { tokens.clear(); token_logprobs.clear(); top_logprobs.clear(); text_offset.clear(); }
+        };
+
+        auto run = [&tok, S, ids, g, top_lp](const std::function<bool(const std::string &, const ojson &)> & emit,
+                                             std::string & text, cmpl_lp & lp_all) {
             std::lock_guard<std::mutex> lk(S->mu);
             stop_filter stops(g.stop);
             std::string pending;
             bool stop_hit = false, alive = true;
-            gen_stats st = S->generate(*ids, g, [&](int32_t t) {
-                pending += tok.decode(t);
+            size_t tok_off = 0;
+            cmpl_lp pending_lp;
+            std::vector<std::pair<float, int32_t>> top;
+            gen_stats st = S->generate(*ids, g, [&](int32_t t, const float * lg) {
+                const std::string piece = tok.decode(t);
+                const size_t this_off = tok_off;
+                tok_off += piece.size();
+                pending += piece;
                 const std::string out = stops.push(take_utf8(pending), stop_hit);
-                if (!out.empty()) { text += out; alive = emit(out) && alive; }
+                if (top_lp >= 0 && !stop_hit) {
+                    const float lp = compute_logprob(lg, S->n_vocab(), t, top_lp, top);
+                    ojson top_map = ojson::object();
+                    for (const auto & [tlp, tid] : top) top_map[tok.decode(tid)] = tlp;
+                    lp_all.tokens.push_back(piece);
+                    lp_all.token_logprobs.push_back(lp);
+                    lp_all.top_logprobs.push_back(top_map);
+                    lp_all.text_offset.push_back(this_off);
+                    pending_lp.tokens.push_back(piece);
+                    pending_lp.token_logprobs.push_back(lp);
+                    pending_lp.top_logprobs.push_back(std::move(top_map));
+                    pending_lp.text_offset.push_back(this_off);
+                }
+                if (!out.empty()) {
+                    text += out;
+                    const ojson lp_chunk = (top_lp >= 0 && !pending_lp.empty()) ? pending_lp.to_json() : ojson(nullptr);
+                    pending_lp.clear();
+                    alive = emit(out, lp_chunk) && alive;
+                }
                 return alive && !stop_hit;
             });
             if (!stop_hit) {
                 const std::string out = stops.push(pending, stop_hit) + (stop_hit ? "" : stops.flush());
-                if (!out.empty()) { text += out; emit(out); }
+                if (!out.empty() || !pending_lp.empty()) {
+                    text += out;
+                    const ojson lp_chunk = (top_lp >= 0 && !pending_lp.empty()) ? pending_lp.to_json() : ojson(nullptr);
+                    pending_lp.clear();
+                    emit(out, lp_chunk);
+                }
             }
             return st;
         };
@@ -552,8 +597,10 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
         };
         if (!stream) {
             std::string text;
-            const gen_stats st = run([](const std::string &) { return true; }, text);
-            ojson j = body({{"index", 0}, {"text", text}, {"logprobs", nullptr}, {"finish_reason", st.finish}});
+            cmpl_lp lp_all;
+            const gen_stats st = run([](const std::string &, const ojson &) { return true; }, text, lp_all);
+            const ojson lp_obj = top_lp >= 0 ? lp_all.to_json() : ojson(nullptr);
+            ojson j = body({{"index", 0}, {"text", text}, {"logprobs", lp_obj}, {"finish_reason", st.finish}});
             j["usage"] = usage_json(st);
             res.set_content(dump(j), "application/json");
             return;
@@ -562,10 +609,11 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
         res.set_chunked_content_provider("text/event-stream", [run, body](size_t, httplib::DataSink & sink) {
             auto write = [&](const std::string & s) { return sink.write(s.data(), s.size()); };
             std::string text;
+            cmpl_lp lp_all;
             bool alive = true;
-            const gen_stats st = run([&](const std::string & t) {
-                return alive = alive && write(sse(body({{"index", 0}, {"text", t}, {"logprobs", nullptr}, {"finish_reason", nullptr}})));
-            }, text);
+            const gen_stats st = run([&](const std::string & t, const ojson & lp) {
+                return alive = alive && write(sse(body({{"index", 0}, {"text", t}, {"logprobs", lp}, {"finish_reason", nullptr}})));
+            }, text, lp_all);
             if (alive) {
                 write(sse(body({{"index", 0}, {"text", ""}, {"logprobs", nullptr}, {"finish_reason", st.finish}})));
                 write("data: [DONE]\n\n");

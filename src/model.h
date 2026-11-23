@@ -51,7 +51,7 @@ struct layer_weights {
 
 class model {
 public:
-    model(const std::string & path, vk_context & vk, bool verbose);
+    model(const std::string & path, vk_context & vk, bool verbose, bool requant_attn = false);
     ~model();
 
     std::unique_ptr<gguf_file> file;
@@ -74,5 +74,5 @@ private:
     struct alloc_t { uint64_t addr; uint8_t * host; };
     alloc_t gpu_alloc(size_t bytes);
     uint64_t upload_f32(const gguf_tensor & t);
-    gpu_mat upload_mat(const std::vector<const gguf_tensor *> & parts, bool force_f16 = false);
+    gpu_mat upload_mat(const std::vector<const gguf_tensor *> & parts, bool force_f16 = false, bool force_q4k = false);
 };

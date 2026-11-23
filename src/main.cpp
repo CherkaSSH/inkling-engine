@@ -2,6 +2,7 @@
 #include "chat.h"
 #include "dspark.h"
 #include "engine.h"
+#include "generate.h"
 #include "sampler.h"
 #include "server.h"
 #include "tokenizer.h"
@@ -37,6 +38,7 @@ static void usage() {
             "  --kbench        isolated kernel launch-shape sweep (development)\n"
             "  --ubatch N      prompt tokens per forward pass (1..1024, default 1024)\n"
             "  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n"
+            "  --requant-attn  requantize Q8_0 attention weights to Q4_K at load time (faster decode on IQ1_S)\n"
             "  --dspark [PATH] enable DSpark speculative decoding (default %s)\n"
             "  --draft-n N     DSpark draft tokens per step (1..7, default 3)\n"
             "  --serve [HOST:]PORT  OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)\n"
@@ -58,7 +60,8 @@ int main(int argc, char ** argv) {
     bool n_new_set = false;
     int cache_slots = 1;
     kv_type kv = kv_type::f16;
-    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false;
+    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false,
+         requant_attn = false;
     double effort = 0.9;
     sampler_params sp;
     for (int i = 1; i < argc; ++i) {
@@ -101,6 +104,7 @@ int main(int argc, char ** argv) {
             else if (k == "tq3") kv = kv_type::tq3;
             else die("--kv must be f16, tq4 or tq3");
         }
+        else if (a == "--requant-attn") requant_attn = true;
         else if (a == "--serve") serve = next();
         else if (a == "--cache-slots") cache_slots = std::stoi(next());
         else if (a == "-v") verbose = true;
@@ -128,7 +132,7 @@ int main(int argc, char ** argv) {
 
     vk_context vk;
     vk.init(verbose);
-    model M(model_path, vk, true);
+    model M(model_path, vk, true, requant_attn);
     tokenizer tok;
     tok.load(*M.file);
 
@@ -299,87 +303,22 @@ int main(int argc, char ** argv) {
             if (D) D->inject(E.taps_addr(), E.tap_stride(), p0, cn);
         });
         double t1 = now_s();
-        int n = 0, total_draft = 0, total_acc = 0, spec_steps = 0;
-
-        if (!D) {
-            for (; n < n_new; ++n) {
-                int32_t next = sm.sample(lg, M.hp.n_vocab);
-                if (next == tok.eos || next == end_sampling) break;
-                fputs(tok.decode(next).c_str(), stdout);
+        const decode_result r = decode_tokens(
+            E, D.get(), draft_n, sm, M.hp.n_vocab, tok.eos, end_sampling, n_new, lg,
+            [&](int32_t t, const float *) {
+                fputs(tok.decode(t).c_str(), stdout);
                 fflush(stdout);
-                if (E.pos >= E.n_ctx) break;
-                lg = E.forward(&next, 1, false);
-            }
-        } else if (n_new > 0) {
-            int32_t anchor = sm.sample(lg, M.hp.n_vocab);
-            if (anchor != tok.eos && anchor != end_sampling) {
-                fputs(tok.decode(anchor).c_str(), stdout);
-                fflush(stdout);
-                ++n;
-                std::vector<int32_t> dt, vt;
-                std::vector<dspark_draw> draws;
-                float uniforms[dspark::MAX_DRAFT];
-                while (n < n_new && E.pos < E.n_ctx) {
-                    const int room_ctx = E.n_ctx - E.pos - 1;
-                    const int room_gen = n_new - n;
-                    const int K = std::min({draft_n, room_ctx, room_gen - 1});
-                    const int p0 = E.pos;
-                    if (K <= 0) {
-                        lg = E.forward(&anchor, 1, false);
-                        D->inject(E.taps_addr(), E.tap_stride(), p0, 1);
-                        anchor = sm.sample(lg, M.hp.n_vocab);
-                        if (anchor == tok.eos || anchor == end_sampling) break;
-                        fputs(tok.decode(anchor).c_str(), stdout);
-                        fflush(stdout);
-                        ++n;
-                        continue;
-                    }
-                    if (sm.temp() > 0.0f) {
-                        for (int s = 0; s < K; ++s) uniforms[s] = sm.next_uniform();
-                    }
-                    D->draft(anchor, p0, K, sm.temp(), uniforms, dt, sm.temp() > 0.0f ? &draws : nullptr);
-                    vt.resize(K + 1);
-                    vt[0] = anchor;
-                    for (int s = 0; s < K; ++s) vt[s + 1] = dt[s];
-
-                    const float * all_lg = E.forward(vt.data(), K + 1, true);
-                    int32_t bonus = -1;
-                    const int n_acc = sm.verify_draft(all_lg, M.hp.n_vocab, K, dt.data(),
-                                                      sm.temp() > 0.0f ? draws.data() : nullptr, bonus);
-                    total_draft += K;
-                    total_acc += n_acc;
-                    ++spec_steps;
-
-                    int stop_at = -1;
-                    for (int s = 0; s < n_acc; ++s) {
-                        if (dt[s] == tok.eos || dt[s] == end_sampling) { stop_at = s; break; }
-                        fputs(tok.decode(dt[s]).c_str(), stdout);
-                        ++n;
-                        if (n >= n_new) { stop_at = s; break; }
-                    }
-                    fflush(stdout);
-
-                    const int n_commit = (stop_at >= 0) ? (stop_at + 1) : (n_acc + 1);
-                    E.pos = p0 + n_commit;
-                    D->inject(E.taps_addr(), E.tap_stride(), p0, n_commit);
-
-                    if (stop_at >= 0) break;
-                    if (bonus == tok.eos || bonus == end_sampling) break;
-                    fputs(tok.decode(bonus).c_str(), stdout);
-                    fflush(stdout);
-                    ++n;
-                    anchor = bonus;
-                }
-            }
-        }
+                return true;
+            });
         double t2 = now_s();
-        if (D && spec_steps > 0) {
+        if (D && r.spec_steps > 0) {
             fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc)]\n",
-                    ids.size(), ids.size() / std::max(1e-9, t1 - t0), n, n / std::max(1e-9, t2 - t1),
-                    (double) (total_acc + spec_steps) / spec_steps, 100.0 * total_acc / std::max(1, total_draft));
+                    ids.size(), ids.size() / std::max(1e-9, t1 - t0), r.generated, r.generated / std::max(1e-9, t2 - t1),
+                    (double) (r.draft_accepted + r.spec_steps) / r.spec_steps,
+                    100.0 * r.draft_accepted / std::max(1, r.draft_proposed));
         } else {
-            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s]\n", ids.size(), ids.size() / (t1 - t0), n,
-                    n / std::max(1e-9, t2 - t1));
+            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s]\n", ids.size(),
+                    ids.size() / std::max(1e-9, t1 - t0), r.generated, r.generated / std::max(1e-9, t2 - t1));
         }
     };
 

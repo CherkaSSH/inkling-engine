@@ -293,7 +293,7 @@ void engine::xmx_dense(const gpu_mat & w, uint64_t X, uint32_t xstride, uint32_t
     p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.X = X; p.Y = Y;
     p.K = w.K; p.M = r_end; p.blk_row = w.blk_row; p.ntok = ntok; p.xstride = xstride; p.ystride = ystride; p.yoff = yoff;
     p.r_begin = r_begin;
-    dispatch(pipe(std::string("mm_dense_") + tname(w.type), 256, 16), &p, (ntok + 63) / 64, (r_end - r_begin + 63) / 64, 1, barrier);
+    dispatch(pipe(std::string("mm_dense_") + tname(w.type), 256, 8), &p, (ntok + 127) / 128, (r_end - r_begin + 63) / 64, 1, barrier);
 }
 
 // f16 copy of n f32 values (n a multiple of 8) for the XMX matmul's activation loads
@@ -388,10 +388,14 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
     } else {            // XMX matmul on f16 activations, one dispatch per input segment
         to_f16(b_xn, ntok * nin * E, b_x16);
         for (const auto & g : L.attn_in) {
-            const uint32_t bounds[4] = {0, g.b1, g.b2, g.w.M};
-            for (int s = 0; s < 3; ++s) {
-                if (bounds[s] == bounds[s + 1]) continue;
-                xmx_dense(g.w, b_x16 + (nin == 3 ? s : 0) * E * 2, nin * E, bounds[s], bounds[s + 1], b_qkv, QKV_STRIDE, g.yoff, false);
+            if (nin == 1) {
+                xmx_dense(g.w, b_x16, E, 0, g.w.M, b_qkv, QKV_STRIDE, g.yoff, false);
+            } else {
+                const uint32_t bounds[4] = {0, g.b1, g.b2, g.w.M};
+                for (int s = 0; s < 3; ++s) {
+                    if (bounds[s] == bounds[s + 1]) continue;
+                    xmx_dense(g.w, b_x16 + s * E * 2, nin * E, bounds[s], bounds[s + 1], b_qkv, QKV_STRIDE, g.yoff, false);
+                }
             }
         }
         vk.barrier(cb);
@@ -418,7 +422,7 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         } p{b_q, b_r, b_qkv, k_cache[slot], v_cache[slot], L.rel_bias, b_x16,
             pos0, (uint32_t) ntok, cells[slot], swa ? (uint32_t) hp.n_swa : 0u,
             (uint32_t) hp.n_rel_extent, 0u, 1.0f / sqrtf((float) hp.head_dim), 0.0f};
-        dispatch(pipe("attn_prefill_f16", 512, 16), &p, hp.n_head, (ntok + 31) / 32);
+        dispatch(pipe("attn_prefill_f16", 256, 8), &p, hp.n_head, (ntok + 31) / 32);
     } else {
         uint32_t n = pos0 + ntok;
         if (swa && n > (uint32_t) hp.n_swa) n = hp.n_swa;

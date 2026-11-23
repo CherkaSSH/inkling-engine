@@ -64,6 +64,21 @@ void main() {
 
     for (uint k0 = 0; k0 < pc.K; k0 += BK) {
         const uint u0 = k0 / UNIT;
+#if defined(TYPE_Q8_0)
+        {
+            // BM=64 x (BK/16=8) = 512 == NTH: 1 coalesced uvec4 load per thread
+            const uint i = tid >> 3, c16 = tid & 7u;
+            const uint u = u0 + (c16 >> 1), hf = c16 & 1u;
+            const rowp P = row_base(Wq, Ws, Wh, min(r0 + i, pc.M - 1u), pc.blk_row);
+            const uvec4 wv = PU32x4(P.q).v[2u * u + hf];
+            const float sc = float(PF16(P.s).v[u]);
+            const uint base = i * STR_A + 8u * c16;
+            const uvec4 pk0 = pk8(wv.x, wv.y, true, sc, 0.0);
+            s_a[base] = pk0.x; s_a[base + 1u] = pk0.y; s_a[base + 2u] = pk0.z; s_a[base + 3u] = pk0.w;
+            const uvec4 pk1 = pk8(wv.z, wv.w, true, sc, 0.0);
+            s_a[base + 4u] = pk1.x; s_a[base + 5u] = pk1.y; s_a[base + 6u] = pk1.z; s_a[base + 7u] = pk1.w;
+        }
+#else
         if (tid < BM * units_per_chunk) {
             const uint i = tid / units_per_chunk, u = u0 + tid % units_per_chunk;
             const WU w = wload(row_base(Wq, Ws, Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
@@ -78,6 +93,7 @@ void main() {
                 }
             }
         }
+#endif
         [[unroll]] for (uint kh = 0; kh < BK; kh += BK_B) {
             const uint k8_base = (k0 + kh) >> 3;
             const uint col = tid >> 3, k8 = tid & 7u;
