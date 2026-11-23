@@ -1,0 +1,79 @@
+// Forward pass of Inkling 2 Mini on the GPU: one command buffer per call, recorded on the fly.
+#pragma once
+#include "model.h"
+#include "vk.h"
+
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// KV-cache storage: f16, or TurboQuant (rotated Lloyd-Max codes, shaders/turboquant.glsl) at 4 / 3 bits
+enum class kv_type { f16, tq4, tq3 };
+inline const char * kv_name(kv_type k) { return k == kv_type::f16 ? "f16" : k == kv_type::tq4 ? "tq4" : "tq3"; }
+
+class engine {
+public:
+    static constexpr int MAX_T = 128;        // tokens per forward call (prefill chunk)
+    static constexpr int NT = 8;             // token tile of the batched kernels; the decode MoE path takes <= NT tokens
+    static constexpr int RING = 16;          // conv history ring (positions)
+    static constexpr int NSPLIT_MAX = 64;
+
+    engine(model & m, vk_context & vk, int n_ctx, kv_type kv, bool verbose);
+    ~engine();
+
+    // Runs tokens at positions [pos, pos+n). Logits of the last token (all n if all_logits), unpadded vocab.
+    const float * forward(const int32_t * toks, int n, bool all_logits);
+    // process a long prompt in chunks of ubatch (<= MAX_T) tokens; returns the last token's logits
+    const float * prefill(const std::vector<int32_t> & toks);
+    void kbench();   // development aid: isolated kernel timings
+    void reset() { pos = 0; }
+
+    int pos = 0;
+    int n_ctx;
+    kv_type kv;
+    int ubatch = MAX_T;
+    bool profile = false;
+    std::vector<std::pair<std::string, double>> prof;   // per-dispatch-kind GPU time (ms), when profile
+    struct { double embed = 0, record = 0, gpu = 0; int calls = 0; } timing;   // host-side seconds per phase
+
+private:
+    model & M;
+    vk_context & vk;
+    const hparams & hp;
+    std::unordered_map<std::string, vk_pipeline> pipes;
+    const vk_pipeline & pipe(const std::string & name, uint32_t wg, uint32_t subgroup, std::vector<uint32_t> extra = {});
+
+    // buffers
+    vk_buffer act, conv, out_logits;
+    std::vector<vk_buffer> kv_bufs;   // one K+V buffer per cache slot
+    uint64_t b_emb, b_A, b_B, b_F, b_h6, b_h12[2], b_out17[2];
+    uint64_t b_mix, b_msg, b_ctl, b_g, b_moe_in, b_moe_ctl, b_xn, b_moe_xn, b_inv_mix, b_inv_msg, b_inv_ffn;
+    uint64_t b_qkv, b_q, b_r, b_attn, b_part, b_logit, b_ids, b_wts, b_counter, b_fin;
+    uint64_t b_xnq, b_moeq, b_attnq, b_actq, b_finq;   // int8 activation blobs (shaders/common.glsl)
+    uint64_t b_cnt, b_off, b_list, b_mo;                // batched MoE: routing groups, per-entry down outputs
+    uint8_t * h_emb;
+    std::vector<uint64_t> k_cache, v_cache, ring;   // per slot
+    std::vector<uint32_t> cells;                     // per slot
+    std::vector<bool> slot_swa;
+    int swa_cells;
+
+    // recording state
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    int ntok = 0;
+    std::vector<std::string> ts_names;
+    void dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool barrier = true);
+
+    void mix(const std::vector<uint64_t> & states, uint64_t query, int nq, uint64_t out, const uint64_t * nw,
+             uint64_t inv = 0, uint64_t outq = 0, bool barrier = true);
+    void norm(const uint64_t * src, uint32_t s_stride, const uint64_t * nw, int n, uint64_t out, uint64_t outq);
+    // epilogue operands of mvq: EPI 2 = short conv (ring, conv_w, channel offset) + residual unless blockstart
+    struct mvq_epi {
+        uint64_t ring = 0, conv_w = 0, res = 0;
+        uint32_t chan_off = 0, blockstart = 0, rows = 0;   // rows: override M (0 = all rows)
+    };
+    void mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint32_t b1, uint32_t b2, uint64_t Y, uint32_t ystride,
+             uint32_t yoff, int epi, const mvq_epi & e, int n, bool barrier = true);
+    uint64_t layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<uint64_t> & blocks,
+                   const std::vector<uint64_t> * bank, uint64_t bank_out);
+    void output(uint64_t cur, const std::vector<uint64_t> & blocks, bool all_logits);
+};

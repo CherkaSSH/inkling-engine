@@ -1,0 +1,587 @@
+#include "engine.h"
+#include "util.h"
+
+#include <cmath>
+
+struct shader_blob { const char * name; const uint32_t * code; size_t size; };
+#include "shader_registry.inc"
+
+// push-constant blocks, mirroring the GLSL declarations
+struct mv_push {   // mvq.comp and mv.comp (router)
+    uint64_t Wq, Ws, Wh, Wg, X0, X1, X2, Y, E0, E1, E2, E3;
+    uint32_t K, M, b1, b2, xstride, ystride, blk_row, yoff, pos0, chan_off, ring, blockstart;
+    float cap;
+    uint32_t ntok, ring_stride, nwg;
+};
+struct gu_push {
+    uint64_t Wq, Ws, Wh, Wg, X, ACT, IDS, es_q, es_s, es_h;
+    uint32_t K, n_ff, blk_row, n_used;
+    float beta, lb;
+    uint32_t xstride, astride;
+};
+struct down_push {
+    uint64_t Wq, Ws, Wh, Wg, ACT, IDS, WTS, Y, es_q, es_s, es_h, RING, CW, RES;
+    uint32_t K, M, blk_row, n_used, ntok, pos0, ring, ring_stride, chan_off, astride, pad1, pad2;
+};
+struct mix_push {
+    uint64_t S[6]; uint64_t Q, O; uint64_t NW[4]; uint64_t INV, OQ;
+    uint32_t s_stride, o_stride, o_qstride, pad0;
+};
+struct ctrl_push {
+    uint64_t W, CUR, MSG, G, OUT, INVC, INVM;
+    uint32_t cur_cs, cur_ts, cbase, out_cs, out_ts, n, rank, invc_cs, invc_ts, pad0, pad1, pad2;
+};
+struct prep_push {
+    uint64_t QKV, KC, VC, RING, KCONV, VCONV, QCLIP, RCLIP, QOUT, ROUT;
+    uint32_t pos0, ntok, cells, ring, full, pad0;
+    float alpha, inv_floor, qk_clip, rel_clip;
+};
+struct attn_push {
+    uint64_t Q, R, QKV, KC, VC, RELB, PART;
+    uint32_t pos0, ntok, cells, window, extent, nsplit, pad0, pad1;
+    float scale, pad2;
+};
+struct comb_push { uint64_t PART, QKV, OUT, OUTQ; uint32_t nsplit, pad; };
+struct router_push {
+    uint64_t W, X, Y, BIAS, IDS, WTS, COUNTER;
+    uint32_t K, M, blk_row, ntok, xstride, nwg;
+    float scale, pad;
+};
+struct route_push { uint64_t IDS, CNT, OFF, LIST; uint32_t n_entries, n_expert; };
+struct gumm_push {
+    uint64_t Wq, Ws, Wh, Wg, X, ACT, CNT, OFF, LIST, es_q, es_s, es_h;
+    uint32_t K, n_ff, blk_row, n_used;
+    float beta, lb;
+    uint32_t xstride, astride;
+};
+struct dmm_push {
+    uint64_t Wq, Ws, Wh, Wg, ACT, WTS, MO, CNT, OFF, LIST, es_q, es_s, es_h;
+    uint32_t K, M, blk_row, astride;
+};
+struct comb_moe_push {
+    uint64_t MO, Y, RES, RING, CW;
+    uint32_t M, n_used, ntok, pos0, ring, ring_stride, chan_off, pad;
+};
+
+static constexpr uint32_t QKV_STRIDE = 8664, CONV_CH = 6656;
+static constexpr uint32_t MV_WG = 64;    // matvec workgroup size
+static constexpr uint32_t R_ROWS = 2;    // rows per lane group
+
+// int8 activation blob bytes for K elements: K quants + K/16 (scale, sum) pairs
+static constexpr uint32_t blob(uint32_t K) { return K + K / 2; }
+
+static const char * tname(uint32_t t) {
+    switch (t) {
+        case T_Q4_K: return "Q4_K"; case T_Q6_K: return "Q6_K"; case T_Q8_0: return "Q8_0"; case T_Q5_0: return "Q5_0";
+        case T_Q2_0: return "Q2_0"; case T_IQ1_S: return "IQ1_S"; case T_F16: return "F16";
+    }
+    die("no kernel for type %u", t);
+}
+// elements per integer-dot unit (shaders/quantq.glsl)
+static uint32_t unit_of(uint32_t t) {
+    switch (t) {
+        case T_Q4_K: case T_Q8_0: case T_Q5_0: return 32;
+        case T_Q6_K: case T_Q2_0: case T_IQ1_S: return 16;
+    }
+    die("no integer-dot kernel for type %u", t);
+}
+// lanes per row: keep ~6-12 units per lane and an even split
+static uint32_t lpr_for(uint32_t t, uint32_t K) {
+    const uint32_t units = K / unit_of(t);
+    if (units % 8 == 0 && units >= 48) return 8;      // measured best for Q4_K/Q6_K/IQ1_S at K=2304..3072
+    if (units % 16 == 0) return 16;
+    return 4;
+}
+static std::string mvq_name(uint32_t t, int nt, int epi, uint32_t lpr, uint32_t r) {
+    return std::string("mvq_") + tname(t) + "_n" + std::to_string(nt) + "_e" + std::to_string(epi) + "_l" + std::to_string(lpr) +
+           "_r" + std::to_string(r);
+}
+
+engine::engine(model & m, vk_context & vk_, int n_ctx_, kv_type kv_, bool verbose)
+    : n_ctx(n_ctx_), kv(kv_), M(m), vk(vk_), hp(m.hp) {
+    const int n_slots = hp.n_slots();
+    const size_t E = hp.n_embd, T = MAX_T;
+    swa_cells = hp.n_swa + MAX_T;
+
+    // activations
+    size_t off = 0;
+    auto take = [&](size_t bytes) { size_t o = off; off += (bytes + 255) & ~size_t(255); return o; };
+    const size_t V = T * E * 4;   // one f32 vector per token
+    size_t o_emb = take(V), o_A = take(V), o_B = take(V), o_F = take(V), o_h6 = take(V);
+    size_t o_h12a = take(V), o_h12b = take(V), o_o17a = take(V), o_o17b = take(V);
+    size_t o_mix = take(3 * V), o_msg = take(4 * V), o_ctl = take(3 * V), o_g = take(T * 4 * 64 * 4);
+    size_t o_xn = take(3 * V), o_moe_xn = take(V), o_inv = take(T * 16 * 4);
+    size_t o_moe_in = take(V), o_moe_ctl = take(V), o_qkv = take(T * QKV_STRIDE * 4), o_q = take(T * 3072 * 4);
+    // attention partials: decode uses up to NSPLIT_MAX splits for <= NT tokens, batches use one split
+    size_t o_r = take(T * 384 * 4), o_attn = take(T * 3072 * 4);
+    size_t o_part = take(std::max<size_t>(NT * NSPLIT_MAX, T) * 24 * 130 * 4);
+    size_t o_logit = take(T * 128 * 4), o_ids = take(T * 8 * 4), o_wts = take(T * 8 * 4), o_counter = take(64);
+    size_t o_fin = take(V);
+    size_t o_xnq = take(T * 3 * blob(E)), o_moeq = take(T * blob(E)), o_attnq = take(T * blob(3072));
+    size_t o_actq = take(T * 8 * blob(hp.n_ff_exp)), o_finq = take(T * blob(E));
+    size_t o_cnt = take(hp.n_expert * 4), o_off = take(hp.n_expert * 4), o_list = take(T * 8 * 4), o_mo = take(T * 8 * V / T);
+    act = vk.alloc(off, "activations");
+    memset(act.host, 0, off);
+    const uint64_t a = act.addr;
+    b_emb = a + o_emb; b_A = a + o_A; b_B = a + o_B; b_F = a + o_F; b_h6 = a + o_h6;
+    b_h12[0] = a + o_h12a; b_h12[1] = a + o_h12b; b_out17[0] = a + o_o17a; b_out17[1] = a + o_o17b;
+    b_mix = a + o_mix; b_msg = a + o_msg; b_ctl = a + o_ctl; b_g = a + o_g; b_moe_in = a + o_moe_in; b_moe_ctl = a + o_moe_ctl;
+    b_xn = a + o_xn; b_moe_xn = a + o_moe_xn;
+    b_inv_mix = a + o_inv; b_inv_msg = b_inv_mix + T * 4 * 4; b_inv_ffn = b_inv_msg + T * 4 * 4;
+    b_qkv = a + o_qkv; b_q = a + o_q; b_r = a + o_r; b_attn = a + o_attn; b_part = a + o_part;
+    b_logit = a + o_logit; b_ids = a + o_ids; b_wts = a + o_wts; b_counter = a + o_counter; b_fin = a + o_fin;
+    b_xnq = a + o_xnq; b_moeq = a + o_moeq; b_attnq = a + o_attnq; b_actq = a + o_actq; b_finq = a + o_finq;
+    b_cnt = a + o_cnt; b_off = a + o_off; b_list = a + o_list; b_mo = a + o_mo;
+    h_emb = act.host + o_emb;
+
+    // KV cache and conv rings, per cache slot (one buffer per slot keeps long contexts under maxBufferSize).
+    // Row = one kv head of one cell: f16 = 256 B; TurboQuant = codes (64 / 48 B) + f32 scale in a scale plane
+    const size_t codes = kv == kv_type::f16 ? hp.head_dim * 2 : kv == kv_type::tq4 ? 64 : 48;
+    const size_t scale = kv == kv_type::f16 ? 0 : 4;
+    size_t kv_bytes = 0;
+    slot_swa.resize(n_slots);
+    cells.resize(n_slots);
+    conv = vk.alloc((size_t) n_slots * RING * CONV_CH * 4, "conv state");
+    for (int s = 0; s < n_slots; ++s) {
+        const int p = s < hp.n_layer ? s : hp.loop_start + (s - hp.n_layer) % (hp.loop_end - hp.loop_start);
+        slot_swa[s] = hp.is_swa[p];
+        cells[s] = slot_swa[s] ? swa_cells : n_ctx;
+        const size_t rows = (size_t) cells[s] * hp.n_head_kv;
+        const size_t plane = (rows * (codes + scale) + 255) & ~size_t(255);
+        kv_bufs.push_back(vk.alloc(2 * plane, "kv cache"));
+        kv_bytes += 2 * plane;
+        k_cache.push_back(kv_bufs.back().addr);
+        v_cache.push_back(kv_bufs.back().addr + plane);
+        ring.push_back(conv.addr + (size_t) s * RING * CONV_CH * 4);
+    }
+    out_logits = vk.alloc(NT * (size_t) hp.n_vocab_padded * 4, "logits", true);
+    if (verbose)
+        fprintf(stderr, "engine: ctx %d, kv cache %s %.0f MiB, conv state %.0f MiB, activations %.0f MiB\n", n_ctx,
+                kv_name(kv), kv_bytes / 1048576.0, conv.size / 1048576.0, act.size / 1048576.0);
+}
+
+engine::~engine() {
+    for (auto & [k, p] : pipes) {
+        vkDestroyPipeline(vk.dev, p.pipe, nullptr);
+        vkDestroyPipelineLayout(vk.dev, p.layout, nullptr);
+    }
+    vk.free(act);
+    for (auto & b : kv_bufs) vk.free(b);
+    vk.free(conv);
+    vk.free(out_logits);
+}
+
+const vk_pipeline & engine::pipe(const std::string & name, uint32_t wg, uint32_t subgroup, std::vector<uint32_t> extra) {
+    std::string key = name + "/" + std::to_string(wg);
+    for (auto v : extra) key += "," + std::to_string(v);
+    auto it = pipes.find(key);
+    if (it != pipes.end()) return it->second;
+    for (const auto & b : shader_blobs) {
+        if (name == b.name) {
+            vk_spec spec;
+            spec.values = {wg};
+            spec.values.insert(spec.values.end(), extra.begin(), extra.end());
+            return pipes.emplace(key, vk.pipeline(b.name, b.code, b.size, 192, spec, subgroup)).first->second;
+        }
+    }
+    die("shader %s not built", name.c_str());
+}
+
+void engine::dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy, uint32_t gz, bool barrier) {
+    vk.dispatch(cb, p, push, gx, gy, gz);
+    if (profile) {
+        ts_names.push_back(p.name);
+        vk.barrier(cb);
+        vk.timestamp(cb, (uint32_t) ts_names.size());
+    } else if (barrier) {
+        vk.barrier(cb);
+    }
+}
+
+void engine::mix(const std::vector<uint64_t> & states, uint64_t query, int nq, uint64_t out, const uint64_t * nw,
+                 uint64_t inv, uint64_t outq, bool barrier) {
+    if (states.size() > 6) die("mix: too many states");
+    mix_push p{};
+    for (size_t i = 0; i < states.size(); ++i) p.S[i] = states[i];
+    for (int q = 0; q < nq; ++q) p.NW[q] = nw ? nw[q] : 0;
+    p.Q = query; p.O = out; p.INV = inv; p.OQ = outq;
+    p.s_stride = hp.n_embd; p.o_stride = nq * hp.n_embd; p.o_qstride = hp.n_embd;
+    dispatch(pipe("mix", 576, 32, {(uint32_t) states.size(), (uint32_t) nq}), &p, ntok, 1, 1, barrier);
+}
+
+// RMSNorm (weighted) of n vectors src[q] (token stride s_stride floats) into out[t][q][n_embd] (+ int8 blobs)
+void engine::norm(const uint64_t * src, uint32_t s_stride, const uint64_t * nw, int n, uint64_t out, uint64_t outq) {
+    mix_push p{};
+    for (int q = 0; q < n; ++q) { p.S[q] = src[q]; p.NW[q] = nw[q]; }
+    p.O = out; p.OQ = outq; p.s_stride = s_stride; p.o_stride = n * hp.n_embd; p.o_qstride = hp.n_embd;
+    dispatch(pipe("norm", 576, 32, {1, (uint32_t) n}), &p, ntok);
+}
+
+void engine::mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint32_t b1, uint32_t b2, uint64_t Y,
+                 uint32_t ystride, uint32_t yoff, int epi, const mvq_epi & e, int n, bool barrier) {
+    mv_push p{};
+    p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid;
+    p.X0 = X[0]; p.X1 = X[1]; p.X2 = X[2];
+    p.Y = Y; p.K = w.K; p.M = e.rows ? e.rows : w.M; p.b1 = b1; p.b2 = b2;
+    p.xstride = xstride; p.ystride = ystride; p.blk_row = w.blk_row; p.yoff = yoff; p.ntok = n;
+    p.E0 = e.ring; p.E1 = e.conv_w; p.E2 = e.res; p.pos0 = (uint32_t) pos; p.chan_off = e.chan_off; p.ring = RING;
+    p.ring_stride = CONV_CH; p.blockstart = e.blockstart; p.cap = hp.softcap;
+    const uint32_t lpr = lpr_for(w.type, w.K), rows = MV_WG / lpr * R_ROWS;
+    dispatch(pipe(mvq_name(w.type, n == 1 ? 1 : NT, epi, lpr, R_ROWS), MV_WG, 16), &p, (p.M + rows - 1) / rows, 1, 1, barrier);
+}
+
+// one transformer layer in cache slot `slot` (physical weights ip). Returns the output buffer.
+uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<uint64_t> & blocks,
+                       const std::vector<uint64_t> * bank, uint64_t bank_out) {
+    const auto & L = M.layers[ip];
+    const bool swa = hp.is_swa[ip];
+    const uint32_t E = hp.n_embd;
+    const int nt = ntok == 1 ? 1 : NT;
+    const uint32_t pos0 = (uint32_t) pos;
+
+    // ---- attention inputs: depth mix (+ loop controllers), normalized, as int8 blobs -----------
+    uint64_t nw[3];
+    if (swa) nw[0] = nw[1] = nw[2] = L.attn_norm;
+    else { nw[0] = L.q_norm; nw[1] = L.k_norm; nw[2] = L.v_norm; }
+    const int nin = swa && !bank ? 1 : 3;   // distinct attention inputs
+    if (!bank) {
+        if (L.attn_res_query) {
+            std::vector<uint64_t> st = blocks;
+            st.push_back(in);
+            if (L.attn_res_nq != nin) die("layer %d: unexpected attn_res_query width", ip);
+            mix(st, L.attn_res_query, nin, b_xn, nw, 0, b_xnq);
+        } else {
+            const uint64_t src[3] = {in, in, in};
+            norm(src, E, nw, nin, b_xn, b_xnq);
+        }
+    } else {
+        std::vector<uint64_t> st = blocks;
+        st.push_back(in);
+        mix(st, L.attn_res_query, L.attn_res_nq, b_mix, nullptr, b_inv_mix, 0, false);
+        std::vector<uint64_t> bs = *bank;
+        bs.push_back(bank_out);
+        mix(bs, L.msg_query, 4, b_msg, nullptr, b_inv_msg);
+        // q, k, v controllers: cur = mixed input j, msg = b_msg[t][j]
+        ctrl_push c{};
+        c.W = L.ctrl; c.CUR = b_mix; c.MSG = b_msg; c.G = b_g; c.OUT = b_ctl; c.INVC = b_inv_mix; c.INVM = b_inv_msg;
+        c.cur_cs = L.attn_res_nq == 3 ? E : 0; c.cur_ts = L.attn_res_nq * E; c.cbase = 0;
+        c.invc_cs = L.attn_res_nq == 3 ? 1 : 0; c.invc_ts = L.attn_res_nq;
+        c.out_cs = E; c.out_ts = 3 * E; c.n = E; c.rank = hp.gate_rank;
+        dispatch(pipe("ctrl_down", 64, 32), &c, hp.gate_rank, 3, ntok);
+        dispatch(pipe("ctrl_apply", 256, 32), &c, (E + 255) / 256, 3, ntok);
+        const uint64_t src[3] = {b_ctl, b_ctl + E * 4, b_ctl + 2 * E * 4};
+        norm(src, 3 * E, nw, 3, b_xn, b_xnq);
+    }
+    uint64_t X[3];
+    for (int j = 0; j < 3; ++j) X[j] = b_xnq + (nin == 3 ? j : 0) * blob(E);
+
+    // ---- fused projections (rows pick their input segment) --------------------------------------
+    for (size_t gi = 0; gi < L.attn_in.size(); ++gi) {
+        const auto & g = L.attn_in[gi];
+        mvq(g.w, X, nin * blob(E), g.b1, g.b2, b_qkv, QKV_STRIDE, g.yoff, 0, {}, ntok, gi + 1 == L.attn_in.size());
+    }
+
+    // ---- conv / clip / cache write -------------------------------------------------------------
+    {
+        prep_push p{};
+        p.QKV = b_qkv; p.KC = k_cache[slot]; p.VC = v_cache[slot]; p.RING = ring[slot];
+        p.KCONV = L.k_conv; p.VCONV = L.v_conv; p.QCLIP = L.q_clip; p.RCLIP = L.rel_clip;
+        p.QOUT = b_q; p.ROUT = b_r;
+        p.pos0 = pos0; p.ntok = ntok; p.cells = cells[slot]; p.ring = RING; p.full = swa ? 0 : 1;
+        p.alpha = hp.log_alpha; p.inv_floor = 1.0f / hp.log_floor; p.qk_clip = hp.qk_clip; p.rel_clip = hp.rel_clip;
+        dispatch(pipe(std::string("attn_prep_") + kv_name(kv), 128, 32), &p, 41);
+    }
+    // ---- attention ---------------------------------------------------------------------------
+    uint32_t nsplit;
+    {
+        uint32_t n = pos0 + ntok;
+        if (swa && n > (uint32_t) hp.n_swa) n = hp.n_swa;
+        nsplit = ntok > NT ? 1 : std::min<uint32_t>(NSPLIT_MAX, std::max<uint32_t>(1, (n + 127) / 128));
+        attn_push p{};
+        p.Q = b_q; p.R = b_r; p.QKV = b_qkv; p.KC = k_cache[slot]; p.VC = v_cache[slot]; p.RELB = L.rel_bias; p.PART = b_part;
+        p.pos0 = pos0; p.ntok = ntok; p.cells = cells[slot]; p.window = swa ? hp.n_swa : 0; p.extent = hp.n_rel_extent;
+        p.nsplit = nsplit; p.scale = 1.0f / sqrtf((float) hp.head_dim);
+        dispatch(pipe(std::string("attn_") + kv_name(kv), 128, 16), &p, hp.n_head_kv, nsplit, ntok);
+    }
+    {
+        comb_push p{};
+        p.PART = b_part; p.QKV = b_qkv; p.OUT = b_attn; p.OUTQ = b_attnq; p.nsplit = nsplit;
+        dispatch(pipe(std::string("attn_combine_") + kv_name(kv), 128, 32), &p, hp.n_head, ntok);
+    }
+    // ---- output projection + post-conv + residual (or new block) -------------------------------
+    const bool block_start = ip % hp.block_size == 0;
+    {
+        const uint64_t Xa[3] = {b_attnq, b_attnq, b_attnq};
+        mvq_epi e;
+        e.ring = ring[slot]; e.conv_w = L.attn_post_conv; e.res = in; e.chan_off = 2048; e.blockstart = block_start;
+        mvq(L.wo, Xa, blob(3072), L.wo.M, L.wo.M, b_F, E, 0, 2, e, ntok);
+    }
+    if (block_start) blocks.push_back(in);
+
+    // ---- MoE ----------------------------------------------------------------------------------
+    {
+        std::vector<uint64_t> st = blocks;
+        st.push_back(b_F);
+        if (!bank) mix(st, L.ffn_res_query, 1, b_moe_xn, &L.ffn_norm, 0, b_moeq);
+        else mix(st, L.ffn_res_query, 1, b_moe_in, nullptr, b_inv_ffn);
+    }
+    if (bank) {
+        ctrl_push c{};
+        c.W = L.ctrl; c.CUR = b_moe_in; c.MSG = b_msg; c.G = b_g; c.OUT = b_moe_ctl; c.INVC = b_inv_ffn; c.INVM = b_inv_msg;
+        c.cur_cs = 0; c.cur_ts = E; c.cbase = 3; c.out_cs = 0; c.out_ts = E; c.n = E; c.rank = hp.gate_rank;
+        c.invc_cs = 0; c.invc_ts = 1;
+        dispatch(pipe("ctrl_down", 64, 32), &c, hp.gate_rank, 1, ntok);
+        dispatch(pipe("ctrl_apply", 256, 32), &c, (E + 255) / 256, 1, ntok);
+        norm(&b_moe_ctl, E, &L.ffn_norm, 1, b_moe_xn, b_moeq);
+    }
+    {   // router (f32 weights and input, as the reference) + top-k
+        router_push p{};
+        p.W = L.router.q; p.X = b_moe_xn; p.Y = b_logit; p.BIAS = L.probs_b; p.IDS = b_ids; p.WTS = b_wts; p.COUNTER = b_counter;
+        p.K = L.router.K; p.M = L.router.M; p.blk_row = L.router.blk_row; p.ntok = ntok; p.xstride = E;
+        p.scale = hp.expert_scale;
+        // one 16-lane group per workgroup (2 rows): 64 workgroups keep the 1.2 MB of router weights streaming
+        p.nwg = (L.router.M + 1) / 2;
+        dispatch(pipe("router_n" + std::to_string(nt), 16, 16), &p, p.nwg);
+    }
+    const auto & wg = L.gate_up;
+    const auto & wd = L.down;
+    const uint32_t lpr_g = lpr_for(wg.type, wg.K), lpr_d = lpr_for(wd.type, wd.K);
+    const uint32_t n_ff = wg.M / 2;
+    if (ntok <= NT) {   // token-major: every (token, slot) pair streams its expert rows
+        gu_push p{};
+        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq; p.IDS = b_ids;
+        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h;
+        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
+        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(E); p.astride = blob(n_ff);
+        dispatch(pipe(std::string("moe_gu_") + tname(wg.type) + "_l" + std::to_string(lpr_g), 16 * lpr_g, 16), &p, n_ff / 32,
+                 hp.n_expert_used, ntok);
+
+        down_push d{};
+        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.IDS = b_ids; d.WTS = b_wts; d.Y = out;
+        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.RING = ring[slot]; d.CW = L.ffn_post_conv; d.RES = b_F;
+        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.n_used = hp.n_expert_used; d.ntok = ntok; d.pos0 = pos0;
+        d.ring = RING; d.ring_stride = CONV_CH; d.chan_off = 4352; d.astride = blob(wd.K);
+        const uint32_t rpw = 16 / lpr_d * R_ROWS;
+        dispatch(pipe(std::string("moe_down_") + tname(wd.type) + "_n" + std::to_string(nt) + "_l" + std::to_string(lpr_d) + "_r" +
+                          std::to_string(R_ROWS), 128, 16),
+                 &d, (wd.M + rpw - 1) / rpw);
+    } else {             // batch: group entries by expert so each expert's rows are read once per chunk
+        route_push r{b_ids, b_cnt, b_off, b_list, (uint32_t) ntok * hp.n_expert_used, (uint32_t) hp.n_expert};
+        dispatch(pipe("moe_route", 256, 32), &r, 1);
+
+        gumm_push p{};
+        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq;
+        p.CNT = b_cnt; p.OFF = b_off; p.LIST = b_list; p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h;
+        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
+        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(E); p.astride = blob(n_ff);
+        dispatch(pipe(std::string("moe_gu_mm_") + tname(wg.type) + "_l" + std::to_string(lpr_g), 32 * lpr_g, 16), &p, n_ff / 32,
+                 hp.n_expert);
+
+        dmm_push d{};
+        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.WTS = b_wts; d.MO = b_mo;
+        d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h;
+        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = blob(wd.K);
+        const uint32_t rows = MV_WG / lpr_d * R_ROWS;
+        dispatch(pipe(std::string("moe_down_mm_") + tname(wd.type) + "_l" + std::to_string(lpr_d) + "_r" + std::to_string(R_ROWS),
+                      MV_WG, 16),
+                 &d, (wd.M + rows - 1) / rows, hp.n_expert);
+
+        comb_moe_push c{};
+        c.MO = b_mo; c.Y = out; c.RES = b_F; c.RING = ring[slot]; c.CW = L.ffn_post_conv;
+        c.M = wd.M; c.n_used = hp.n_expert_used; c.ntok = ntok; c.pos0 = pos0; c.ring = RING; c.ring_stride = CONV_CH;
+        c.chan_off = 4352;
+        dispatch(pipe("moe_combine", 256, 32), &c, (wd.M + 31) / 32);
+    }
+    return out;
+}
+
+void engine::output(uint64_t cur, const std::vector<uint64_t> & blocks, bool all_logits) {
+    std::vector<uint64_t> st = blocks;
+    st.push_back(cur);
+    mix(st, M.output_res_query, 1, b_fin, &M.output_norm, 0, b_finq);
+    const int first = all_logits ? 0 : ntok - 1;
+    const uint64_t x = b_finq + (uint64_t) first * blob(hp.n_embd);
+    const uint64_t X[3] = {x, x, x};
+    mvq_epi e;
+    e.rows = hp.n_vocab;   // padded vocabulary rows are skipped
+    mvq(M.output, X, blob(hp.n_embd), hp.n_vocab, hp.n_vocab, out_logits.addr, hp.n_vocab, 0, hp.softcap > 0 ? 1 : 0, e,
+        ntok - first);
+}
+
+const float * engine::forward(const int32_t * toks, int n, bool all_logits) {
+    if (n < 1 || n > MAX_T) die("forward: 1..%d tokens per call", MAX_T);
+    if (all_logits && n > NT) die("forward: all_logits needs <= %d tokens", NT);
+    if (pos + n > n_ctx) die("context full (%d)", n_ctx);
+    ntok = n;
+    const double t0 = now_s();
+    for (int t = 0; t < n; ++t) M.embed(toks[t], (float *) h_emb + (size_t) t * hp.n_embd);
+    const double t1 = now_s();
+
+    cb = vk.begin();
+    ts_names.clear();
+    if (profile) vk.timestamp(cb, 0);
+
+    std::vector<uint64_t> blocks;
+    uint64_t cur = b_emb;
+    auto next_buf = [&](uint64_t avoid) { return avoid == b_A ? b_B : b_A; };
+    const int S = hp.loop_start, Eend = hp.loop_end, P = hp.n_passes;
+    // prelude
+    for (int ip = 0; ip < S; ++ip) {
+        const uint64_t out = (ip + 1 == S) ? b_h6 : next_buf(cur);
+        cur = layer(ip, ip, cur, out, blocks, nullptr, 0);
+    }
+    const uint64_t prelude = cur;
+    const std::vector<uint64_t> prelude_blocks = blocks;
+    std::vector<uint64_t> bank;
+    uint64_t bank_out = 0;
+    for (int pass = 0; pass < P; ++pass) {
+        if (pass > 0) {
+            bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+            bank_out = cur;
+            cur = prelude;
+            blocks = prelude_blocks;
+        }
+        for (int ip = S; ip < Eend; ++ip) {
+            const int slot = pass == 0 ? ip : hp.n_layer + (pass - 1) * (Eend - S) + (ip - S);
+            uint64_t out;
+            if (ip + 1 == Eend) out = b_out17[pass & 1];
+            else if ((ip + 1) % hp.block_size == 0) out = b_h12[pass & 1];
+            else out = next_buf(cur);
+            cur = layer(slot, ip, cur, out, blocks, pass > 0 ? &bank : nullptr, bank_out);
+        }
+    }
+    for (int ip = Eend; ip < hp.n_layer; ++ip) cur = layer(ip, ip, cur, next_buf(cur), blocks, nullptr, 0);
+    output(cur, blocks, all_logits);
+
+    vk.end(cb);
+    const double t2 = now_s();
+    vk.submit_wait(cb);
+    const double t3 = now_s();
+    timing.embed += t1 - t0; timing.record += t2 - t1; timing.gpu += t3 - t2; timing.calls++;
+    vk.free_cmd(cb);
+    cb = VK_NULL_HANDLE;
+    if (profile) {
+        auto ms = vk.read_timestamps((uint32_t) ts_names.size() + 1);
+        for (size_t i = 0; i < ts_names.size(); ++i) prof.emplace_back(ts_names[i], ms[i + 1] - ms[i]);
+    }
+    pos += n;
+    return (const float *) out_logits.host;
+}
+
+const float * engine::prefill(const std::vector<int32_t> & toks) {
+    const float * lg = nullptr;
+    for (size_t i = 0; i < toks.size(); i += ubatch) {
+        const int n = (int) std::min<size_t>(ubatch, toks.size() - i);
+        lg = forward(toks.data() + i, n, false);
+    }
+    return lg;
+}
+
+// isolated kernel timing on real weights (development aid): sweeps launch shapes per kernel
+void engine::kbench() {
+    const int32_t tok = 0;
+    forward(&tok, 1, false);            // fills ids/activations
+    ntok = 1;
+    const auto & L = M.layers[6];
+    auto run = [&](const char * label, const std::string & name, uint32_t wg, const void * push, uint32_t gx, uint32_t gy, double bytes) {
+        const int reps = 20;
+        cb = vk.begin();
+        vk.timestamp(cb, 0);
+        const auto & p = pipe(name, wg, 16);
+        for (int i = 0; i < reps; ++i) { vk.dispatch(cb, p, push, gx, gy, 1); vk.barrier(cb); }
+        vk.timestamp(cb, 1);
+        vk.end(cb);
+        vk.submit_wait(cb);
+        vk.free_cmd(cb);
+        cb = VK_NULL_HANDLE;
+        const double ms = vk.read_timestamps(2)[1] / reps;
+        printf("%-10s %-30s wg %4u: %8.1f us  %6.1f GB/s\n", label, name.c_str(), wg, ms * 1e3, bytes / (ms * 1e-3) / 1e9);
+    };
+    {   // MoE gate/up, 8 experts
+        const auto & w = L.gate_up;
+        gu_push p{};
+        p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq; p.IDS = b_ids;
+        p.es_q = w.es_q; p.es_s = w.es_s; p.es_h = w.es_h;
+        p.K = w.K; p.n_ff = w.M / 2; p.blk_row = w.blk_row; p.n_used = hp.n_expert_used;
+        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(hp.n_embd); p.astride = blob(p.n_ff);
+        const double bytes = 8.0 * (w.es_q + w.es_s + w.es_h);
+        for (uint32_t lpr : {4u, 8u, 16u})
+            run("moe_gu", std::string("moe_gu_") + tname(w.type) + "_l" + std::to_string(lpr), 16 * lpr, &p, p.n_ff / 32, 8, bytes);
+    }
+    {   // MoE down, 8 experts
+        const auto & w = L.down;
+        down_push p{};
+        p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.ACT = b_actq; p.IDS = b_ids; p.WTS = b_wts; p.Y = b_A;
+        p.es_q = w.es_q; p.es_s = w.es_s; p.es_h = w.es_h; p.RING = ring[6]; p.CW = L.ffn_post_conv; p.RES = b_F;
+        p.K = w.K; p.M = w.M; p.blk_row = w.blk_row; p.n_used = hp.n_expert_used; p.ntok = 1; p.pos0 = pos;
+        p.ring = RING; p.ring_stride = CONV_CH; p.chan_off = 4352; p.astride = blob(w.K);
+        const double bytes = 8.0 * (w.es_q + w.es_s + w.es_h);
+        for (uint32_t lpr : {4u, 8u, 16u}) for (uint32_t r : {1u, 2u}) {
+            const uint32_t rpw = 16 / lpr * r;
+            run("moe_down", std::string("moe_down_") + tname(w.type) + "_n1_l" + std::to_string(lpr) + "_r" + std::to_string(r), 128, &p,
+                (w.M + rpw - 1) / rpw, 1, bytes);
+        }
+    }
+    {   // fixed cost: trivial dispatch (attention combine over 1 split) and the depth mix
+        comb_push c{};
+        c.PART = b_part; c.QKV = b_qkv; c.OUT = b_attn; c.OUTQ = b_attnq; c.nsplit = 1;
+        auto run_sg = [&](const char * label, const std::string & name, uint32_t wg, uint32_t sg, std::vector<uint32_t> extra,
+                          const void * push, uint32_t gx) {
+            const int reps = 50;
+            cb = vk.begin();
+            vk.timestamp(cb, 0);
+            const auto & p = pipe(name, wg, sg, extra);
+            for (int i = 0; i < reps; ++i) { vk.dispatch(cb, p, push, gx, 1, 1); vk.barrier(cb); }
+            vk.timestamp(cb, 1);
+            vk.end(cb);
+            vk.submit_wait(cb);
+            vk.free_cmd(cb);
+            cb = VK_NULL_HANDLE;
+            printf("%-10s %-30s: %8.1f us\n", label, name.c_str(), vk.read_timestamps(2)[1] / reps * 1e3);
+        };
+        run_sg("fixed", std::string("attn_combine_") + kv_name(kv), 128, 32, {}, &c, hp.n_head);
+        mix_push m{};
+        for (int i = 0; i < 5; ++i) m.S[i] = b_A;
+        m.Q = L.attn_res_query ? L.attn_res_query : M.output_res_query; m.O = b_xn; m.OQ = b_xnq;
+        m.s_stride = hp.n_embd; m.o_stride = hp.n_embd; m.o_qstride = hp.n_embd;
+        run_sg("mix", "mix", 576, 32, {5, 1}, &m, 1);
+        m.NW[0] = L.ffn_norm;
+        run_sg("mix+norm", "mix", 576, 32, {5, 1}, &m, 1);
+        {   // alternate 6 different pipelines (as the real graph does) vs repeating one
+            const int reps = 20;
+            std::vector<const vk_pipeline *> ps;
+            for (uint32_t ns = 1; ns <= 6; ++ns) ps.push_back(&pipe("mix", 576, 32, {ns, 1}));
+            cb = vk.begin();
+            vk.timestamp(cb, 0);
+            for (int i = 0; i < reps; ++i)
+                for (auto * p : ps) { vk.dispatch(cb, *p, &m, 1, 1, 1); vk.barrier(cb); }
+            vk.timestamp(cb, 1);
+            vk.end(cb);
+            vk.submit_wait(cb);
+            vk.free_cmd(cb);
+            cb = VK_NULL_HANDLE;
+            printf("%-10s %-30s: %8.1f us\n", "switching", "mix ns=1..6 alternating", vk.read_timestamps(2)[1] / (reps * 6) * 1e3);
+        }
+    }
+    {   // raw read bandwidth over 256 MiB of expert weights
+        struct { uint64_t SRC, DST; uint32_t n_vec4, iters; } p{L.gate_up.q, b_A, (256u << 20) / 16, 0};
+        for (uint32_t iters : {1u, 4u, 16u, 64u}) for (uint32_t wg : {64u, 256u, 1024u}) {
+            p.iters = iters;
+            const uint32_t threads = p.n_vec4 / iters;
+            run("stream", "stream", wg, &p, (threads + wg - 1) / wg, 1, 256.0 * 1048576);
+        }
+    }
+    auto sweep_mv = [&](const char * label, const gpu_mat & w, uint32_t M_rows, uint64_t X, uint32_t xstride, int epi) {
+        mv_push p{};
+        p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid;
+        p.X0 = p.X1 = p.X2 = X; p.Y = out_logits.addr; p.K = w.K; p.M = M_rows; p.b1 = p.b2 = M_rows;
+        p.xstride = xstride; p.ystride = M_rows; p.blk_row = w.blk_row; p.ntok = 1; p.cap = hp.softcap;
+        const double bytes = (double) (w.es_q + w.es_s + w.es_h) * M_rows / w.M;
+        for (uint32_t lpr : {4u, 8u, 16u}) for (uint32_t r : {1u, 2u}) for (uint32_t wg : {64u, 128u, 256u}) {
+            const uint32_t rows = wg / lpr * r;
+            run(label, mvq_name(w.type, 1, epi, lpr, r), wg, &p, (M_rows + rows - 1) / rows, 1, bytes);
+        }
+    };
+    sweep_mv("lm_head", M.output, hp.n_vocab, b_finq, blob(hp.n_embd), 1);
+    sweep_mv("attn_in", L.attn_in[0].w, L.attn_in[0].w.M, b_xnq, blob(hp.n_embd), 0);
+}

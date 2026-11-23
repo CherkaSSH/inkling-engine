@@ -1,0 +1,96 @@
+#version 460
+// MoE router: f16 weights x f32 (normalized) input for ntok tokens in tiles of NT, logits -> Y; the last
+// workgroup to finish selects per token the top-8 experts by sigmoid(logit) + bias and writes ids and
+// weights = sigmoid(logit) / sum * scale.
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x_id = 0) in;
+
+layout(push_constant) uniform PC {
+    uint64_t W, X, Y, BIAS, IDS, WTS, COUNTER;
+    uint K, M, blk_row, ntok;
+    uint xstride, nwg;
+    float scale, pad;
+} pc;
+
+shared bool s_last;
+shared float s_logit[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
+    const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;
+    const uint lane = tid % LPR;
+    rowp rp[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(pc.W, 0ul, 0ul, min(row0 + r, pc.M - 1u), pc.blk_row);
+
+    for (uint t0 = 0; t0 < pc.ntok; t0 += NT) {
+        const uint nt = min(NT, pc.ntok - t0);
+        float acc[NT][R];
+        [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+        for (uint u = lane; u < pc.K / 16u; u += LPR) {
+            float w[R][16];
+            uint k0, k1;
+            [[unroll]] for (uint r = 0; r < R; ++r) dq(rp[r], 0ul, u, w[r], k0, k1);
+            [[unroll]] for (uint t = 0; t < NT; ++t) {
+                if (t < nt) {
+                    const uint base = (t0 + t) * pc.xstride / 4u;
+                    const vec4 a0 = PF32x4(pc.X).v[base + k0 / 4u], a1 = PF32x4(pc.X).v[base + k0 / 4u + 1u];
+                    const vec4 c0 = PF32x4(pc.X).v[base + k1 / 4u], c1 = PF32x4(pc.X).v[base + k1 / 4u + 1u];
+                    [[unroll]] for (uint r = 0; r < R; ++r)
+                        acc[t][r] += dot(vec4(w[r][0], w[r][1], w[r][2], w[r][3]), a0) + dot(vec4(w[r][4], w[r][5], w[r][6], w[r][7]), a1)
+                                   + dot(vec4(w[r][8], w[r][9], w[r][10], w[r][11]), c0) + dot(vec4(w[r][12], w[r][13], w[r][14], w[r][15]), c1);
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = subgroupClusteredAdd(acc[t][r], LPR);
+        if (lane == 0u) {
+            [[unroll]] for (uint r = 0; r < R; ++r)
+                [[unroll]] for (uint t = 0; t < NT; ++t)
+                    if (t < nt && row0 + r < pc.M) PCF32(pc.Y).v[(t0 + t) * pc.M + row0 + r] = acc[t][r];
+        }
+    }
+
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u) s_last = atomicAdd(PCU32(pc.COUNTER).v[0], 1u) == pc.nwg - 1u;
+    barrier();
+    if (!s_last) return;
+    memoryBarrierBuffer();
+    const uint sg = gl_SubgroupSize, per = 128u / sg;
+    for (uint t = 0; t < pc.ntok; ++t) {
+        for (uint i = tid; i < 128u; i += gl_WorkGroupSize.x) s_logit[i] = PCF32(pc.Y).v[t * pc.M + i];
+        barrier();
+        if (tid < sg) {
+            float sel[128 / 8], prob[128 / 8];
+            for (uint j = 0; j < per; ++j) {
+                const uint e = tid + j * sg;
+                prob[j] = sigmoidf(s_logit[e]);
+                sel[j] = prob[j] + PF32(pc.BIAS).v[e];
+            }
+            float wsum = 0.0, wsel[8];
+            uint isel[8];
+            for (uint k = 0; k < 8u; ++k) {
+                float best = -1e30; uint bj = 0u;
+                for (uint j = 0; j < per; ++j) if (sel[j] > best) { best = sel[j]; bj = j; }
+                const float gmax = subgroupMax(best);
+                const uint cand = best == gmax ? tid + bj * sg : 0xFFFFFFFFu;
+                const uint win = subgroupMin(cand);
+                float pwin = 0.0;
+                if (win == cand) { pwin = prob[bj]; sel[bj] = -1e30; }
+                pwin = subgroupMax(pwin);
+                wsel[k] = pwin; isel[k] = win; wsum += pwin;
+            }
+            if (tid == 0u) {
+                const float inv = pc.scale / (wsum + 1e-20);
+                for (uint k = 0; k < 8u; ++k) {
+                    PU32(pc.IDS).v[t * 8u + k] = isel[k];
+                    PF32(pc.WTS).v[t * 8u + k] = wsel[k] * inv;
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) PCU32(pc.COUNTER).v[0] = 0u;
+}

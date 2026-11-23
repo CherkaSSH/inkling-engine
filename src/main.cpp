@@ -1,0 +1,229 @@
+// inkling: Inkling 2 Mini inference on the Intel Arc iGPU (Vulkan).
+#include "engine.h"
+#include "sampler.h"
+#include "tokenizer.h"
+#include "util.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <string>
+
+static const char * k_default_model = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
+
+static void usage() {
+    fprintf(stderr,
+            "usage: inkling [options]\n"
+            "  -m PATH         model GGUF (default %s)\n"
+            "  -p TEXT         prompt (chat-formatted unless --raw)\n"
+            "  -f FILE         read prompt from file\n"
+            "  -i              interactive chat\n"
+            "  -n N            max new tokens (default 512)\n"
+            "  -c N            context size (default 16384)\n"
+            "  --temp T        temperature (default 1.0, 0 = greedy)\n"
+            "  --top-k K / --top-p P / --min-p P / --seed S\n"
+            "  --effort E      thinking effort 0..0.99 (default 0.9)\n"
+            "  --raw           feed the prompt as-is (special tokens parsed)\n"
+            "  --bench         benchmark: --pp N prompt tokens, --tg N generated tokens\n"
+            "  --logits FILE   write last-token logits of the prompt (f32) and exit\n"
+            "  --tokens        print prompt token ids and exit\n"
+            "  --profile       per-kernel GPU time for one decode step\n"
+            "  --kbench        isolated kernel launch-shape sweep (development)\n"
+            "  --ubatch N      prompt tokens per forward pass (1..128, default 128)\n"
+            "  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n"
+            "  -v              verbose\n",
+            k_default_model);
+}
+
+static std::string expand(std::string p) {
+    if (!p.empty() && p[0] == '~') p = std::string(getenv("HOME")) + p.substr(1);
+    return p;
+}
+
+static std::string effort_str(float e) {
+    if (e == 0.0f) return "0";
+    char b[32];
+    snprintf(b, sizeof b, "%g", e);
+    return b;
+}
+
+int main(int argc, char ** argv) {
+    std::string model_path = k_default_model, prompt, logits_path;
+    int n_new = 512, n_ctx = 16384, pp = 512, tg = 128, ubatch = engine::MAX_T;
+    kv_type kv = kv_type::f16;
+    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false;
+    float effort = 0.9f;
+    sampler_params sp;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) { usage(); exit(1); } return argv[++i]; };
+        if (a == "-m") model_path = next();
+        else if (a == "-p") prompt = next();
+        else if (a == "-f") { FILE * f = fopen(next().c_str(), "rb"); if (!f) die("cannot open prompt file"); char buf[4096]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) prompt.append(buf, r); fclose(f); }
+        else if (a == "-i") interactive = true;
+        else if (a == "-n") n_new = std::stoi(next());
+        else if (a == "-c") n_ctx = std::stoi(next());
+        else if (a == "--temp") sp.temp = std::stof(next());
+        else if (a == "--top-k") sp.top_k = std::stoi(next());
+        else if (a == "--top-p") sp.top_p = std::stof(next());
+        else if (a == "--min-p") sp.min_p = std::stof(next());
+        else if (a == "--seed") sp.seed = std::stoull(next());
+        else if (a == "--effort") effort = std::stof(next());
+        else if (a == "--raw") raw = true;
+        else if (a == "--bench") bench = true;
+        else if (a == "--pp") pp = std::stoi(next());
+        else if (a == "--tg") tg = std::stoi(next());
+        else if (a == "--logits") logits_path = next();
+        else if (a == "--tokens") print_tokens = true;
+        else if (a == "--profile") profile = true;
+        else if (a == "--kbench") kbench = true;
+        else if (a == "--ubatch") ubatch = std::stoi(next());
+        else if (a == "--kv") {
+            const std::string k = next();
+            if (k == "f16") kv = kv_type::f16;
+            else if (k == "tq4") kv = kv_type::tq4;
+            else if (k == "tq3") kv = kv_type::tq3;
+            else die("--kv must be f16, tq4 or tq3");
+        }
+        else if (a == "-v") verbose = true;
+        else { usage(); return 1; }
+    }
+    model_path = expand(model_path);
+
+    auto format_user = [&](const std::string & msg, bool first) {
+        std::string s;
+        if (first) s += "<|message_system|><|content_text|>Thinking effort level: " + effort_str(effort) + "<|end_message|>";
+        s += "<|message_user|><|content_text|>" + msg + "<|end_message|>";
+        return s;
+    };
+
+    if (print_tokens) {
+        gguf_file f(model_path);
+        tokenizer t;
+        t.load(f);
+        for (auto id : t.encode(raw ? prompt : format_user(prompt, true), true)) printf("%d ", id);
+        printf("\n");
+        return 0;
+    }
+
+    vk_context vk;
+    vk.init(verbose);
+    model M(model_path, vk, true);
+    tokenizer tok;
+    tok.load(*M.file);
+
+    engine E(M, vk, bench ? std::max(n_ctx, pp + tg + 16) : n_ctx, kv, true);
+    if (ubatch < 1 || ubatch > engine::MAX_T) die("--ubatch must be 1..%d", engine::MAX_T);
+    E.ubatch = ubatch;
+
+    if (bench) {
+        std::vector<int32_t> ids;
+        auto base = tok.encode("The quick brown fox jumps over the lazy dog. ", false);
+        while ((int) ids.size() < pp) ids.insert(ids.end(), base.begin(), base.end());
+        ids.resize(pp);
+        // warm-up: pipelines of the batched and the single-token paths, page faults
+        E.prefill({ids.begin(), ids.begin() + std::min<size_t>(ids.size(), engine::MAX_T)});
+        E.forward(&ids[0], 1, false);
+        E.reset();
+        double t0 = now_s();
+        const float * lg = E.prefill(ids);
+        double t1 = now_s();
+        sampler sm({0.0f});
+        int32_t next = sm.sample(lg, M.hp.n_vocab);
+        double t2 = now_s();
+        E.timing = {};
+        double t_sample = 0;
+        for (int i = 0; i < tg; ++i) {
+            lg = E.forward(&next, 1, false);
+            const double ts = now_s();
+            next = sm.sample(lg, M.hp.n_vocab);
+            t_sample += now_s() - ts;
+        }
+        double t3 = now_s();
+        printf("pp%d: %.1f tok/s   tg%d: %.2f tok/s (%.1f ms/token)\n", pp, pp / (t1 - t0), tg, tg / (t3 - t2), (t3 - t2) * 1e3 / tg);
+        printf("  per token: embed %.2f ms, record %.2f ms, gpu %.2f ms, sample %.2f ms\n", E.timing.embed * 1e3 / tg,
+               E.timing.record * 1e3 / tg, E.timing.gpu * 1e3 / tg, t_sample * 1e3 / tg);
+        return 0;
+    }
+
+    if (kbench) {
+        E.kbench();
+        return 0;
+    }
+    if (profile) {
+        auto report = [&](const char * title) {
+            std::map<std::string, std::pair<double, int>> agg;
+            double total = 0;
+            for (auto & [n, ms] : E.prof) { agg[n].first += ms; agg[n].second++; total += ms; }
+            std::vector<std::pair<std::string, std::pair<double, int>>> v(agg.begin(), agg.end());
+            std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second.first > b.second.first; });
+            printf("== %s\n", title);
+            for (auto & [n, x] : v) printf("%-28s %8.3f ms  %4d calls  %6.1f us/call\n", n.c_str(), x.first, x.second, x.first * 1e3 / x.second);
+            printf("total %.2f ms (%zu dispatches; timestamps serialize, so this exceeds the real step time)\n", total, E.prof.size());
+            E.prof.clear();
+        };
+        std::vector<int32_t> chunk;
+        auto base = tok.encode("The quick brown fox jumps over the lazy dog. ", false);
+        while ((int) chunk.size() < engine::MAX_T) chunk.insert(chunk.end(), base.begin(), base.end());
+        chunk.resize(engine::MAX_T);
+        E.forward(chunk.data(), engine::MAX_T, false);   // warm both paths
+        E.forward(chunk.data(), 1, false);
+        E.profile = true;
+        E.forward(chunk.data(), 1, false);
+        report("decode step (1 token)");
+        E.forward(chunk.data(), engine::MAX_T, false);
+        report("prefill chunk (128 tokens)");
+        return 0;
+    }
+
+    if (!logits_path.empty()) {
+        auto ids = tok.encode(raw ? prompt : format_user(prompt, true), true);
+        const float * lg = E.prefill(ids);
+        FILE * f = fopen(logits_path.c_str(), "wb");
+        fwrite(lg, 4, M.hp.n_vocab, f);
+        fclose(f);
+        int best = (int) (std::max_element(lg, lg + M.hp.n_vocab) - lg);
+        fprintf(stderr, "%zu prompt tokens, argmax %d '%s' (%.4f)\n", ids.size(), best, tok.decode(best).c_str(), lg[best]);
+        return 0;
+    }
+
+    sampler sm(sp);
+    const int32_t end_sampling = tok.find("<|content_model_end_sampling|>");
+    auto generate = [&](const std::vector<int32_t> & ids) {
+        double t0 = now_s();
+        const float * lg = E.prefill(ids);
+        double t1 = now_s();
+        int n = 0;
+        for (; n < n_new; ++n) {
+            int32_t next = sm.sample(lg, M.hp.n_vocab);
+            if (next == tok.eos || next == end_sampling) break;
+            fputs(tok.decode(next).c_str(), stdout);
+            fflush(stdout);
+            if (E.pos >= E.n_ctx) break;
+            lg = E.forward(&next, 1, false);
+        }
+        double t2 = now_s();
+        fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s]\n", ids.size(), ids.size() / (t1 - t0), n,
+                n / std::max(1e-9, t2 - t1));
+    };
+
+    if (!interactive) {
+        if (prompt.empty()) { usage(); return 1; }
+        generate(tok.encode(raw ? prompt : format_user(prompt, true), true));
+        return 0;
+    }
+    // interactive chat: the model's reply stays in the KV cache, only the new user turn is appended
+    bool first = true;
+    std::string line;
+    while (true) {
+        fprintf(stderr, "\n> ");
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty()) continue;
+        std::string s = format_user(line, first);
+        if (!first) s = "<|content_model_end_sampling|>" + s;
+        first = false;
+        generate(tok.encode(s, true));
+    }
+    return 0;
+}

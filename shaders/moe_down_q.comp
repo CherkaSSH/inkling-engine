@@ -1,0 +1,94 @@
+#version 460
+// MoE down projection (DP4A on int8 activation blobs), router-weighted sum, then the FFN short-conv + residual.
+//   workgroup = 8 subgroups of 16 lanes, subgroup s handles expert slot s; partial sums meet in shared memory.
+//   raw[t][c] = sum_slot wt[t][slot] * (W_e[c] . act[t][slot])
+//   y[t][c]   = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)
+// Within a subgroup, groups of LPR lanes own R consecutive rows; rows per workgroup = (16/LPR)*R.
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x_id = 0) in;   // must be 128 (8 slots x 16 lanes)
+
+layout(push_constant) uniform PC {
+    uint64_t Wq, Ws, Wh, Wg;
+    uint64_t ACT, IDS, WTS, Y;
+    uint64_t es_q, es_s, es_h;
+    uint64_t RING, CW, RES;
+    uint K, M, blk_row, n_used;
+    uint ntok, pos0, ring, ring_stride;
+    uint chan_off, astride, pad1, pad2;
+} pc;
+
+uint64_t g_x;   // activation blob of the current (token, slot)
+#define XQ(t, g) PU32x4(g_x).v[g]
+#define XM(t, g) PF32x2(g_x + pc.K).v[g]
+#include "quantq.glsl"
+
+const uint RPW = (16u / LPR) * R;
+shared float part[8][NT][RPW];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint slot = gl_SubgroupID, l16 = gl_SubgroupInvocationID;
+    const uint rg = l16 / LPR, lane = l16 % LPR;
+    const uint wrow0 = gl_WorkGroupID.x * RPW;
+    const uint row0 = wrow0 + rg * R;
+
+    float acc[NT][R];
+    [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+
+    const uint units = pc.K / UNIT;
+    [[unroll]] for (uint t = 0; t < NT; ++t) {
+        if (t < pc.ntok) {
+            const uint e = PU32(pc.IDS).v[t * pc.n_used + slot];
+            const float wt = PF32(pc.WTS).v[t * pc.n_used + slot];
+            const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+            g_x = pc.ACT + (t * pc.n_used + slot) * pc.astride;
+            rowp rp[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(Wq, Ws, Wh, row0 + r, pc.blk_row);
+            float d[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) d[r] = 0.0;
+            for (uint u = lane; u < units; u += LPR) {
+                const XU x = xload(0u, u);
+                [[unroll]] for (uint r = 0; r < R; ++r) d[r] += wdot(wload(rp[r], pc.Wg, u), x);
+            }
+            [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = wt * d[r];
+        }
+    }
+    [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) {
+        const float v = subgroupClusteredAdd(acc[t][r], LPR);
+        if (lane == 0u) part[slot][t][rg * R + r] = v;
+    }
+    barrier();
+
+    if (tid < RPW) {
+        const uint row = wrow0 + tid;
+        float raw[NT];
+        [[unroll]] for (uint t = 0; t < NT; ++t) {
+            float s = 0.0;
+            [[unroll]] for (uint k = 0; k < 8u; ++k) s += part[k][t][tid];
+            raw[t] = s;
+        }
+        const vec4 cw = PF32x4(pc.CW).v[row];
+        const uint ch = pc.chan_off + row;
+        float hist[3];
+        [[unroll]] for (uint i = 0; i < 3u; ++i) {
+            const int p = int(pc.pos0) - 3 + int(i);
+            hist[i] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * pc.ring_stride + ch] : 0.0;
+        }
+        [[unroll]] for (uint t = 0; t < NT; ++t) {
+            if (t < pc.ntok) {
+                float xs[4];
+                [[unroll]] for (uint k = 0; k < 4u; ++k) {
+                    const int tt = int(t) - 3 + int(k);
+                    xs[k] = tt >= 0 ? raw[uint(max(tt, 0))] : hist[uint(min(tt + 3, 2))];
+                }
+                const float v = (raw[t] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3]) * 0.44721359549995793;
+                PF32(pc.Y).v[t * pc.M + row] = PF32(pc.RES).v[t * pc.M + row] + v;
+            }
+        }
+        [[unroll]] for (uint t = 0; t < NT; ++t) {
+            if (t < pc.ntok) PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * pc.ring_stride + ch] = raw[t];
+        }
+    }
+}

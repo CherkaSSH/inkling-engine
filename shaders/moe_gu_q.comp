@@ -1,0 +1,73 @@
+#version 460
+// MoE gate/up for the selected experts (DP4A on the int8 input blob), SiTU, and int8 quantization of
+// the activations for the down projection.
+//   grid: x = 32-row tiles over n_ff, y = expert slot, z = token; workgroup = 16 lane groups of LPR lanes,
+//   each owning 2 gate rows + their 2 up rows, so a workgroup produces exactly one 32-element block.
+//   situ(g, u) = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb)
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x_id = 0) in;   // 16 * LPR
+
+layout(push_constant) uniform PC {
+    uint64_t Wq, Ws, Wh, Wg;
+    uint64_t X, ACT, IDS;
+    uint64_t es_q, es_s, es_h;
+    uint K, n_ff, blk_row, n_used;
+    float beta, lb;
+    uint xstride, astride;        // bytes per token input blob / per (token, slot) activation blob
+} pc;
+
+uint64_t g_x;   // input blob of the current token
+#define XQ(t, g) PU32x4(g_x).v[g]
+#define XM(t, g) PF32x2(g_x + pc.K).v[g]
+#include "quantq.glsl"
+
+shared float s_act[32];
+shared float s_d;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint grp = tid / LPR, lane = tid % LPR;
+    const uint blk = gl_WorkGroupID.x, slot = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    const uint r0 = blk * 32u + grp * 2u;
+
+    const uint e = PU32(pc.IDS).v[t * pc.n_used + slot];
+    const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+    g_x = pc.X + t * pc.xstride;
+    const rowp g0 = row_base(Wq, Ws, Wh, r0, pc.blk_row), g1 = row_base(Wq, Ws, Wh, r0 + 1u, pc.blk_row);
+    const rowp u0 = row_base(Wq, Ws, Wh, r0 + pc.n_ff, pc.blk_row), u1 = row_base(Wq, Ws, Wh, r0 + 1u + pc.n_ff, pc.blk_row);
+
+    float ga = 0.0, gb = 0.0, ua = 0.0, ub = 0.0;
+    const uint units = pc.K / UNIT;
+    for (uint u = lane; u < units; u += LPR) {
+        const XU x = xload(0u, u);
+        ga += wdot(wload(g0, pc.Wg, u), x);
+        gb += wdot(wload(g1, pc.Wg, u), x);
+        ua += wdot(wload(u0, pc.Wg, u), x);
+        ub += wdot(wload(u1, pc.Wg, u), x);
+    }
+    ga = subgroupClusteredAdd(ga, LPR); gb = subgroupClusteredAdd(gb, LPR);
+    ua = subgroupClusteredAdd(ua, LPR); ub = subgroupClusteredAdd(ub, LPR);
+    if (lane == 0u) {
+        s_act[grp * 2u] = pc.beta * tanh_safe(ga / pc.beta) * sigmoidf(ga) * (pc.lb * tanh_safe(ua / pc.lb));
+        s_act[grp * 2u + 1u] = pc.beta * tanh_safe(gb / pc.beta) * sigmoidf(gb) * (pc.lb * tanh_safe(ub / pc.lb));
+    }
+    barrier();
+    if (tid == 0u) {
+        float amax = 0.0;
+        for (uint i = 0; i < 32u; ++i) amax = max(amax, abs(s_act[i]));
+        s_d = amax / 127.0;
+    }
+    barrier();
+    const uint64_t ab = pc.ACT + (t * pc.n_used + slot) * pc.astride;
+    const float d = s_d, id = d > 0.0 ? 1.0 / d : 0.0;
+    if (tid < 8u) {   // thread i packs elements 4i..4i+3 of the block
+        int q[4];
+        [[unroll]] for (uint k = 0; k < 4u; ++k) q[k] = int(round(s_act[4u * tid + k] * id));
+        PU32(ab).v[blk * 8u + tid] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
+        const int s4 = q[0] + q[1] + q[2] + q[3];
+        const int s16 = subgroupClusteredAdd(s4, 4u);
+        if ((tid & 3u) == 0u) PF32x2(ab + pc.n_ff).v[blk * 2u + tid / 4u] = vec2(d, d * float(s16));
+    }
+}

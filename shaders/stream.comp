@@ -1,0 +1,16 @@
+#version 460
+// Bandwidth probe (kbench): every thread reads ITER uvec4 with a grid-wide stride, one store per thread.
+#include "common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(push_constant) uniform PC { uint64_t SRC, DST; uint n_vec4, iters; } pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x, stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 acc = uvec4(0u);
+    for (uint i = 0; i < pc.iters; ++i) {
+        const uint idx = gid + i * stride;
+        if (idx < pc.n_vec4) acc ^= PU32x4(pc.SRC).v[idx];
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0x12345678u) PU32(pc.DST).v[gid] = 1u;
+}

@@ -1,0 +1,131 @@
+#version 460
+// Quantized matrix x int8-activation product (DP4A) for ntok tokens.
+//   y[t][yoff + row] = epilogue( W[row] . x_seg(row)[t] )
+// X0..X2: activation blob bases (common.glsl layout), token stride xstride bytes; rows [0,b1) read X0,
+// [b1,b2) X1, [b2,M) X2. Groups of LPR lanes own R consecutive rows.
+// Tokens are processed in tiles of NT: each weight unit is unpacked once per tile and stays L1-resident
+// across tiles. Activations are read from global memory through the caches (staging them in shared
+// memory was measured ~3x slower: every 16-row workgroup re-stages all tokens and occupancy drops).
+//   EPI 0: store   1: softcap(cap)   2: short-conv + residual (conv history carried across tiles;
+//   the ring receives the raw inputs of the last 3 positions)
+#include "common.glsl"
+#include "quant.glsl"
+
+layout(local_size_x_id = 0) in;
+
+layout(push_constant) uniform PC {
+    uint64_t Wq, Ws, Wh, Wg;
+    uint64_t X0, X1, X2;
+    uint64_t Y;
+    uint64_t E0, E1, E2, E3;
+    uint K, M, b1, b2;
+    uint xstride, ystride, blk_row, yoff;
+    uint pos0, chan_off, ring, blockstart;
+    float cap; uint ntok; uint ring_stride; uint nwg;
+} pc;
+
+uint64_t g_x;   // activation base of the current segment
+uint g_t0;      // first token of the current tile
+#define XQ(t, g) PU32x4(g_x + (g_t0 + (t)) * pc.xstride).v[g]
+#define XM(t, g) PF32x2(g_x + (g_t0 + (t)) * pc.xstride + pc.K).v[g]
+#include "quantq.glsl"
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
+    const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;
+    const uint lane = tid % LPR;
+    const bool rows_ok = row0 < pc.M;
+
+    g_x = pc.X0;
+    if (row0 >= pc.b2) g_x = pc.X2; else if (row0 >= pc.b1) g_x = pc.X1;
+    rowp rp[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(pc.Wq, pc.Ws, pc.Wh, min(row0 + r, pc.M - 1u), pc.blk_row);
+    const uint units = pc.K / UNIT;
+
+#if EPI == 2
+    // raw inputs of the 3 positions before the current tile, oldest first
+    float hist[R][3];
+    if (lane == 0u && rows_ok) {
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const uint ch = pc.chan_off + min(row0 + r, pc.M - 1u);
+            [[unroll]] for (uint i = 0; i < 3u; ++i) {
+                const int p = int(pc.pos0) - 3 + int(i);
+                hist[r][i] = p >= 0 ? PF32(pc.E0).v[uint(p) % pc.ring * pc.ring_stride + ch] : 0.0;
+            }
+        }
+    }
+#endif
+
+    for (uint t0 = 0; t0 < pc.ntok; t0 += NT) {
+        const uint nt = min(NT, pc.ntok - t0);
+        g_t0 = t0;
+        float acc[NT][R];
+        [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
+        if (rows_ok) {
+            for (uint u = lane; u < units; u += LPR) {
+                WU w[R];
+                [[unroll]] for (uint r = 0; r < R; ++r) w[r] = wload(rp[r], pc.Wg, u);
+                [[unroll]] for (uint t = 0; t < NT; ++t) {
+                    if (t < nt) {
+                        const XU x = xload(t, u);
+                        [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] += wdot(w[r], x);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = subgroupClusteredAdd(acc[t][r], LPR);
+
+        if (lane == 0u && rows_ok) {
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                const uint row = row0 + r;
+                if (row >= pc.M) break;
+#if EPI == 0 || EPI == 1
+                [[unroll]] for (uint t = 0; t < NT; ++t) {
+                    if (t < nt) {
+                        float v = acc[t][r];
+#if EPI == 1
+                        v = pc.cap * tanh_safe(v / pc.cap);
+#endif
+                        PF32(pc.Y).v[(t0 + t) * pc.ystride + pc.yoff + row] = v;
+                    }
+                }
+#else
+                // y = (raw + sum_k w[k] * raw(t-3+k)) / sqrt(5) (+ residual)
+                const vec4 cw = PF32x4(pc.E1).v[row];
+                [[unroll]] for (uint t = 0; t < NT; ++t) {
+                    if (t < nt) {
+                        float xs[4];
+                        [[unroll]] for (uint k = 0; k < 4u; ++k) {
+                            const int tt = int(t) - 3 + int(k);
+                            xs[k] = tt >= 0 ? acc[uint(max(tt, 0))][r] : hist[r][uint(min(tt + 3, 2))];
+                        }
+                        float v = (acc[t][r] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3]) * 0.44721359549995793;
+                        if (pc.blockstart == 0u) v += PF32(pc.E2).v[(t0 + t) * pc.ystride + row];
+                        PF32(pc.Y).v[(t0 + t) * pc.ystride + row] = v;
+                    }
+                }
+                // slide the history window by nt positions
+                float nh[3];
+                [[unroll]] for (uint i = 0; i < 3u; ++i) {
+                    const int src = int(nt) - 3 + int(i);   // index into this tile, negative = older history
+                    nh[i] = src >= 0 ? acc[uint(max(src, 0))][r] : hist[r][uint(min(src + 3, 2))];
+                }
+                [[unroll]] for (uint i = 0; i < 3u; ++i) hist[r][i] = nh[i];
+#endif
+            }
+        }
+    }
+#if EPI == 2
+    if (lane == 0u && rows_ok) {
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const uint row = row0 + r;
+            if (row >= pc.M) break;
+            [[unroll]] for (uint i = 0; i < 3u; ++i) {
+                const int p = int(pc.pos0 + pc.ntok) - 3 + int(i);
+                if (p >= 0) PF32(pc.E0).v[uint(p) % pc.ring * pc.ring_stride + pc.chan_off + row] = hist[r][i];
+            }
+        }
+    }
+#endif
+}

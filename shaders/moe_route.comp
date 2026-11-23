@@ -1,0 +1,32 @@
+#version 460
+// Group (token, slot) routing entries by expert for the batched MoE kernels. One workgroup.
+//   ids[t][slot] -> cnt[e], off[e] (exclusive prefix), list[off[e] .. off[e]+cnt[e]) = t * n_used + slot
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t IDS, CNT, OFF, LIST; uint n_entries, n_expert; } pc;
+
+shared uint s_cnt[128];
+shared uint s_off[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (tid < pc.n_expert) s_cnt[tid] = 0u;
+    barrier();
+    for (uint i = tid; i < pc.n_entries; i += 256u) atomicAdd(s_cnt[PU32(pc.IDS).v[i]], 1u);
+    barrier();
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0; e < pc.n_expert; ++e) { s_off[e] = acc; acc += s_cnt[e]; }
+    }
+    barrier();
+    if (tid < pc.n_expert) {
+        PU32(pc.CNT).v[tid] = s_cnt[tid];
+        PU32(pc.OFF).v[tid] = s_off[tid];
+    }
+    barrier();
+    for (uint i = tid; i < pc.n_entries; i += 256u) {
+        const uint e = PU32(pc.IDS).v[i];
+        PU32(pc.LIST).v[atomicAdd(s_off[e], 1u)] = i;
+    }
+}

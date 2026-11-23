@@ -1,0 +1,131 @@
+#version 460
+// Post-projection attention prep for ntok consecutive tokens of one sequence:
+//   K, V: causal short conv (+ dynamic per-head taps on full layers) with residual, K L2-clip, V RMS-norm,
+//         written to the KV cache; raw inputs appended to the conv ring.
+//   Q: per-channel scale + L2 clip (+ log-position scale tau on full layers)
+//   R: per-channel scale + L2 clip per head (+ tau)
+// workgroups: 0..7 K heads, 8..15 V heads, 16..39 Q heads, 40 R
+// KV_TQ (3 or 4): K/V are stored TurboQuant-coded (turboquant.glsl) and Q is rotated into the same basis.
+#include "common.glsl"
+#include "attn_layout.glsl"
+#include "turboquant.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV, KC, VC, RING;
+    uint64_t KCONV, VCONV, QCLIP, RCLIP;
+    uint64_t QOUT, ROUT;
+    uint pos0, ntok, cells, ring;
+    uint full, pad0;
+    float alpha, inv_floor, qk_clip, rel_clip;
+} pc;
+
+shared float red[16];
+
+float head_sum(float v) {   // sum over the 128 threads of the workgroup
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) s += red[i];
+    barrier();
+    return s;
+}
+
+float tau_of(uint pos) {
+    return 1.0 + pc.alpha * log(max(1.0, float(pos + 1u) * pc.inv_floor));
+}
+
+// store one head vector (coordinate i per invocation) of cache row `row` into a cache plane at base
+void kv_store(uint64_t base, uint row, uint i, float x) {
+#ifdef KV_TQ
+    const float u = rht_forward(x, i);
+    const float sigma = sqrt(head_sum(u * u) / float(HD));
+    const uint code = tq_code(sigma > 0.0 ? u / sigma : 0.0);
+    const float c = TQ_CB[code];
+    const float uc = head_sum(u * c), cc = head_sum(c * c);
+#if KV_TQ == 4
+    const uint word = subgroupClusteredOr(code << (4u * (i & 7u)), 8u);
+    if ((i & 7u) == 0u) PU32(base).v[row * 16u + i / 8u] = word;
+#else
+    [[unroll]] for (uint b = 0; b < 3u; ++b) {
+        const uvec4 plane = subgroupBallot(((code >> b) & 1u) != 0u);
+        if (gl_SubgroupInvocationID == 0u) PU32(base).v[row * 12u + b * 4u + gl_SubgroupID] = plane.x;
+    }
+#endif
+    if (i == 0u) PF32(base + uint64_t(pc.cells) * N_KV * TQ_ROW_BYTES).v[row] = cc > 0.0 ? uc / cc : 0.0;
+#else
+    PF16(base).v[row * HD + i] = float16_t(x);
+#endif
+}
+
+void main() {
+    const uint wg = gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    if (wg < 16u) {
+        const bool isv = wg >= 8u;
+        const uint h = wg & 7u;
+        const uint c = h * HD + i;                    // channel within K (or V)
+        const uint off = isv ? OFF_V : OFF_K;
+        const uint offp = isv ? OFF_VP : OFF_KP;
+        const uint ch = (isv ? 1024u : 0u) + c;       // ring channel
+        const vec4 cw = PF32x4(isv ? pc.VCONV : pc.KCONV).v[c];
+        float hist[3];
+        [[unroll]] for (uint k = 0; k < 3u; ++k) {
+            const int p = int(pc.pos0) - 3 + int(k);
+            hist[k] = p >= 0 ? PF32(pc.RING).v[uint(p) % pc.ring * CONV_CH + ch] : 0.0;
+        }
+        for (uint t = 0; t < pc.ntok; ++t) {
+            float xs[4];
+            [[unroll]] for (uint k = 0; k < 4u; ++k) {
+                const int tt = int(t) - 3 + int(k);
+                xs[k] = tt >= 0 ? PF32(pc.QKV).v[uint(tt) * QKV_STRIDE + off + c] : hist[uint(tt + 3)];
+            }
+            float v = xs[3] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3];
+            float scale = 0.44721359549995793; // 1/sqrt(5)
+            if (pc.full != 0u) {
+                // dyn[lag] multiplies the input lag tokens back; xs[3 - lag]
+                const vec4 dyn = PF32x4(pc.QKV).v[(t * QKV_STRIDE + offp) / 4u + h];
+                v += dyn.x * xs[3] + dyn.y * xs[2] + dyn.z * xs[1] + dyn.w * xs[0];
+                scale = 1.0 / 3.0;
+            }
+            v *= scale;
+            const uint cell = (pc.pos0 + t) % pc.cells;
+            if (!isv) {
+                const float nrm = sqrt(head_sum(v * v)) + 1e-6;
+                v *= clamp(pc.qk_clip / nrm, 0.0, 1.0);
+                kv_store(pc.KC, cell * N_KV + h, i, v);
+            } else {
+                const float ms = head_sum(v * v) / float(HD);
+                v *= inversesqrt(ms + 1e-6);
+                kv_store(pc.VC, cell * N_KV + h, i, v);
+            }
+        }
+        for (uint t = pc.ntok > 3u ? pc.ntok - 3u : 0u; t < pc.ntok; ++t)   // the ring keeps the last 3 positions
+            PF32(pc.RING).v[(pc.pos0 + t) % pc.ring * CONV_CH + ch] = PF32(pc.QKV).v[t * QKV_STRIDE + off + c];
+    } else if (wg < 40u) {
+        const uint h = wg - 16u;
+        const float sc = PF32(pc.QCLIP).v[h * HD + i];
+        for (uint t = 0; t < pc.ntok; ++t) {
+            float v = PF32(pc.QKV).v[t * QKV_STRIDE + OFF_Q + h * HD + i] * sc;
+            const float nrm = sqrt(head_sum(v * v)) + 1e-6;
+            v *= clamp(pc.qk_clip / nrm, 0.0, 1.0);
+            if (pc.full != 0u) v *= tau_of(pc.pos0 + t);
+#ifdef KV_TQ
+            v = rht_forward(v, i);
+#endif
+            PF32(pc.QOUT).v[t * 3072u + h * HD + i] = v;
+        }
+    } else {
+        for (uint t = 0; t < pc.ntok; ++t) {
+            const float tau = pc.full != 0u ? tau_of(pc.pos0 + t) : 1.0;
+            [[unroll]] for (uint j = 0; j < 3u; ++j) {
+                const uint chn = i + 128u * j;        // head chn/16, r chn%16
+                float v = PF32(pc.QKV).v[t * QKV_STRIDE + OFF_R + chn] * PF32(pc.RCLIP).v[chn];
+                const float nrm = sqrt(subgroupClusteredAdd(v * v, 16u)) + 1e-6;
+                v *= clamp(pc.rel_clip / nrm, 0.0, 1.0);
+                PF32(pc.ROUT).v[t * 384u + chn] = v * tau;
+            }
+        }
+    }
+}

@@ -1,0 +1,43 @@
+#version 460
+// Merge split-K partials (with the zero sink logit), apply the sigmoid output gate, and write the
+// result as f32 and as an int8 activation blob (subgroup of 32 = one 32-block).
+// KV_TQ: the partials live in the TurboQuant rotated basis and are rotated back first.
+// grid: x = query head, y = token
+#include "common.glsl"
+#include "attn_layout.glsl"
+#include "turboquant.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t PART, QKV, OUT, OUTQ;
+    uint nsplit, pad;
+} pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    const uint base = (t * N_HEAD + h) * pc.nsplit * 130u;
+    float M = 0.0; // the sink logit is 0
+    for (uint s = 0; s < pc.nsplit; ++s) M = max(M, PF32(pc.PART).v[base + s * 130u]);
+    float L = exp(-M), o = 0.0;
+    for (uint s = 0; s < pc.nsplit; ++s) {
+        const float ms = PF32(pc.PART).v[base + s * 130u];
+        const float f = exp(ms - M);
+        L += PF32(pc.PART).v[base + s * 130u + 1u] * f;
+        o += PF32(pc.PART).v[base + s * 130u + 2u + i] * f;
+    }
+    const float gate = PF32(pc.QKV).v[t * QKV_STRIDE + OFF_G + h * HD + i];
+    float v = o / L;
+#ifdef KV_TQ
+    v = rht_inverse(v, i);
+#endif
+    v *= sigmoidf(gate);
+    const uint e = h * HD + i;
+    PF32(pc.OUT).v[t * 3072u + e] = v;
+    const float d = subgroupMax(abs(v)) / 127.0, id = d > 0.0 ? 1.0 / d : 0.0;
+    const int q = int(round(v * id));
+    const uint64_t ob = pc.OUTQ + t * 4608u;
+    PU8(ob).v[e] = uint8_t(q & 0xFF);
+    const int s16 = subgroupClusteredAdd(q, 16u);
+    if ((i & 15u) == 0u) PF32x2(ob + 3072u).v[e >> 4] = vec2(d, d * float(s16));
+}

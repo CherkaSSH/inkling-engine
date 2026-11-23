@@ -1,0 +1,89 @@
+#version 460
+// Attention over depth, one workgroup per token:
+//   out[t][q] = sum_s softmax_s(rms(S_s[t]) . query_q / sqrt(n)) * rms(S_s[t])
+// then, per query: optional RMSNorm with weight NW[q]; INV (if set) receives 1/rms of the raw output.
+// MODE_NORM: plain weighted RMSNorm of NQ vectors S[q].
+// NS (states) and NQ (queries) are specialization constants: every private array index is static.
+#include "common.glsl"
+
+layout(local_size_x = 576) in;   // 2304 = 576 * 4 (one vec4 per thread)
+layout(constant_id = 0) const uint WG_UNUSED = 576;
+layout(constant_id = 1) const uint NS = 1;
+layout(constant_id = 2) const uint NQ = 1;
+
+layout(push_constant) uniform PC {
+    uint64_t S[6];
+    uint64_t Q, O;
+    uint64_t NW[4];
+    uint64_t INV, OQ;             // OQ: int8 activation blobs [t][q] (stride 1.5*n bytes), 0 = none
+    uint s_stride, o_stride, o_qstride, pad0;
+} pc;
+
+shared float red[18][24];
+shared float s_val[24];
+
+void wg_sum(inout float v[24], const uint cnt) {
+    [[unroll]] for (uint j = 0; j < cnt; ++j) {
+        const float a = subgroupAdd(v[j]);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID][j] = a;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < cnt) {
+        float a = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; ++i) a += red[i][gl_LocalInvocationID.x];
+        s_val[gl_LocalInvocationID.x] = a;
+    }
+    barrier();
+    [[unroll]] for (uint j = 0; j < cnt; ++j) v[j] = s_val[j];
+    barrier();
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x;
+    const float invn = 1.0 / 2304.0;
+    float v[24];
+    vec4 o[NQ];
+#ifdef MODE_NORM
+    [[unroll]] for (uint q = 0; q < NQ; ++q) o[q] = PF32x4(pc.S[q]).v[t * pc.s_stride / 4u + tid];
+#else
+    vec4 x[NS];
+    [[unroll]] for (uint s = 0; s < NS; ++s) x[s] = PF32x4(pc.S[s]).v[t * pc.s_stride / 4u + tid];
+    [[unroll]] for (uint s = 0; s < NS; ++s) v[s] = dot(x[s], x[s]);
+    wg_sum(v, NS);
+    [[unroll]] for (uint s = 0; s < NS; ++s) x[s] *= inversesqrt(v[s] * invn + 1e-6);
+    vec4 qv[NQ];
+    [[unroll]] for (uint q = 0; q < NQ; ++q) qv[q] = PF32x4(pc.Q).v[q * 576u + tid];
+    [[unroll]] for (uint s = 0; s < NS; ++s)
+        [[unroll]] for (uint q = 0; q < NQ; ++q) v[s * NQ + q] = dot(x[s], qv[q]);
+    wg_sum(v, NS * NQ);
+    const float sc = 1.0 / 48.0;   // 1/sqrt(2304)
+    [[unroll]] for (uint q = 0; q < NQ; ++q) {
+        float m = -1e30;
+        [[unroll]] for (uint s = 0; s < NS; ++s) m = max(m, v[s * NQ + q] * sc);
+        float p[NS];
+        float l = 0.0;
+        [[unroll]] for (uint s = 0; s < NS; ++s) { p[s] = exp(v[s * NQ + q] * sc - m); l += p[s]; }
+        o[q] = vec4(0.0);
+        [[unroll]] for (uint s = 0; s < NS; ++s) o[q] += (p[s] / l) * x[s];
+    }
+#endif
+    [[unroll]] for (uint q = 0; q < NQ; ++q) v[q] = dot(o[q], o[q]);
+    wg_sum(v, NQ);
+    [[unroll]] for (uint q = 0; q < NQ; ++q) {
+        const float r = inversesqrt(v[q] * invn + 1e-6);
+        if (pc.INV != 0ul && tid == 0u) PF32(pc.INV).v[t * NQ + q] = r;
+        if (pc.NW[q] != 0ul) o[q] *= r * PF32x4(pc.NW[q]).v[tid];
+        PF32x4(pc.O).v[(t * pc.o_stride + q * pc.o_qstride) / 4u + tid] = o[q];
+        if (pc.OQ != 0ul) {
+            // 32-blocks = 8 threads (4 elements each), 16-groups = 4 threads
+            const vec4 av = abs(o[q]);
+            const float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), 8u);
+            const float d = amax / 127.0, id = d > 0.0 ? 1.0 / d : 0.0;
+            const ivec4 qi = ivec4(round(o[q] * id));
+            const uint64_t ob = pc.OQ + (t * NQ + q) * 3456u;
+            PU32(ob).v[tid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8) | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
+            const int s16 = subgroupClusteredAdd(qi.x + qi.y + qi.z + qi.w, 4u);
+            if ((tid & 3u) == 0u) PF32x2(ob + 2304u).v[tid >> 2] = vec2(d, d * float(s16));
+        }
+    }
+}
