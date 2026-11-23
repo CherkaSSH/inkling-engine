@@ -256,6 +256,7 @@ void engine::dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uin
 }
 
 void engine::dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier) {
+    vk.barrier_full(cb);   // the indirect arguments were written by an earlier dispatch
     vk.dispatch_indirect(cb, p, push, act.buf, ind_off);
     if (profile) {
         ts_names.push_back(p.name);
@@ -561,6 +562,7 @@ void engine::output(uint64_t cur, const std::vector<uint64_t> & blocks, bool all
     mix(st, M.output_res_query, 1, b_fin, &M.output_norm, 0, b_finq);
     if (taps_buf.buf) {
         VkBufferCopy r{b_fin - act.addr, (VkDeviceSize) 3 * MAX_T * hp.n_embd * 4, (VkDeviceSize) ntok * hp.n_embd * 4};
+        vk.barrier_full(cb);
         vkCmdCopyBuffer(cb, act.buf, taps_buf.buf, 1, &r);
     }
     const int first = all_logits ? 0 : ntok - 1;
@@ -588,8 +590,9 @@ const float * engine::forward(const int32_t * toks, int n, bool all_logits) {
     auto tap_copy = [&](int tap_idx, uint64_t src_addr) {
         if (!taps_buf.buf) return;
         VkBufferCopy r{src_addr - act.addr, (VkDeviceSize) tap_idx * MAX_T * hp.n_embd * 4, (VkDeviceSize) ntok * hp.n_embd * 4};
+        vk.barrier_full(cb);
         vkCmdCopyBuffer(cb, act.buf, taps_buf.buf, 1, &r);
-        vk.barrier(cb);
+        vk.barrier_full(cb);
     };
 
     std::vector<uint64_t> blocks;

@@ -297,7 +297,21 @@ void vk_context::dispatch_indirect(VkCommandBuffer cb, const vk_pipeline & p, co
     vkCmdDispatchIndirect(cb, buf, offset);
 }
 
+// compute -> compute: everything the engine records between dispatches
 void vk_context::barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+// compute/transfer -> compute/transfer/indirect arguments: before indirect dispatches and around buffer copies
+// (measured ~4% slower per decode step than barrier() when used after every dispatch)
+void vk_context::barrier_full(VkCommandBuffer cb) {
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;

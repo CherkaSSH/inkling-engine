@@ -42,7 +42,8 @@ public:
     VkCommandBuffer begin(bool one_time = true);
     void dispatch(VkCommandBuffer cb, const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
     void dispatch_indirect(VkCommandBuffer cb, const vk_pipeline & p, const void * push, VkBuffer buf, VkDeviceSize offset);
-    void barrier(VkCommandBuffer cb);
+    void barrier(VkCommandBuffer cb);        // compute -> compute
+    void barrier_full(VkCommandBuffer cb);   // also transfers and indirect-dispatch arguments
     void end(VkCommandBuffer cb);
     void submit_wait(VkCommandBuffer cb);
     void submit(VkCommandBuffer cb);
