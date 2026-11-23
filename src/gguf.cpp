@@ -14,7 +14,7 @@ const qtype_info & qtype(uint32_t t) {
         Q6_K{256, 210, "q6_K"}, IQ2_XXS{256, 66, "iq2_xxs"}, IQ2_XS{256, 74, "iq2_xs"}, IQ3_XXS{256, 98, "iq3_xxs"},
         IQ1_S{256, 50, "iq1_s"}, IQ4_NL{32, 18, "iq4_nl"}, IQ3_S{256, 110, "iq3_s"}, IQ2_S{256, 82, "iq2_s"},
         IQ4_XS{256, 136, "iq4_xs"}, IQ1_M{256, 56, "iq1_m"}, TQ1_0{256, 54, "tq1_0"}, TQ2_0{256, 66, "tq2_0"},
-        Q2_0{64, 18, "q2_0"};
+        NVFP4{64, 36, "nvfp4"}, Q2_0{64, 18, "q2_0"};
     switch (t) {
         case T_F32: return F32;      case T_F16: return F16;       case T_BF16: return BF16;
         case T_Q4_0: return Q4_0;    case T_Q4_1: return Q4_1;     case T_Q5_0: return Q5_0;
@@ -24,7 +24,7 @@ const qtype_info & qtype(uint32_t t) {
         case T_IQ3_XXS: return IQ3_XXS; case T_IQ1_S: return IQ1_S; case T_IQ4_NL: return IQ4_NL;
         case T_IQ3_S: return IQ3_S;  case T_IQ2_S: return IQ2_S;   case T_IQ4_XS: return IQ4_XS;
         case T_IQ1_M: return IQ1_M;  case T_TQ1_0: return TQ1_0;   case T_TQ2_0: return TQ2_0;
-        case T_Q2_0: return Q2_0;
+        case T_NVFP4: return NVFP4;  case T_Q2_0: return Q2_0;
     }
     die("unsupported ggml type %u", t);
 }

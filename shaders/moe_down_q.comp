@@ -14,6 +14,7 @@ layout(push_constant) uniform PC {
     uint64_t ACT, IDS, WTS, Y;
     uint64_t es_q, es_s, es_h;
     uint64_t RING, CW, RES;
+    uint64_t ESC, SLOT;
     uint K, M, blk_row, n_used;
     uint ntok, pos0, ring, ring_stride;
     uint chan_off, astride, pad1, pad2;
@@ -45,8 +46,15 @@ void main() {
     [[unroll]] for (uint t = 0; t < NT; ++t) {
         if (t < pc.ntok) {
             const uint e = PU32(pc.IDS).v[t * pc.n_used + slot];
-            wts[t] = PF32(pc.WTS).v[t * pc.n_used + slot];
-            const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+            const float esc = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
+            wts[t] = PF32(pc.WTS).v[t * pc.n_used + slot] * esc;
+            uint64_t Wq, Ws, Wh;
+            if (pc.SLOT != 0ul) {
+                const uint64_t base = PU64(pc.SLOT).v[e];
+                Wq = base; Ws = base + pc.es_q; Wh = base + pc.es_q + pc.es_s;
+            } else {
+                Wq = pc.Wq + e * pc.es_q; Ws = pc.Ws + e * pc.es_s; Wh = pc.Wh + e * pc.es_h;
+            }
             g_x = pc.ACT + (t * pc.n_used + slot) * pc.astride;
             rowp rp[R];
             [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(Wq, Ws, Wh, row0 + r, pc.blk_row);

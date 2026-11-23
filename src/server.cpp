@@ -10,13 +10,16 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <ctime>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 using ojson = nlohmann::ordered_json;
 
@@ -120,10 +123,20 @@ public:
     std::mutex mu;
     int n_vocab() const { return M.hp.n_vocab; }
 
+    void check_idle(int timeout_s) {
+        std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        if (!M.experts_unloaded() && (now_s() - last_activity) >= (double) timeout_s) {
+            M.unload_experts(true);
+        }
+    }
+
     // Runs the prompt and samples until a stop token, max_tokens, or on_token returning false. on_token gets each
     // generated token (not the end-of-sampling token) along with the target logits for that token.
     gen_stats generate(const std::vector<int32_t> & ids, const gen_params & g,
                        const std::function<bool(int32_t, const float *)> & on_token) {
+        if (M.experts_unloaded()) M.reload_experts(true);
+        last_activity = now_s();
         gen_stats st;
         st.prompt_tokens = (int) ids.size();
         const double t0 = now_s();
@@ -148,6 +161,7 @@ public:
         st.spec_steps = r.spec_steps;
         st.t_prompt = t1 - t0;
         st.t_gen = now_s() - t1;
+        last_activity = now_s();
         if (D && st.spec_steps > 0) {
             fprintf(stderr,
                     "[request] prompt %d tok (%d cached), %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc) | %s\n",
@@ -170,6 +184,7 @@ private:
     int draft_n;
     tokenizer & tok;
     int32_t end_sampling;
+    double last_activity = now_s();
     std::vector<int32_t> toks, cell_toks;
     std::vector<float> last_logits;
     int dec_start = -1;   // positions >= dec_start were run with full conv history kept
@@ -624,7 +639,34 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
     });
 
     if (!svr.bind_to_port(opt.host, opt.port)) die("cannot listen on %s:%d", opt.host.c_str(), opt.port);
-    fprintf(stderr, "listening on http://%s:%d (model id '%s')\n", opt.host.c_str(), opt.port, opt.model_id.c_str());
+    const int idle_s = opt.idle_unload_s >= 0 ? opt.idle_unload_s : (M.has_streamed() ? 300 : 0);
+    if (idle_s > 0) {
+        fprintf(stderr, "listening on http://%s:%d (model id '%s', idle expert unload %ds)\n",
+                opt.host.c_str(), opt.port, opt.model_id.c_str(), idle_s);
+    } else {
+        fprintf(stderr, "listening on http://%s:%d (model id '%s')\n", opt.host.c_str(), opt.port, opt.model_id.c_str());
+    }
+
+    std::mutex wd_mu;
+    std::condition_variable wd_cv;
+    bool wd_stop = false;
+    std::thread wd;
+    if (idle_s > 0) {
+        wd = std::thread([&] {
+            std::unique_lock<std::mutex> lk(wd_mu);
+            while (!wd_stop) {
+                wd_cv.wait_for(lk, std::chrono::seconds(1), [&] { return wd_stop; });
+                if (wd_stop) break;
+                S->check_idle(idle_s);
+            }
+        });
+    }
+
     svr.listen_after_bind();
+    if (wd.joinable()) {
+        { std::lock_guard<std::mutex> lk(wd_mu); wd_stop = true; }
+        wd_cv.notify_all();
+        wd.join();
+    }
     return 0;
 }

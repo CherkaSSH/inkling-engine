@@ -137,6 +137,7 @@ void vk_context::init(bool verbose) {
     for (uint32_t i = 0; i < mp.memoryTypeCount && mem_type == UINT32_MAX; ++i)
         if ((buf_bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & base) == base) mem_type = i;
     if (mem_type == UINT32_MAX) die("no device-local host-visible memory type for buffers");
+    heap_bytes = mp.memoryHeaps[mp.memoryTypes[mem_type].heapIndex].size;
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -150,8 +151,8 @@ void vk_context::init(bool verbose) {
     vk_check(vkCreateQueryPool(dev, &qpi, nullptr, &qpool), "vkCreateQueryPool");
 
     if (verbose) {
-        fprintf(stderr, "vulkan: %s, push %u B, coopmat %d, mem type %u (flags 0x%x)\n", device_name.c_str(), max_push,
-                (int) has_coopmat, mem_type, mp.memoryTypes[mem_type].propertyFlags);
+        fprintf(stderr, "vulkan: %s, push %u B, coopmat %d, mem type %u (flags 0x%x, heap %.2f GiB)\n", device_name.c_str(), max_push,
+                (int) has_coopmat, mem_type, mp.memoryTypes[mem_type].propertyFlags, heap_bytes / 1073741824.0);
     }
 }
 
@@ -339,6 +340,14 @@ void vk_context::wait() {
     vkResetFences(dev, 1, &fence);
 }
 
+bool vk_context::wait_timeout(uint64_t timeout_ns) {
+    VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, timeout_ns);
+    if (r == VK_TIMEOUT) return false;
+    vk_check(r, "vkWaitForFences");
+    vkResetFences(dev, 1, &fence);
+    return true;
+}
+
 void vk_context::submit_wait(VkCommandBuffer cb) {
     submit(cb);
     wait();
@@ -346,8 +355,8 @@ void vk_context::submit_wait(VkCommandBuffer cb) {
 
 void vk_context::free_cmd(VkCommandBuffer cb) { vkFreeCommandBuffers(dev, pool, 1, &cb); }
 
-void vk_context::timestamp(VkCommandBuffer cb, uint32_t idx) {
-    if (idx == 0) vkCmdResetQueryPool(cb, qpool, 0, 4096);
+void vk_context::timestamp(VkCommandBuffer cb, uint32_t idx, uint32_t reset_count) {
+    if (idx == 0) vkCmdResetQueryPool(cb, qpool, 0, reset_count);
     vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qpool, idx);
 }
 

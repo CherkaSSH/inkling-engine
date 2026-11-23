@@ -11,6 +11,7 @@ layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg;
     uint64_t ACT, MO, CNT, OFF, LIST, TILES;
     uint64_t es_q, es_s, es_h;
+    uint64_t ESC, SLOT;
     uint K, M, blk_row, astride;
 } pc;
 
@@ -35,7 +36,14 @@ void main() {
     const uint n_e = PU32(pc.CNT).v[e];
     if (n_e == 0u) return;
     const uint off = PU32(pc.OFF).v[e];
-    const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+    uint64_t Wq, Ws, Wh;
+    if (pc.SLOT != 0ul) {
+        const uint64_t base = PU64(pc.SLOT).v[e];
+        Wq = base; Ws = base + pc.es_q; Wh = base + pc.es_q + pc.es_s;
+    } else {
+        Wq = pc.Wq + e * pc.es_q; Ws = pc.Ws + e * pc.es_s; Wh = pc.Wh + e * pc.es_h;
+    }
+    const float esc = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
     rowp rp[R];
     [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(Wq, Ws, Wh, min(row0 + r, pc.M - 1u), pc.blk_row);
     const uint units = pc.K / UNIT;
@@ -58,7 +66,7 @@ void main() {
             if (lane == 0u && row0 < pc.M) {
                 const uint ent = s_ent[0];
                 [[unroll]] for (uint r = 0; r < R; ++r)
-                    if (row0 + r < pc.M) PF32(pc.MO).v[ent * pc.M + row0 + r] = acc0[r];
+                    if (row0 + r < pc.M) PF32(pc.MO).v[ent * pc.M + row0 + r] = acc0[r] * esc;
             }
         } else {
             float acc[NT][R];
@@ -84,7 +92,7 @@ void main() {
                 [[unroll]] for (uint j = 0; j < NT; ++j)
                     if (j < nt)
                         [[unroll]] for (uint r = 0; r < R; ++r)
-                            if (row0 + r < pc.M) PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = acc[j][r];
+                            if (row0 + r < pc.M) PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = acc[j][r] * esc;
             }
         }
     }

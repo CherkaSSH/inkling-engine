@@ -39,12 +39,20 @@ static void usage() {
             "  --ubatch N      prompt tokens per forward pass (1..1024, default 1024)\n"
             "  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n"
             "  --requant-attn  requantize Q8_0 attention weights to Q4_K at load time (faster decode on IQ1_S)\n"
+            "  --mem SIZE      total memory limit (e.g. 20G, 18000M, 16.5G): reserves exact KV cache & runtime first,\n"
+            "                  pins highest-priority MoE layers, and streams the rest from SSD via O_DIRECT LRU cache\n"
+            "  --stream [MiB]  stream MoE experts through a GPU LRU cache (default: auto when model exceeds GPU heap;\n"
+            "                  without MiB streams all MoE layers via a 4096 MiB cache; with MiB sets total MoE GPU budget)\n"
+            "  --no-stream     disable automatic MoE streaming (require all weights resident on GPU)\n"
+            "  --stream-tail-skip K     opt-in approximate decode: skip missed experts at router ranks 8-K..7 (0..7, default 0)\n"
+            "  --stream-standin BUDGET  opt-in approximate decode: substitute resident expert if weight*logit_gap <= BUDGET (default 0)\n"
             "  --dspark [PATH] enable DSpark speculative decoding (default %s)\n"
             "  --draft-n N     DSpark draft tokens per step (1..7, default 3)\n"
             "  --serve [HOST:]PORT  OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)\n"
             "                  with prompt caching; -n sets the default max_tokens (default: rest of the context)\n"
             "  --cache-slots N prompt-cache checkpoints kept by the server (default 1; each holds the conv rings and\n"
             "                  the sliding-window KV, ~210 MiB with f16 KV, ~65 MiB with tq4)\n"
+            "  --idle-unload S unload MoE experts after S seconds of server inactivity (default: 300s when streaming, 0 = off)\n"
             "  -v              verbose\n",
             k_default_model, k_default_dspark);
 }
@@ -54,14 +62,38 @@ static std::string expand(std::string p) {
     return p;
 }
 
+static bool is_uint(const char * s) {
+    if (!s || !*s) return false;
+    for (; *s; ++s) if (*s < '0' || *s > '9') return false;
+    return true;
+}
+
+static int64_t parse_mem_bytes(const std::string & s) {
+    char * end = nullptr;
+    const double val = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || val <= 0.0) die("--mem: invalid size '%s' (expected e.g. 20G or 18000M)", s.c_str());
+    std::string suf(end);
+    for (char & c : suf) c = (char) std::tolower((unsigned char) c);
+    double mult = 1073741824.0;   // bare number defaults to GiB
+    if (suf.empty() || suf == "g" || suf == "gb" || suf == "gib") mult = 1073741824.0;
+    else if (suf == "m" || suf == "mb" || suf == "mib") mult = 1048576.0;
+    else if (suf == "k" || suf == "kb" || suf == "kib") mult = 1024.0;
+    else if (suf == "b") mult = 1.0;
+    else die("--mem: unknown unit '%s' in '%s'", suf.c_str(), s.c_str());
+    return (int64_t) (val * mult);
+}
+
 int main(int argc, char ** argv) {
     std::string model_path = k_default_model, dspark_path, prompt, logits_path, serve;
     int n_new = 512, n_ctx = 16384, pp = 512, tg = 128, ubatch = engine::MAX_T, draft_n = 3;
     bool n_new_set = false;
     int cache_slots = 1;
+    int idle_unload_s = -1;
+    int stream_tail_skip = 0;
+    float stream_standin = 0.0f;
     kv_type kv = kv_type::f16;
-    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false,
-         requant_attn = false;
+    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false;
+    model_options mopts;
     double effort = 0.9;
     sampler_params sp;
     for (int i = 1; i < argc; ++i) {
@@ -104,15 +136,31 @@ int main(int argc, char ** argv) {
             else if (k == "tq3") kv = kv_type::tq3;
             else die("--kv must be f16, tq4 or tq3");
         }
-        else if (a == "--requant-attn") requant_attn = true;
+        else if (a == "--requant-attn") mopts.requant_attn = true;
+        else if (a == "--mem") mopts.mem_limit_bytes = parse_mem_bytes(next());
+        else if (a == "--stream") {
+            if (i + 1 < argc && is_uint(argv[i + 1])) {
+                mopts.moe_cache_mib = std::stoll(argv[++i]);
+                mopts.stream_all = false;
+            } else {
+                mopts.moe_cache_mib = 4096;
+                mopts.stream_all = true;
+            }
+        }
+        else if (a == "--no-stream") { mopts.moe_cache_mib = 0; mopts.stream_all = false; }
+        else if (a == "--stream-tail-skip") stream_tail_skip = std::stoi(next());
+        else if (a == "--stream-standin") stream_standin = std::stof(next());
         else if (a == "--serve") serve = next();
         else if (a == "--cache-slots") cache_slots = std::stoi(next());
+        else if (a == "--idle-unload") idle_unload_s = std::stoi(next());
         else if (a == "-v") verbose = true;
         else { usage(); return 1; }
     }
     model_path = expand(model_path);
     if (!dspark_path.empty()) dspark_path = expand(dspark_path);
     if (draft_n < 1 || draft_n > dspark::MAX_DRAFT) die("--draft-n must be 1..%d", dspark::MAX_DRAFT);
+    if (stream_tail_skip < 0 || stream_tail_skip > 7) die("--stream-tail-skip must be 0..7");
+    if (stream_standin < 0.0f) die("--stream-standin must be >= 0");
 
     auto format_user = [&](const std::string & msg, bool first) {
         std::string s;
@@ -130,16 +178,23 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    const int eff_ctx = bench ? std::max(n_ctx, pp + tg + 32) : n_ctx;
+    mopts.n_ctx = eff_ctx;
+    mopts.kv_code_bytes = kv == kv_type::f16 ? 256 : kv == kv_type::tq4 ? 68 : 52;
+    mopts.cache_slots = serve.empty() ? 0 : std::max(0, cache_slots);
+    mopts.with_dspark = !dspark_path.empty();
+
     vk_context vk;
     vk.init(verbose);
-    model M(model_path, vk, true, requant_attn);
+    model M(model_path, vk, true, mopts);
     tokenizer tok;
     tok.load(*M.file);
 
-    const int eff_ctx = bench ? std::max(n_ctx, pp + tg + 32) : n_ctx;
     engine E(M, vk, eff_ctx, kv, true);
     if (ubatch < 1 || ubatch > engine::MAX_T) die("--ubatch must be 1..%d", engine::MAX_T);
     E.ubatch = ubatch;
+    E.stream_tail_skip = stream_tail_skip;
+    E.stream_standin = stream_standin;
 
     std::unique_ptr<dspark> D;
     if (!dspark_path.empty()) {
@@ -159,6 +214,7 @@ int main(int argc, char ** argv) {
         so.max_tokens = n_new_set ? n_new : 0;
         so.cache_slots = std::max(0, cache_slots);
         so.draft_n = draft_n;
+        so.idle_unload_s = idle_unload_s;
         return run_server(M, E, tok, so, D.get());
     }
 
@@ -196,15 +252,42 @@ int main(int argc, char ** argv) {
         E.reset();
         if (D) { D->reset(); D->timing = {}; }
 
+        E.timing = {};
+        M.moe_stats = {};
         double t0 = now_s();
         const float * lg = E.prefill(ids, inject_cb);
         double t1 = now_s();
+        const auto pp_timing = E.timing;
+        const auto pp_moe = M.moe_stats;
         sampler sm({0.0f});
         int32_t next = sm.sample(lg, M.hp.n_vocab);
         double t2 = now_s();
         E.timing = {};
+        M.moe_stats = {};
         if (D) D->timing = {};
         double t_sample = 0;
+
+        auto print_moe_stats = [&](const char * label, const model::moe_cache_stats_t & st, int n_tok) {
+            if (!M.has_streamed()) return;
+            const uint64_t tot = st.hits + st.misses;
+            const double mb = st.bytes_io / 1048576.0;
+            const double mb_tok = n_tok > 0 ? mb / n_tok : 0.0;
+            const double eff_mbs = st.stream_s > 1e-9 ? mb / st.stream_s : 0.0;
+            const double io_mbs = st.io_s > 1e-9 ? mb / st.io_s : 0.0;
+            const double ovh_ms = std::max(0.0, st.stream_s - st.io_s - st.repack_s) * 1e3 / std::max(1, n_tok);
+            printf("  %s moe: %.1f%% hit (%llu/%llu) | %.1f MiB (%.2f MiB/tok) | io %.2f ms (%.0f MiB/s), repack %.2f ms, ovh %.2f ms (eff %.0f MiB/s)",
+                   label, tot ? 100.0 * st.hits / tot : 0.0,
+                   (unsigned long long) st.hits, (unsigned long long) tot, mb, mb_tok,
+                   st.io_s * 1e3 / std::max(1, n_tok), io_mbs,
+                   st.repack_s * 1e3 / std::max(1, n_tok), ovh_ms, eff_mbs);
+            if (st.prefetch_issued > 0) {
+                printf(" | pref %llu/%llu (%.0f%%)", (unsigned long long) st.prefetch_hits,
+                       (unsigned long long) st.prefetch_issued, 100.0 * st.prefetch_hits / st.prefetch_issued);
+            }
+            if (st.skipped > 0) printf(" | skip %llu", (unsigned long long) st.skipped);
+            if (st.standins > 0) printf(" | sub %llu", (unsigned long long) st.standins);
+            printf("\n");
+        };
 
         if (!D) {
             for (int i = 0; i < tg; ++i) {
@@ -215,8 +298,19 @@ int main(int argc, char ** argv) {
             }
             double t3 = now_s();
             printf("pp%d: %.1f tok/s   tg%d: %.2f tok/s (%.1f ms/token)\n", pp, pp / (t1 - t0), tg, tg / (t3 - t2), (t3 - t2) * 1e3 / tg);
-            printf("  per token: embed %.2f ms, record %.2f ms, gpu %.2f ms, sample %.2f ms\n", E.timing.embed * 1e3 / tg,
-                   E.timing.record * 1e3 / tg, E.timing.gpu * 1e3 / tg, t_sample * 1e3 / tg);
+            if (M.has_streamed()) {
+                printf("  pp%d: gpu_exec %.1f ms, gpu_sync %.1f ms (%d syncs), stream %.1f ms\n", pp,
+                       pp_timing.gpu_exec * 1e3, pp_timing.gpu_sync * 1e3, pp_timing.syncs, pp_timing.stream * 1e3);
+                print_moe_stats("pp", pp_moe, pp);
+                printf("  tg per token: embed %.2f ms, record %.2f ms, gpu_exec %.2f ms, gpu_sync %.2f ms (%.1f syncs), stream %.2f ms, sample %.2f ms\n",
+                       E.timing.embed * 1e3 / tg, E.timing.record * 1e3 / tg,
+                       E.timing.gpu_exec * 1e3 / tg, E.timing.gpu_sync * 1e3 / tg, (double) E.timing.syncs / tg,
+                       E.timing.stream * 1e3 / tg, t_sample * 1e3 / tg);
+                print_moe_stats("tg", M.moe_stats, tg);
+            } else {
+                printf("  per token: embed %.2f ms, record %.2f ms, gpu %.2f ms, sample %.2f ms\n", E.timing.embed * 1e3 / tg,
+                       E.timing.record * 1e3 / tg, E.timing.gpu * 1e3 / tg, t_sample * 1e3 / tg);
+            }
         } else {
             std::vector<int32_t> dt, vt;
             int generated = 0, total_draft = 0, total_acc = 0, steps = 0;
@@ -245,9 +339,18 @@ int main(int argc, char ** argv) {
             printf("pp%d: %.1f tok/s   tg%d (dspark n=%d): %.2f tok/s (%.1f ms/token, %.2f tok/step, %.1f%% acc)\n",
                    pp, pp / (t1 - t0), generated, draft_n, generated / (t3 - t2), (t3 - t2) * 1e3 / generated,
                    (double) generated / std::max(1, steps), 100.0 * total_acc / std::max(1, total_draft));
-            printf("  per step (%d steps): draft %.2f ms, target %.2f ms, inject %.2f ms, verify %.2f ms\n", steps,
-                   D->timing.draft_s * 1e3 / steps, (E.timing.embed + E.timing.record + E.timing.gpu) * 1e3 / steps,
-                   D->timing.inject_s * 1e3 / steps, t_sample * 1e3 / steps);
+            if (M.has_streamed()) {
+                printf("  per step (%d steps): draft %.2f ms, target %.2f ms (gpu_exec %.2f, gpu_sync %.2f, stream %.2f ms), inject %.2f ms, verify %.2f ms\n", steps,
+                       D->timing.draft_s * 1e3 / steps,
+                       (E.timing.embed + E.timing.record + E.timing.gpu + E.timing.stream) * 1e3 / steps,
+                       E.timing.gpu_exec * 1e3 / steps, E.timing.gpu_sync * 1e3 / steps,
+                       E.timing.stream * 1e3 / steps, D->timing.inject_s * 1e3 / steps, t_sample * 1e3 / steps);
+                print_moe_stats("tg", M.moe_stats, generated);
+            } else {
+                printf("  per step (%d steps): draft %.2f ms, target %.2f ms, inject %.2f ms, verify %.2f ms\n", steps,
+                       D->timing.draft_s * 1e3 / steps, (E.timing.embed + E.timing.record + E.timing.gpu) * 1e3 / steps,
+                       D->timing.inject_s * 1e3 / steps, t_sample * 1e3 / steps);
+            }
         }
         return 0;
     }
@@ -303,6 +406,8 @@ int main(int argc, char ** argv) {
             if (D) D->inject(E.taps_addr(), E.tap_stride(), p0, cn);
         });
         double t1 = now_s();
+        E.timing = {};
+        M.moe_stats = {};
         const decode_result r = decode_tokens(
             E, D.get(), draft_n, sm, M.hp.n_vocab, tok.eos, end_sampling, n_new, lg,
             [&](int32_t t, const float *) {
@@ -312,14 +417,27 @@ int main(int argc, char ** argv) {
             });
         double t2 = now_s();
         if (D && r.spec_steps > 0) {
-            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc)]\n",
+            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s (spec %.2f tok/step, %.1f%% acc)",
                     ids.size(), ids.size() / std::max(1e-9, t1 - t0), r.generated, r.generated / std::max(1e-9, t2 - t1),
                     (double) (r.draft_accepted + r.spec_steps) / r.spec_steps,
                     100.0 * r.draft_accepted / std::max(1, r.draft_proposed));
         } else {
-            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s]\n", ids.size(),
+            fprintf(stderr, "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s", ids.size(),
                     ids.size() / std::max(1e-9, t1 - t0), r.generated, r.generated / std::max(1e-9, t2 - t1));
         }
+        if (M.has_streamed() && (M.moe_stats.hits + M.moe_stats.misses) > 0) {
+            const uint64_t tot = M.moe_stats.hits + M.moe_stats.misses;
+            const double mb = M.moe_stats.bytes_io / 1048576.0;
+            const double eff_mbs = M.moe_stats.stream_s > 1e-9 ? mb / M.moe_stats.stream_s : 0.0;
+            const int nt = std::max(1, r.generated);
+            fprintf(stderr, " | moe %.1f%% hit, %.1f MiB/tok, %.0f MiB/s (gpu %.1f+%.1fms, io %.1fms, rep %.1fms)",
+                    100.0 * M.moe_stats.hits / tot, mb / nt, eff_mbs,
+                    E.timing.gpu_exec * 1e3 / nt, E.timing.gpu_sync * 1e3 / nt,
+                    M.moe_stats.io_s * 1e3 / nt, M.moe_stats.repack_s * 1e3 / nt);
+            if (M.moe_stats.skipped > 0) fprintf(stderr, ", skip %llu", (unsigned long long) M.moe_stats.skipped);
+            if (M.moe_stats.standins > 0) fprintf(stderr, ", sub %llu", (unsigned long long) M.moe_stats.standins);
+        }
+        fprintf(stderr, "]\n");
     };
 
     if (!interactive) {

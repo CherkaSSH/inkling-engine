@@ -18,6 +18,7 @@ struct server_options {
     int max_tokens = 0;     // default completion budget (0: rest of the context)
     int cache_slots = 1;    // prompt-cache checkpoints (each holds conv rings + sliding-window KV)
     int draft_n = 3;        // DSpark draft tokens per step (1..7)
+    int idle_unload_s = -1; // seconds idle before unloading MoE experts (-1: 300s when streaming, 0: off)
 };
 
 int run_server(model & m, engine & e, tokenizer & tok, const server_options & opt, dspark * draft = nullptr);

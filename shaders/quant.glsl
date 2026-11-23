@@ -25,6 +25,10 @@ struct rowp { uint64_t q, s, h; };
 #define BQ 32u
 #define BS 2u
 #define BH 0u
+#elif defined(TYPE_Q8_0_RAW)
+#define BQ 34u     // native 34 B block_q8_0: d f16 (2 B) + qs[32] i8 (32 B)
+#define BS 0u
+#define BH 0u
 #elif defined(TYPE_Q5_0)
 #define BQ 16u
 #define BS 2u
@@ -37,6 +41,14 @@ struct rowp { uint64_t q, s, h; };
 #define BQ 32u
 #define BS 2u
 #define BH 16u
+#elif defined(TYPE_NVFP4)
+#define BQ 36u     // native 36 B block_nvfp4: d[4] UE4M3 scales + qs[32] nibbles (64 elements)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_BF16)
+#define BQ 32u     // "block" = one unit of 16 bf16s; blk_row = K/16
+#define BS 0u
+#define BH 0u
 #elif defined(TYPE_F16)
 #define BQ 32u     // "block" = one unit of 16 halves; blk_row = K/16
 #define BS 0u

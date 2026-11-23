@@ -107,6 +107,46 @@ float wdot(WU w, XU x) {
                 + sdot4(w.b.x, x.b.x) + sdot4(w.b.y, x.b.y) + sdot4(w.b.z, x.b.z) + sdot4(w.b.w, x.b.w);
     return w.f.x * x.m.x * float(i);
 }
+#elif defined(TYPE_Q8_0_RAW)
+#define UNIT 32u
+WU wload(rowp P, uint64_t Wg, uint u) {
+    const uint64_t a = P.q + uint64_t(u) * 34ul;
+    const uint64_t a4 = a & ~3ul;
+    const uint w0 = PU32(a4).v[0];
+    const uint w1 = PU32(a4).v[1];
+    const uint w2 = PU32(a4).v[2];
+    const uint w3 = PU32(a4).v[3];
+    const uint w4 = PU32(a4).v[4];
+    const uint w5 = PU32(a4).v[5];
+    const uint w6 = PU32(a4).v[6];
+    const uint w7 = PU32(a4).v[7];
+    const uint w8 = PU32(a4).v[8];
+    WU w;
+    if ((a & 2ul) == 0ul) {
+        w.f = vec4(unpackHalf2x16(w0).x, 0.0, 0.0, 0.0);
+        w.a = uvec4((w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16),
+                    (w2 >> 16) | (w3 << 16), (w3 >> 16) | (w4 << 16));
+        w.b = uvec4((w4 >> 16) | (w5 << 16), (w5 >> 16) | (w6 << 16),
+                    (w6 >> 16) | (w7 << 16), (w7 >> 16) | (w8 << 16));
+    } else {
+        w.f = vec4(unpackHalf2x16(w0).y, 0.0, 0.0, 0.0);
+        w.a = uvec4(w1, w2, w3, w4);
+        w.b = uvec4(w5, w6, w7, w8);
+    }
+    return w;
+}
+XU xload(uint t, uint u) {
+    XU x;
+    x.a = XQ(t, 2u * u);
+    x.b = XQ(t, 2u * u + 1u);
+    x.m = vec4(XM(t, 2u * u).x, 0.0, 0.0, 0.0);
+    return x;
+}
+float wdot(WU w, XU x) {
+    const int i = sdot4(w.a.x, x.a.x) + sdot4(w.a.y, x.a.y) + sdot4(w.a.z, x.a.z) + sdot4(w.a.w, x.a.w)
+                + sdot4(w.b.x, x.b.x) + sdot4(w.b.y, x.b.y) + sdot4(w.b.z, x.b.z) + sdot4(w.b.w, x.b.w);
+    return w.f.x * x.m.x * float(i);
+}
 #elif defined(TYPE_Q5_0)
 #define UNIT 32u
 uint spread4(uint b) { return (((b & 0xFu) * 0x00204081u) & 0x01010101u) << 4; }
@@ -199,6 +239,101 @@ float wdot(WU w, XU x) {
     const int i = sdot4(w.a.x, x.a.x) + sdot4(w.a.y, x.a.y) + sdot4(w.a.z, x.a.z) + sdot4(w.a.w, x.a.w);
     return w.f.x * x.m.x * float(i) + w.f.y * x.m.y;
 }
+#elif defined(TYPE_NVFP4)
+#define UNIT 16u
+// UE4M3 (unsigned, 4 exp bias 7, 3 mantissa) * 0.5 to match doubled E2M1 integer values (matches ggml_ue4m3_to_fp32)
+float ue4m3_to_f32(uint x) {
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    const uint e = (x >> 3) & 0xFu;
+    const uint m = x & 7u;
+    return e == 0u ? float(m) * 0.0009765625 : uintBitsToFloat(((e + 119u) << 23) | (m << 20));
+}
+// Branchless SWAR: decode 4 E2M1 nibbles (in low nibble of each byte) into 4 packed signed int8s in {-12..12}
+uint fp4_nib4(uint q) {
+    const uint m = q & 0x07070707u;
+    const uint b0 = m & 0x01010101u;
+    const uint b1 = (m >> 1) & 0x01010101u;
+    const uint b2 = (m >> 2) & 0x01010101u;
+    const uint mag = m + (b2 & b0) + ((b2 & b1) << 1) + ((b2 & b1 & b0) << 1);
+    const uint s = ((q >> 3) & (b0 | b1 | b2)) & 0x01010101u;
+    return (mag ^ (s * 0xFFu)) + s;
+}
+WU wload(rowp P, uint64_t Wg, uint u) {
+    const uint b = u >> 2, s = u & 3u;
+    const uint64_t a = P.q + b * 36u;
+    const uint d4 = PU32(a).v[0];
+    const uint q0 = PU32(a).v[1u + 2u * s];
+    const uint q1 = PU32(a).v[2u + 2u * s];
+    WU w;
+    w.a = uvec4(fp4_nib4(q0), fp4_nib4(q1), fp4_nib4(q0 >> 4), fp4_nib4(q1 >> 4));
+    w.b = uvec4(0u);
+    w.f = vec4(ue4m3_to_f32((d4 >> (8u * s)) & 0xFFu), 0.0, 0.0, 0.0);
+    return w;
+}
+XU xload(uint t, uint u) {
+    XU x;
+    x.a = XQ(t, u);
+    x.b = uvec4(0u);
+    x.m = vec4(XM(t, u).x, 0.0, 0.0, 0.0);
+    return x;
+}
+float wdot(WU w, XU x) {
+    const int i = sdot4(w.a.x, x.a.x) + sdot4(w.a.y, x.a.y) + sdot4(w.a.z, x.a.z) + sdot4(w.a.w, x.a.w);
+    return w.f.x * x.m.x * float(i);
+}
+#elif defined(TYPE_BF16)
+#define UNIT 16u
+WU wload(rowp P, uint64_t Wg, uint u) {
+    WU w;
+    w.a = PU32x4(P.q).v[2u * u];
+    w.b = PU32x4(P.q).v[2u * u + 1u];
+    w.f = vec4(0.0);
+    return w;
+}
+XU xload(uint t, uint u) {
+    XU x;
+    x.a = XQ(t, u);
+    x.b = uvec4(0u);
+    x.m = vec4(XM(t, u).x, 0.0, 0.0, 0.0);
+    return x;
+}
+float bf16_dot4(uint w01, uint w23, uint xq) {
+    const vec4 wf = vec4(uintBitsToFloat(w01 << 16), uintBitsToFloat(w01 & 0xFFFF0000u),
+                         uintBitsToFloat(w23 << 16), uintBitsToFloat(w23 & 0xFFFF0000u));
+    const vec4 xf = vec4(ivec4(int(xq << 24), int(xq << 16), int(xq << 8), int(xq)) >> 24);
+    return dot(wf, xf);
+}
+float wdot(WU w, XU x) {
+    const float s = bf16_dot4(w.a.x, w.a.y, x.a.x) + bf16_dot4(w.a.z, w.a.w, x.a.y)
+                  + bf16_dot4(w.b.x, w.b.y, x.a.z) + bf16_dot4(w.b.z, w.b.w, x.a.w);
+    return x.m.x * s;
+}
+#elif defined(TYPE_F16)
+#define UNIT 16u
+WU wload(rowp P, uint64_t Wg, uint u) {
+    WU w;
+    w.a = PU32x4(P.q).v[2u * u];
+    w.b = PU32x4(P.q).v[2u * u + 1u];
+    w.f = vec4(0.0);
+    return w;
+}
+XU xload(uint t, uint u) {
+    XU x;
+    x.a = XQ(t, u);
+    x.b = uvec4(0u);
+    x.m = vec4(XM(t, u).x, 0.0, 0.0, 0.0);
+    return x;
+}
+float f16_dot4(uint w01, uint w23, uint xq) {
+    const vec4 wf = vec4(unpackHalf2x16(w01), unpackHalf2x16(w23));
+    const vec4 xf = vec4(ivec4(int(xq << 24), int(xq << 16), int(xq << 8), int(xq)) >> 24);
+    return dot(wf, xf);
+}
+float wdot(WU w, XU x) {
+    const float s = f16_dot4(w.a.x, w.a.y, x.a.x) + f16_dot4(w.a.z, w.a.w, x.a.y)
+                  + f16_dot4(w.b.x, w.b.y, x.a.z) + f16_dot4(w.b.z, w.b.w, x.a.w);
+    return x.m.x * s;
+}
 #else
 #error "no integer-dot kernel for this type"
 #endif
@@ -225,7 +360,7 @@ uvec4 wexp(WU w, uint r, uint c) {
 #define WRUNLEN 1u
 uint wpos(uint u, uint r) { return q6_ka(u) + 64u * r; }
 uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * r], w.a[2u * r + 1u], true, r == 0u ? w.f.x : w.f.y, 0.0); }
-#elif defined(TYPE_Q8_0) || defined(TYPE_Q5_0)
+#elif defined(TYPE_Q8_0) || defined(TYPE_Q8_0_RAW) || defined(TYPE_Q5_0)
 #define WRUNS 1u
 #define WRUNLEN 4u
 uint wpos(uint u, uint r) { return 32u * u; }
@@ -233,9 +368,25 @@ uvec4 wexp(WU w, uint r, uint c) {
     const uvec4 q = c < 2u ? w.a : w.b;
     return pk8(q[2u * (c & 1u)], q[2u * (c & 1u) + 1u], true, w.f.x, 0.0);
 }
-#elif defined(TYPE_Q2_0) || defined(TYPE_IQ1_S)
+#elif defined(TYPE_Q2_0) || defined(TYPE_IQ1_S) || defined(TYPE_NVFP4)
 #define WRUNS 1u
 #define WRUNLEN 2u
 uint wpos(uint u, uint r) { return 16u * u; }
 uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * c], w.a[2u * c + 1u], true, w.f.x, w.f.y); }
+#elif defined(TYPE_BF16)
+#define WRUNS 1u
+#define WRUNLEN 2u
+uint wpos(uint u, uint r) { return 16u * u; }
+uvec4 wexp(WU w, uint r, uint c) {
+    const uvec4 q = c == 0u ? w.a : w.b;
+    return uvec4(packHalf2x16(vec2(uintBitsToFloat(q.x << 16), uintBitsToFloat(q.x & 0xFFFF0000u))),
+                 packHalf2x16(vec2(uintBitsToFloat(q.y << 16), uintBitsToFloat(q.y & 0xFFFF0000u))),
+                 packHalf2x16(vec2(uintBitsToFloat(q.z << 16), uintBitsToFloat(q.z & 0xFFFF0000u))),
+                 packHalf2x16(vec2(uintBitsToFloat(q.w << 16), uintBitsToFloat(q.w & 0xFFFF0000u))));
+}
+#elif defined(TYPE_F16)
+#define WRUNS 1u
+#define WRUNLEN 2u
+uint wpos(uint u, uint r) { return 16u * u; }
+uvec4 wexp(WU w, uint r, uint c) { return c == 0u ? w.a : w.b; }
 #endif

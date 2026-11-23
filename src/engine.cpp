@@ -14,13 +14,13 @@ struct mv_push {   // mvq.comp and mv.comp (router)
     uint32_t ntok, ring_stride, nwg;
 };
 struct gu_push {
-    uint64_t Wq, Ws, Wh, Wg, X, ACT, IDS, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, X, ACT, IDS, es_q, es_s, es_h, ESC, SLOT;
     uint32_t K, n_ff, blk_row, n_used;
     float beta, lb;
     uint32_t xstride, astride;
 };
 struct down_push {
-    uint64_t Wq, Ws, Wh, Wg, ACT, IDS, WTS, Y, es_q, es_s, es_h, RING, CW, RES;
+    uint64_t Wq, Ws, Wh, Wg, ACT, IDS, WTS, Y, es_q, es_s, es_h, RING, CW, RES, ESC, SLOT;
     uint32_t K, M, blk_row, n_used, ntok, pos0, ring, ring_stride, chan_off, astride, pad1, pad2;
 };
 struct mix_push {
@@ -51,23 +51,23 @@ struct router_push {
 };
 struct route_push { uint64_t IDS, CNT, OFF, LIST, TILES, IND; uint32_t n_entries, n_expert, n_gu_blk, n_dn_blk; };
 struct gumm_push {
-    uint64_t Wq, Ws, Wh, Wg, X, ACT, CNT, OFF, LIST, TILES, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, X, ACT, CNT, OFF, LIST, TILES, es_q, es_s, es_h, ESC, SLOT;
     uint32_t K, n_ff, blk_row, n_used;
     float beta, lb;
     uint32_t xstride, astride;
 };
 struct guxmx_push {
-    uint64_t Wq, Ws, Wh, Wg, X16, ACT16, CNT, OFF, LIST, TILES, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, X16, ACT16, CNT, OFF, LIST, TILES, es_q, es_s, es_h, ESC, SLOT;
     uint32_t K, n_ff, blk_row, n_used;
     float beta, lb;
     uint32_t xstride, astride;
 };
 struct dmm_push {
-    uint64_t Wq, Ws, Wh, Wg, ACT, MO, CNT, OFF, LIST, TILES, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, ACT, MO, CNT, OFF, LIST, TILES, es_q, es_s, es_h, ESC, SLOT;
     uint32_t K, M, blk_row, astride;
 };
 struct dnxmx_push {
-    uint64_t Wq, Ws, Wh, Wg, ACT16, MO, CNT, OFF, LIST, TILES, es_q, es_s, es_h;
+    uint64_t Wq, Ws, Wh, Wg, ACT16, MO, CNT, OFF, LIST, TILES, es_q, es_s, es_h, ESC, SLOT;
     uint32_t K, M, blk_row, astride;
 };
 struct xmx_push {   // mm_xmx.comp
@@ -89,15 +89,20 @@ static constexpr uint32_t blob(uint32_t K) { return K + K / 2; }
 static const char * tname(uint32_t t) {
     switch (t) {
         case T_Q4_K: return "Q4_K"; case T_Q6_K: return "Q6_K"; case T_Q8_0: return "Q8_0"; case T_Q5_0: return "Q5_0";
-        case T_Q2_0: return "Q2_0"; case T_IQ1_S: return "IQ1_S"; case T_F16: return "F16";
+        case T_Q2_0: return "Q2_0"; case T_IQ1_S: return "IQ1_S"; case T_NVFP4: return "NVFP4";
+        case T_BF16: return "BF16"; case T_F16: return "F16";
     }
     die("no kernel for type %u", t);
+}
+static const char * moe_tname(const gpu_mat & w) {
+    if (w.raw_layout && w.type == T_Q8_0) return "Q8_0_RAW";
+    return tname(w.type);
 }
 // elements per integer-dot unit (shaders/quantq.glsl)
 static uint32_t unit_of(uint32_t t) {
     switch (t) {
         case T_Q4_K: case T_Q8_0: case T_Q5_0: return 32;
-        case T_Q6_K: case T_Q2_0: case T_IQ1_S: return 16;
+        case T_Q6_K: case T_Q2_0: case T_IQ1_S: case T_NVFP4: case T_BF16: case T_F16: return 16;
     }
     die("no integer-dot kernel for type %u", t);
 }
@@ -177,6 +182,14 @@ engine::engine(model & m, vk_context & vk_, int n_ctx_, kv_type kv_, bool verbos
         ring.push_back(conv.addr + (size_t) s * RING * CONV_CH * 4);
     }
     out_logits = vk.alloc(NT * (size_t) hp.n_vocab_padded * 4, "logits", true);
+    if (M.has_streamed()) {
+        ids_host = vk.alloc((size_t) MAX_T * hp.n_expert_used * 4, "moe ids host", true);
+        slot_tbl = vk.alloc((size_t) 2 * hp.n_expert * 8, "moe slot table");
+        if (const char * v = getenv("INKLING_PREFETCH_K")) prefetch_k = std::clamp(atoi(v), 0, 16);
+        if (const char * v = getenv("INKLING_PREFETCH_MAX")) prefetch_max = std::clamp(atoi(v), 0, 16);
+        if (const char * v = getenv("INKLING_PREFETCH_RES")) prefetch_res = atoi(v) != 0;
+        if (const char * v = getenv("INKLING_PREFETCH_MIX")) prefetch_mix = atoi(v) != 0;
+    }
     if (verbose)
         fprintf(stderr, "engine: ctx %d, kv cache %s %.0f MiB, conv state %.0f MiB, activations %.0f MiB\n", n_ctx,
                 kv_name(kv), kv_bytes / 1048576.0, conv.size / 1048576.0, act.size / 1048576.0);
@@ -191,6 +204,8 @@ engine::~engine() {
     for (auto & b : kv_bufs) vk.free(b);
     vk.free(conv);
     vk.free(out_logits);
+    if (ids_host.buf) vk.free(ids_host);
+    if (slot_tbl.buf) vk.free(slot_tbl);
     if (taps_buf.buf) vk.free(taps_buf);
     for (auto & b : saved) vk.free(b);
 }
@@ -242,6 +257,49 @@ const vk_pipeline & engine::pipe(const std::string & name, uint32_t wg, uint32_t
         }
     }
     die("shader %s not built", name.c_str());
+}
+
+void engine::begin_cb() {
+    cb = vk.begin();
+    ts_names.clear();
+    if (profile || M.has_streamed()) vk.timestamp(cb, 0, profile ? 4096u : 2u);
+    t_rec0 = now_s();
+}
+
+void engine::flush_cb() {
+    const bool ts_pair = !profile && M.has_streamed();
+    if (ts_pair) vk.timestamp(cb, 1);
+    vk.end(cb);
+    const double t_end = now_s();
+    if (M.has_active_prefetch()) {
+        vk.submit(cb);
+        while (true) {
+            M.poll_prefetch();
+            const uint64_t timeout_ns = M.has_active_prefetch() ? 50000ull : UINT64_MAX;
+            if (vk.wait_timeout(timeout_ns)) break;
+        }
+        M.poll_prefetch();
+    } else {
+        vk.submit_wait(cb);
+    }
+    M.on_gpu_idle();
+    const double t_done = now_s();
+    timing.record += t_end - t_rec0;
+    const double gpu_wall = t_done - t_end;
+    timing.gpu += gpu_wall;
+    timing.syncs++;
+    if (ts_pair) {
+        const double exec_s = vk.read_timestamps(2)[1] * 1e-3;
+        timing.gpu_exec += exec_s;
+        timing.gpu_sync += std::max(0.0, gpu_wall - exec_s);
+    }
+    vk.free_cmd(cb);
+    cb = VK_NULL_HANDLE;
+    if (profile && !ts_names.empty()) {
+        auto ms = vk.read_timestamps((uint32_t) ts_names.size() + 1);
+        for (size_t i = 0; i < ts_names.size(); ++i) prof.emplace_back(ts_names[i], ms[i + 1] - ms[i]);
+        ts_names.clear();
+    }
 }
 
 void engine::dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy, uint32_t gz, bool barrier) {
@@ -328,7 +386,7 @@ void engine::mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint3
 
 // one transformer layer in cache slot `slot` (physical weights ip). Returns the output buffer.
 uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<uint64_t> & blocks,
-                       const std::vector<uint64_t> * bank, uint64_t bank_out) {
+                       const std::vector<uint64_t> * bank, uint64_t bank_out, int next_ip) {
     const auto & L = M.layers[ip];
     const bool swa = hp.is_swa[ip];
     const uint32_t E = hp.n_embd;
@@ -493,66 +551,248 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
     const auto & wd = L.down;
     const uint32_t lpr_g = lpr_for(wg.type, wg.K), lpr_d = lpr_for(wd.type, wd.K);
     const uint32_t n_ff = wg.M / 2;
-    if (ntok == 1) {    // single token: stream the 8 active experts directly
-        gu_push p{};
-        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq; p.IDS = b_ids;
-        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h;
-        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
-        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(E); p.astride = blob(n_ff);
-        dispatch(pipe(std::string("moe_gu_") + tname(wg.type) + "_l" + std::to_string(lpr_g), 16 * lpr_g, 16), &p, n_ff / 32,
-                 hp.n_expert_used, ntok);
 
-        down_push d{};
-        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.IDS = b_ids; d.WTS = b_wts; d.Y = out;
-        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.RING = ring[slot]; d.CW = L.ffn_post_conv; d.RES = b_F;
-        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.n_used = hp.n_expert_used; d.ntok = ntok; d.pos0 = pos0;
-        d.ring = RING; d.ring_stride = CONV_CH; d.chan_off = 4352; d.astride = blob(wd.K);
-        const uint32_t rpw = 16 / lpr_d * R_ROWS;
-        dispatch(pipe(std::string("moe_down_") + tname(wd.type) + "_n" + std::to_string(nt) + "_l" + std::to_string(lpr_d) + "_r" +
-                          std::to_string(R_ROWS), 128, 16),
-                 &d, (wd.M + rpw - 1) / rpw);
-    } else if (ntok > 16) {  // XMX MoE grouped by expert: 64-entry tile worklist + indirect dispatch
+    if (ntok > 16) {
         route_push r{b_ids, b_cnt, b_off, b_list, b_tiles, b_ind,
                      (uint32_t) ntok * hp.n_expert_used, (uint32_t) hp.n_expert, n_ff / 32, (wd.M + 63) / 64};
         dispatch(pipe("moe_route", 256, 32), &r, 1, 1, 1, false);
         to_f16(b_moe_xn, ntok * E, b_x16);
-
-        guxmx_push p{};
-        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X16 = b_x16; p.ACT16 = b_act16;
-        p.CNT = b_cnt; p.OFF = b_off; p.LIST = b_list; p.TILES = b_tiles;
-        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h;
-        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
-        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = E; p.astride = n_ff;
-        dispatch_indirect(pipe(std::string("moe_gu_xmx_") + tname(wg.type), 512, 16), &p, o_ind);
-
-        dnxmx_push d{};
-        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT16 = b_act16; d.MO = b_mo;
-        d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.TILES = b_tiles;
-        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h;
-        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = wd.K;
-        dispatch_indirect(pipe(std::string("moe_down_xmx_") + tname(wd.type), 512, 16), &d, o_ind + 12);
-        conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
-    } else {             // small batch (2..16): DP4A grouped by expert via indirect active-expert dispatch
+    } else if (ntok > 1) {
         const uint32_t rows = MV_WG / lpr_d * R_ROWS;
         const uint32_t n_dn_blk = (wd.M + rows - 1) / rows;
         route_push r{b_ids, b_cnt, b_off, b_list, b_tiles, b_ind,
                      (uint32_t) ntok * hp.n_expert_used, (uint32_t) hp.n_expert, n_ff / 32, n_dn_blk};
         dispatch(pipe("moe_route", 256, 32), &r, 1);
+    }
 
+    const bool do_prefetch = (ntok == 1 && prefetch_k > 0 && next_ip >= 0 && M.layers[next_ip].gate_up.streamed);
+    auto dispatch_spec_router = [&](int target_ip) {
+        const auto & TL = M.layers[target_ip];
+        uint64_t x_addr = b_moe_xn;
+        if (prefetch_mix) {
+            std::vector<uint64_t> st = blocks;
+            st.push_back(b_F);
+            mix(st, TL.ffn_res_query, 1, b_mix, &TL.ffn_norm);
+            x_addr = b_mix;
+        }
+        router_push rp{};
+        rp.W = TL.router.q; rp.X = x_addr; rp.Y = b_logit + 512;
+        rp.BIAS = TL.probs_b; rp.IDS = b_ids + 64; rp.WTS = b_wts + 64; rp.COUNTER = b_counter;
+        rp.K = TL.router.K; rp.M = TL.router.M; rp.blk_row = TL.router.blk_row; rp.ntok = 1; rp.xstride = E;
+        rp.scale = hp.expert_scale; rp.nwg = (TL.router.M + 1) / 2;
+        dispatch(pipe("router_n1", 16, 16), &rp, rp.nwg);
+    };
+    auto issue_prefetch = [&](int target_ip) {
+        const float * plg = (const float *) (ids_host.host + 64);
+        const auto & pb = M.layers[target_ip].probs_b_cpu;
+        std::pair<float, uint32_t> sc[128];
+        const int ne = hp.n_expert;
+        for (int e = 0; e < ne; ++e) {
+            const float p = 1.0f / (1.0f + expf(-plg[e]));
+            sc[e] = {p + pb[e], (uint32_t) e};
+        }
+        int eff_k = prefetch_k;
+        if (stream_tail_skip > 0) eff_k = std::min(eff_k, std::max(1, hp.n_expert_used - stream_tail_skip));
+        const int k = std::min(eff_k, ne);
+        std::partial_sort(sc, sc + k, sc + ne, [](const auto & a, const auto & b) { return a.first > b.first; });
+        uint32_t pred[16];
+        for (int i = 0; i < k; ++i) pred[i] = sc[i].second;
+        M.prefetch_experts(target_ip, pred, k, prefetch_max);
+    };
+
+    const bool do_approx = (ntok == 1 && (stream_tail_skip > 0 || stream_standin > 0.0f));
+    uint64_t slot_gu = 0, slot_dn = 0;
+    if (wg.streamed) {
+        if (do_prefetch) dispatch_spec_router(next_ip);
+        vk.barrier_full(cb);
+        VkBufferCopy rs[4];
+        uint32_t n_rs = 0;
+        rs[n_rs++] = {b_ids - act.addr, 0, (VkDeviceSize) ntok * hp.n_expert_used * 4};
+        if (do_approx) rs[n_rs++] = {b_wts - act.addr, 32, (VkDeviceSize) hp.n_expert_used * 4};
+        if (do_prefetch) rs[n_rs++] = {b_logit + 512 - act.addr, 64, (VkDeviceSize) hp.n_expert * 4};
+        if (do_approx && stream_standin > 0.0f) rs[n_rs++] = {b_logit - act.addr, 576, (VkDeviceSize) hp.n_expert * 4};
+        vkCmdCopyBuffer(cb, act.buf, ids_host.buf, n_rs, rs);
+        flush_cb();
+        const double ts0 = now_s();
+        uint16_t cnt[128]{};
+        uint32_t uniq[128];
+        int n_uniq = 0;
+        if (do_approx) {
+            M.poll_prefetch();
+            const int nu = hp.n_expert_used;
+            const int ne = hp.n_expert;
+            uint32_t ids_loc[16];
+            float wts_loc[16];
+            memcpy(ids_loc, ids_host.host, (size_t) nu * 4);
+            memcpy(wts_loc, ids_host.host + 32, (size_t) nu * 4);
+            bool modified = false;
+            bool used[128]{};
+            for (int k = 0; k < nu; ++k) if (ids_loc[k] < (uint32_t) ne) used[ids_loc[k]] = true;
+
+            // 1. Strata-HotRod resident stand-in substitution (when router_weight * gap <= stream_standin)
+            if (stream_standin > 0.0f) {
+                static const int gap_mode = []() { const char * v = getenv("INKLING_STANDIN_GAP"); return v ? atoi(v) : 0; }();
+                static const int rewt_mode = []() { const char * v = getenv("INKLING_STANDIN_REWT"); return v ? atoi(v) : 0; }();
+                const float * lg = (const float *) (ids_host.host + 576);
+                const auto & pb = L.probs_b_cpu;
+                float prob[128], sel[128];
+                for (int e = 0; e < ne; ++e) {
+                    prob[e] = 1.0f / (1.0f + expf(-lg[e]));
+                    sel[e] = prob[e] + pb[e];
+                }
+                const float inv_scale = hp.expert_scale > 0.0f ? (1.0f / hp.expert_scale) : 1.0f;
+                bool sub_any = false;
+                for (int k = 0; k < nu; ++k) {
+                    const uint32_t e = ids_loc[k];
+                    if (e >= (uint32_t) ne || M.is_expert_cached(ip, e)) continue;
+                    int best_r = -1;
+                    float best_sel = -1e30f;
+                    for (int r = 0; r < ne; ++r) {
+                        if (!used[r] && M.is_expert_ready(ip, (uint32_t) r) && sel[r] > best_sel) {
+                            best_sel = sel[r];
+                            best_r = r;
+                        }
+                    }
+                    if (best_r >= 0) {
+                        const float rw = wts_loc[k] * inv_scale;
+                        const float gap = gap_mode == 1 ? std::max(0.0f, sel[e] - sel[best_r])
+                                                        : std::max(0.0f, lg[e] - lg[best_r]);
+                        if (rw * gap <= stream_standin) {
+                            used[e] = false;
+                            used[best_r] = true;
+                            ids_loc[k] = (uint32_t) best_r;
+                            modified = true;
+                            sub_any = true;
+                            ++M.moe_stats.standins;
+                        }
+                    }
+                }
+                if (sub_any && rewt_mode != 0) {
+                    float wsum = 0.0f;
+                    for (int k = 0; k < nu; ++k) wsum += prob[ids_loc[k]];
+                    if (wsum > 1e-12f) {
+                        const float inv = hp.expert_scale / wsum;
+                        for (int k = 0; k < nu; ++k) wts_loc[k] = prob[ids_loc[k]] * inv;
+                    }
+                }
+            }
+
+            // 2. Tail skipping: skip non-resident experts at router ranks [nu - K, nu)
+            if (stream_tail_skip > 0) {
+                static const int renorm = []() { const char * v = getenv("INKLING_TAIL_RENORM"); return v ? atoi(v) : 1; }();
+                const int first_skip = std::max(1, nu - stream_tail_skip);
+                int n_sk = 0;
+                for (int k = first_skip; k < nu; ++k) {
+                    const uint32_t e = ids_loc[k];
+                    if (e < (uint32_t) ne && !M.is_expert_cached(ip, e)) {
+                        ids_loc[k] = ids_loc[0];
+                        wts_loc[k] = 0.0f;
+                        modified = true;
+                        ++n_sk;
+                        ++M.moe_stats.skipped;
+                    }
+                }
+                if (n_sk > 0 && renorm != 0) {
+                    float wsum = 0.0f;
+                    for (int k = 0; k < nu; ++k) wsum += wts_loc[k];
+                    if (wsum > 1e-12f) {
+                        const float scale = hp.expert_scale / wsum;
+                        for (int k = 0; k < nu; ++k) wts_loc[k] *= scale;
+                    }
+                }
+            }
+
+            if (modified) {
+                memcpy(act.host + (b_ids - act.addr), ids_loc, (size_t) nu * 4);
+                memcpy(act.host + (b_wts - act.addr), wts_loc, (size_t) nu * 4);
+            }
+            for (int k = 0; k < nu; ++k) {
+                if (k > 0 && wts_loc[k] == 0.0f) continue;   // skipped tail slot
+                const uint32_t e = ids_loc[k];
+                if (e < (uint32_t) ne) {
+                    if (cnt[e] == 0) uniq[n_uniq++] = e;
+                    cnt[e]++;
+                }
+            }
+        } else {
+            const uint32_t * ids = (const uint32_t *) ids_host.host;
+            const int n_entries = ntok * hp.n_expert_used;
+            for (int i = 0; i < n_entries; ++i) {
+                const uint32_t e = ids[i];
+                if (e < (uint32_t) hp.n_expert) {
+                    if (cnt[e] == 0) uniq[n_uniq++] = e;
+                    cnt[e]++;
+                }
+            }
+        }
+        M.ensure_experts(ip, uniq, n_uniq, cnt, ntok, (uint64_t *) slot_tbl.host, (uint64_t *) slot_tbl.host + hp.n_expert);
+        if (do_prefetch) issue_prefetch(next_ip);
+        timing.stream += now_s() - ts0;
+        slot_gu = slot_tbl.addr;
+        slot_dn = slot_tbl.addr + (uint64_t) hp.n_expert * 8;
+        begin_cb();
+    } else if (do_prefetch && prefetch_res) {
+        dispatch_spec_router(next_ip);
+        vk.barrier_full(cb);
+        VkBufferCopy r1{b_logit + 512 - act.addr, 64, (VkDeviceSize) hp.n_expert * 4};
+        vkCmdCopyBuffer(cb, act.buf, ids_host.buf, 1, &r1);
+        flush_cb();
+        const double ts0 = now_s();
+        issue_prefetch(next_ip);
+        timing.stream += now_s() - ts0;
+        begin_cb();
+    }
+
+    if (ntok == 1) {    // single token: stream the 8 active experts directly
+        gu_push p{};
+        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq; p.IDS = b_ids;
+        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h; p.ESC = wg.exp_scale; p.SLOT = slot_gu;
+        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
+        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(E); p.astride = blob(n_ff);
+        dispatch(pipe(std::string("moe_gu_") + moe_tname(wg) + "_l" + std::to_string(lpr_g), 16 * lpr_g, 16), &p, n_ff / 32,
+                 hp.n_expert_used, ntok);
+
+        down_push d{};
+        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.IDS = b_ids; d.WTS = b_wts; d.Y = out;
+        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.RING = ring[slot]; d.CW = L.ffn_post_conv; d.RES = b_F;
+        d.ESC = wd.exp_scale; d.SLOT = slot_dn;
+        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.n_used = hp.n_expert_used; d.ntok = ntok; d.pos0 = pos0;
+        d.ring = RING; d.ring_stride = CONV_CH; d.chan_off = 4352; d.astride = blob(wd.K);
+        const uint32_t rpw = 16 / lpr_d * R_ROWS;
+        dispatch(pipe(std::string("moe_down_") + moe_tname(wd) + "_n" + std::to_string(nt) + "_l" + std::to_string(lpr_d) + "_r" +
+                          std::to_string(R_ROWS), 128, 16),
+                 &d, (wd.M + rpw - 1) / rpw);
+    } else if (ntok > 16) {  // XMX MoE grouped by expert: 64-entry tile worklist + indirect dispatch
+        guxmx_push p{};
+        p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X16 = b_x16; p.ACT16 = b_act16;
+        p.CNT = b_cnt; p.OFF = b_off; p.LIST = b_list; p.TILES = b_tiles;
+        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h; p.ESC = wg.exp_scale; p.SLOT = slot_gu;
+        p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
+        p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = E; p.astride = n_ff;
+        dispatch_indirect(pipe(std::string("moe_gu_xmx_") + moe_tname(wg), 512, 16), &p, o_ind);
+
+        dnxmx_push d{};
+        d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT16 = b_act16; d.MO = b_mo;
+        d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.TILES = b_tiles;
+        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.ESC = wd.exp_scale; d.SLOT = slot_dn;
+        d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = wd.K;
+        dispatch_indirect(pipe(std::string("moe_down_xmx_") + moe_tname(wd), 512, 16), &d, o_ind + 12);
+        conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
+    } else {             // small batch (2..16): DP4A grouped by expert via indirect active-expert dispatch
         gumm_push p{};
         p.Wq = wg.q; p.Ws = wg.s; p.Wh = wg.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq;
         p.CNT = b_cnt; p.OFF = b_off; p.LIST = b_list; p.TILES = b_tiles;
-        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h;
+        p.es_q = wg.es_q; p.es_s = wg.es_s; p.es_h = wg.es_h; p.ESC = wg.exp_scale; p.SLOT = slot_gu;
         p.K = wg.K; p.n_ff = n_ff; p.blk_row = wg.blk_row; p.n_used = hp.n_expert_used;
         p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(E); p.astride = blob(n_ff);
-        dispatch_indirect(pipe(std::string("moe_gu_mm_") + tname(wg.type) + "_l" + std::to_string(lpr_g), 32 * lpr_g, 16), &p, o_ind);
+        dispatch_indirect(pipe(std::string("moe_gu_mm_") + moe_tname(wg) + "_l" + std::to_string(lpr_g), 32 * lpr_g, 16), &p, o_ind);
 
         dmm_push d{};
         d.Wq = wd.q; d.Ws = wd.s; d.Wh = wd.h; d.Wg = M.iq1s_grid; d.ACT = b_actq; d.MO = b_mo;
         d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.TILES = b_tiles;
-        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h;
+        d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.ESC = wd.exp_scale; d.SLOT = slot_dn;
         d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = blob(wd.K);
-        const auto & dp = pipe(std::string("moe_down_mm_") + tname(wd.type) + "_l" + std::to_string(lpr_d) + "_r" + std::to_string(R_ROWS),
+        const auto & dp = pipe(std::string("moe_down_mm_") + moe_tname(wd) + "_l" + std::to_string(lpr_d) + "_r" + std::to_string(R_ROWS),
                                MV_WG, 16);
         dispatch_indirect(dp, &d, o_ind + 12);
         conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
@@ -582,14 +822,13 @@ const float * engine::forward(const int32_t * toks, int n, bool all_logits) {
     if (n < 1 || n > MAX_T) die("forward: 1..%d tokens per call", MAX_T);
     if (all_logits && n > NT) die("forward: all_logits needs <= %d tokens", NT);
     if (pos + n > n_ctx) die("context full (%d)", n_ctx);
+    if (M.experts_unloaded()) M.reload_experts(true);
     ntok = n;
     const double t0 = now_s();
     for (int t = 0; t < n; ++t) M.embed(toks[t], (float *) h_emb + (size_t) t * hp.n_embd);
-    const double t1 = now_s();
+    timing.embed += now_s() - t0;
 
-    cb = vk.begin();
-    ts_names.clear();
-    if (profile) vk.timestamp(cb, 0);
+    begin_cb();
 
     auto tap_copy = [&](int tap_idx, uint64_t src_addr) {
         if (!taps_buf.buf) return;
@@ -609,7 +848,8 @@ const float * engine::forward(const int32_t * toks, int n, bool all_logits) {
         if (visit == 5) tap_copy(0, cur);
         ++visit;
         const uint64_t out = (ip + 1 == S) ? b_h6 : next_buf(cur);
-        cur = layer(ip, ip, cur, out, blocks, nullptr, 0);
+        const int next_ip = (ip + 1 < hp.n_layer) ? ip + 1 : -1;
+        cur = layer(ip, ip, cur, out, blocks, nullptr, 0, next_ip);
     }
     const uint64_t prelude = cur;
     const std::vector<uint64_t> prelude_blocks = blocks;
@@ -631,26 +871,19 @@ const float * engine::forward(const int32_t * toks, int n, bool all_logits) {
             if (ip + 1 == Eend) out = b_out17[pass & 1];
             else if ((ip + 1) % hp.block_size == 0) out = b_h12[pass & 1];
             else out = next_buf(cur);
-            cur = layer(slot, ip, cur, out, blocks, pass > 0 ? &bank : nullptr, bank_out);
+            const int next_ip = (ip + 1 < Eend) ? ip + 1 : (pass + 1 == P && Eend < hp.n_layer ? Eend : -1);
+            cur = layer(slot, ip, cur, out, blocks, pass > 0 ? &bank : nullptr, bank_out, next_ip);
         }
     }
     for (int ip = Eend; ip < hp.n_layer; ++ip) {
         ++visit;
-        cur = layer(ip, ip, cur, next_buf(cur), blocks, nullptr, 0);
+        const int next_ip = (ip + 1 < hp.n_layer) ? ip + 1 : -1;
+        cur = layer(ip, ip, cur, next_buf(cur), blocks, nullptr, 0, next_ip);
     }
     output(cur, blocks, all_logits);
 
-    vk.end(cb);
-    const double t2 = now_s();
-    vk.submit_wait(cb);
-    const double t3 = now_s();
-    timing.embed += t1 - t0; timing.record += t2 - t1; timing.gpu += t3 - t2; timing.calls++;
-    vk.free_cmd(cb);
-    cb = VK_NULL_HANDLE;
-    if (profile) {
-        auto ms = vk.read_timestamps((uint32_t) ts_names.size() + 1);
-        for (size_t i = 0; i < ts_names.size(); ++i) prof.emplace_back(ts_names[i], ms[i + 1] - ms[i]);
-    }
+    flush_cb();
+    timing.calls++;
     pos += n;
     return (const float *) out_logits.host;
 }
@@ -672,6 +905,7 @@ void engine::kbench() {
     forward(&tok, 1, false);            // fills ids/activations
     ntok = 1;
     const auto & L = M.layers[6];
+    if (L.gate_up.streamed) die("kbench requires resident layer 6");
     auto run = [&](const char * label, const std::string & name, uint32_t wg, const void * push, uint32_t gx, uint32_t gy, double bytes) {
         const int reps = 20;
         cb = vk.begin();
@@ -690,7 +924,7 @@ void engine::kbench() {
         const auto & w = L.gate_up;
         gu_push p{};
         p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.X = b_moeq; p.ACT = b_actq; p.IDS = b_ids;
-        p.es_q = w.es_q; p.es_s = w.es_s; p.es_h = w.es_h;
+        p.es_q = w.es_q; p.es_s = w.es_s; p.es_h = w.es_h; p.ESC = w.exp_scale;
         p.K = w.K; p.n_ff = w.M / 2; p.blk_row = w.blk_row; p.n_used = hp.n_expert_used;
         p.beta = hp.situ_beta; p.lb = hp.situ_lb; p.xstride = blob(hp.n_embd); p.astride = blob(p.n_ff);
         const double bytes = 8.0 * (w.es_q + w.es_s + w.es_h);
@@ -702,6 +936,7 @@ void engine::kbench() {
         down_push p{};
         p.Wq = w.q; p.Ws = w.s; p.Wh = w.h; p.Wg = M.iq1s_grid; p.ACT = b_actq; p.IDS = b_ids; p.WTS = b_wts; p.Y = b_A;
         p.es_q = w.es_q; p.es_s = w.es_s; p.es_h = w.es_h; p.RING = ring[6]; p.CW = L.ffn_post_conv; p.RES = b_F;
+        p.ESC = w.exp_scale;
         p.K = w.K; p.M = w.M; p.blk_row = w.blk_row; p.n_used = hp.n_expert_used; p.ntok = 1; p.pos0 = pos;
         p.ring = RING; p.ring_stride = CONV_CH; p.chan_off = 4352; p.astride = blob(w.K);
         const double bytes = 8.0 * (w.es_q + w.es_s + w.es_h);

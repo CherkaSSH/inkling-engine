@@ -115,6 +115,7 @@ static const char * tname(uint32_t t) {
     switch (t) {
         case T_Q4_K: return "Q4_K"; case T_Q6_K: return "Q6_K"; case T_Q8_0: return "Q8_0";
         case T_Q5_0: return "Q5_0"; case T_Q2_0: return "Q2_0"; case T_IQ1_S: return "IQ1_S";
+        case T_NVFP4: return "NVFP4"; case T_BF16: return "BF16"; case T_F16: return "F16";
     }
     die("dspark: no kernel for weight type %u", t);
 }
@@ -122,7 +123,7 @@ static const char * tname(uint32_t t) {
 static uint32_t unit_of(uint32_t t) {
     switch (t) {
         case T_Q4_K: case T_Q8_0: case T_Q5_0: return 32;
-        case T_Q6_K: case T_Q2_0: case T_IQ1_S: return 16;
+        case T_Q6_K: case T_Q2_0: case T_IQ1_S: case T_NVFP4: case T_BF16: case T_F16: return 16;
     }
     die("dspark: no unit size for type %u", t);
 }
@@ -376,7 +377,7 @@ void dspark::fold_output_proj(const gguf_tensor & w_ho, const gguf_tensor & b_ho
         }
     };
 
-    const bool use_xmx = vk.has_coopmat && M.output.type != T_F16;
+    const bool use_xmx = vk.has_coopmat;
     std::vector<float> col_f32(n_embd);
 
     for (int chunk = 0; chunk < 4; ++chunk) {

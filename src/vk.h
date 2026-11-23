@@ -48,8 +48,9 @@ public:
     void submit_wait(VkCommandBuffer cb);
     void submit(VkCommandBuffer cb);
     void wait();
+    bool wait_timeout(uint64_t timeout_ns);
     void free_cmd(VkCommandBuffer cb);
-    void timestamp(VkCommandBuffer cb, uint32_t idx);
+    void timestamp(VkCommandBuffer cb, uint32_t idx, uint32_t reset_count = 4096);
     std::vector<double> read_timestamps(uint32_t n); // ms
 
     VkInstance instance = VK_NULL_HANDLE;
@@ -64,6 +65,7 @@ public:
     float ts_period = 1.0f;
     uint32_t max_push = 128;
     size_t allocated = 0;
+    size_t heap_bytes = 0;
     bool has_coopmat = false;
     bool has_int_dot = false;
     std::string device_name;

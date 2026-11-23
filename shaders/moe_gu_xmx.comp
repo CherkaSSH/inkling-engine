@@ -22,6 +22,7 @@ layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg;
     uint64_t X16, ACT16, CNT, OFF, LIST, TILES;
     uint64_t es_q, es_s, es_h;
+    uint64_t ESC, SLOT;
     uint K, n_ff, blk_row, n_used;
     float beta, lb;
     uint xstride, astride;   // in f16 elements
@@ -56,7 +57,14 @@ void main() {
     barrier();
 
     const uint r0 = blk * 32u;
-    const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+    uint64_t Wq, Ws, Wh;
+    if (pc.SLOT != 0ul) {
+        const uint64_t base = PU64(pc.SLOT).v[e];
+        Wq = base; Ws = base + pc.es_q; Wh = base + pc.es_q + pc.es_s;
+    } else {
+        Wq = pc.Wq + e * pc.es_q; Ws = pc.Ws + e * pc.es_s; Wh = pc.Wh + e * pc.es_h;
+    }
+    const float esc = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
     const uint units_per_chunk = BK / UNIT;
     const uint xstride8 = pc.xstride >> 3;
     const uint astride8 = pc.astride >> 3;
@@ -148,7 +156,7 @@ void main() {
     // SiTU in registers, then store 32 x 64 f32 result into s_a (2048 uints <= 4352 uints)
     if (8u * sg_n < nt) {
         for (int k = 0; k < acc_g.length(); ++k) {
-            const float g = acc_g[k], u = acc_u[k];
+            const float g = acc_g[k] * esc, u = acc_u[k] * esc;
             acc_g[k] = pc.beta * tanh_safe(g / pc.beta) * sigmoidf(g) * (pc.lb * tanh_safe(u / pc.lb));
         }
         coopMatStore(acc_g, s_a, (8u * sg_m) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);

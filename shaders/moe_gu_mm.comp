@@ -12,6 +12,7 @@ layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg;
     uint64_t X, ACT, CNT, OFF, LIST, TILES;
     uint64_t es_q, es_s, es_h;
+    uint64_t ESC, SLOT;
     uint K, n_ff, blk_row, n_used;
     float beta, lb;
     uint xstride, astride;
@@ -42,7 +43,14 @@ void main() {
     if (n_e == 0u) return;
     const uint off = PU32(pc.OFF).v[e];
     const uint row = blk * 32u + grp;
-    const uint64_t Wq = pc.Wq + e * pc.es_q, Ws = pc.Ws + e * pc.es_s, Wh = pc.Wh + e * pc.es_h;
+    uint64_t Wq, Ws, Wh;
+    if (pc.SLOT != 0ul) {
+        const uint64_t base = PU64(pc.SLOT).v[e];
+        Wq = base; Ws = base + pc.es_q; Wh = base + pc.es_q + pc.es_s;
+    } else {
+        Wq = pc.Wq + e * pc.es_q; Ws = pc.Ws + e * pc.es_s; Wh = pc.Wh + e * pc.es_h;
+    }
+    const float esc = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
     const rowp rg = row_base(Wq, Ws, Wh, row, pc.blk_row), ru = row_base(Wq, Ws, Wh, row + pc.n_ff, pc.blk_row);
     const uint units = pc.K / UNIT;
 
@@ -62,8 +70,8 @@ void main() {
                 ag0 += wdot(wload(rg, pc.Wg, u), x);
                 au0 += wdot(wload(ru, pc.Wg, u), x);
             }
-            ag0 = subgroupClusteredAdd(ag0, LPR);
-            au0 = subgroupClusteredAdd(au0, LPR);
+            ag0 = subgroupClusteredAdd(ag0, LPR) * esc;
+            au0 = subgroupClusteredAdd(au0, LPR) * esc;
             if (lane == 0u)
                 s_act[0][grp] = pc.beta * tanh_safe(ag0 / pc.beta) * sigmoidf(ag0) * (pc.lb * tanh_safe(au0 / pc.lb));
         } else {
@@ -81,8 +89,8 @@ void main() {
             }
             [[unroll]] for (uint j = 0; j < NT; ++j) {
                 if (j < nt) {
-                    ag[j] = subgroupClusteredAdd(ag[j], LPR);
-                    au[j] = subgroupClusteredAdd(au[j], LPR);
+                    ag[j] = subgroupClusteredAdd(ag[j], LPR) * esc;
+                    au[j] = subgroupClusteredAdd(au[j], LPR) * esc;
                 }
             }
             if (lane == 0u) {

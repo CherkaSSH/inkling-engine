@@ -46,9 +46,11 @@ public:
     int n_ctx;
     kv_type kv;
     int ubatch = MAX_T;
+    int stream_tail_skip = 0;        // --stream-tail-skip K (0..7, opt-in): skip missed experts at ranks 8-K..7 on decode
+    float stream_standin = 0.0f;     // --stream-standin BUDGET (opt-in): substitute resident expert if weight*gap <= BUDGET
     bool profile = false;
     std::vector<std::pair<std::string, double>> prof;   // per-dispatch-kind GPU time (ms), when profile
-    struct { double embed = 0, record = 0, gpu = 0; int calls = 0; } timing;   // host-side seconds per phase
+    struct { double embed = 0, record = 0, gpu = 0, gpu_exec = 0, gpu_sync = 0, stream = 0; int calls = 0, syncs = 0; } timing;   // host-side seconds per phase
 
 private:
     model & M;
@@ -57,7 +59,7 @@ private:
     std::unordered_map<std::string, vk_pipeline> pipes;
 
     // buffers
-    vk_buffer act, conv, out_logits, taps_buf{};
+    vk_buffer act, conv, out_logits, taps_buf{}, ids_host{}, slot_tbl{};
     std::vector<vk_buffer> saved;   // prompt-cache checkpoints
     void copy_state(int slot, bool save);
     std::vector<vk_buffer> kv_bufs;   // one K+V buffer per cache slot
@@ -74,10 +76,19 @@ private:
     std::vector<bool> slot_swa;
     int swa_cells;
 
+    // look-ahead expert prefetching (decode ntok=1)
+    int prefetch_k = 6;
+    int prefetch_max = 2;
+    bool prefetch_res = true;
+    bool prefetch_mix = false;
+
     // recording state
     VkCommandBuffer cb = VK_NULL_HANDLE;
     int ntok = 0;
+    double t_rec0 = 0;
     std::vector<std::string> ts_names;
+    void begin_cb();
+    void flush_cb();
     void dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool barrier = true);
     void dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier = true);
 
@@ -97,6 +108,6 @@ private:
     void mvq(const gpu_mat & w, const uint64_t X[3], uint32_t xstride, uint32_t b1, uint32_t b2, uint64_t Y, uint32_t ystride,
              uint32_t yoff, int epi, const mvq_epi & e, int n, bool barrier = true);
     uint64_t layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<uint64_t> & blocks,
-                   const std::vector<uint64_t> * bank, uint64_t bank_out);
+                   const std::vector<uint64_t> * bank, uint64_t bank_out, int next_ip = -1);
     void output(uint64_t cur, const std::vector<uint64_t> & blocks, bool all_logits);
 };
