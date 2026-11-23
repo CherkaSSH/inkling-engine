@@ -60,11 +60,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 - **Decode matvecs** (`shaders/mvq.comp`, `moe_gu_q.comp`, `moe_down_q.comp`): activations are quantized to int8 per
   32 elements by the producing kernel; weights are unpacked to packed int8 lanes and multiplied with the 4x8-bit
   dot product (DP4A). Lanes per row and rows per lane group were tuned with `--kbench`.
-- **Prefill** processes 512-token chunks. Dense projections run on the XMX units (`shaders/mm_xmx.comp`): 64x64
+- **Prefill** processes 1024-token chunks. Dense projections run on the XMX units (`shaders/mm_xmx.comp`): 64x64
   weight tiles are dequantized to f16 in shared memory and multiplied with f16 activations by 8x8x16 cooperative
   matrices (f32 accumulate). The MoE groups (token, slot) entries by expert (`moe_route.comp`), which also writes a
   worklist of 64-entry (expert, offset) tiles and the indirect dispatch arguments, so each expert's weights are read
-  once per chunk. With 512 tokens an expert gets ~32 entries, enough for XMX (`moe_gu_xmx.comp`,
+  once per chunk. With 1024 tokens an expert gets ~64 entries, which fills the XMX kernels' tiles (`moe_gu_xmx.comp`,
   `moe_down_xmx.comp`); batches of 2..16 tokens use the DP4A versions (`moe_gu_mm.comp`, `moe_down_mm.comp`).
   f16-KV attention uses an XMX flash-attention kernel (`attn_prefill_f16.comp`), the loop controllers
   `ctrl_xmx.comp`. The router weighting, short convolution and residual of the MoE and the attention output run in
@@ -93,12 +93,12 @@ KL divergence of the next-token distribution, Q4_K_M:
 
 | | decode tok/s | prefill tok/s | GPU memory |
 |---|---:|---:|---:|
-| Q4_K_M, this engine | 17.0 - 18.9 | 227 - 246 | 16.0 GiB weights + 0.75 GiB KV (16K ctx, f16) |
-| AD-IQ1_S, this engine | 18.3 - 20.8 | 226 - 251 | 6.2 GiB weights |
-| Q4_K_M, upstream llama.cpp Vulkan | 9.6 | 111 | |
+| Q4_K_M, this engine | 18.6 - 19.5 | 243 - 246 (pp512), 261 (pp2048) | 16.0 GiB weights + 0.8 GiB KV (16K ctx, f16) |
+| AD-IQ1_S, this engine | 18.0 - 20.6 | 231 - 237 (pp512), 256 - 260 (pp2048) | 6.2 GiB weights |
+| Q4_K_M, upstream llama.cpp Vulkan | 9.6 | 111 (pp512) | |
 
-Prefill is pp512, decode tg32 after it, `performance` power profile (power-saver measured ~25% lower prefill). Numbers
-move by up to ~10% with temperature.
+Decode is tg32 after the prompt, `performance` power profile (power-saver measured ~25% lower prefill). Numbers move
+by up to ~10% with temperature.
 
 The GPU streams ~88 GB/s from this memory (`--kbench` stream probe); a decode step reads ~3.3 GB for Q4_K_M.
 
@@ -106,6 +106,10 @@ The GPU streams ~88 GB/s from this memory (`--kbench` stream probe); a decode st
 
 - **NPU** (Intel AI Boost, NPU 3720): measured 485 us fixed cost per dispatch and ~5 GB/s effective matmul
   bandwidth through OpenVINO; far below the iGPU for a bandwidth-bound decode.
+- **OpenCL for the prefill matmuls** (Intel's compute runtime, sharing the Vulkan buffers as DMA-bufs). Its compiler
+  gets ~1.7x more out of the dense Q4_K matmul than Mesa, but its MoE kernels were slower than ours, and each switch
+  between the two APIs costs ~1.2 ms. Net: +2-4% prefill, not worth a second GPU runtime. Kept on the
+  `opencl-hybrid` branch.
 - **Speculative decoding** (`--dspark`, opt-in). The DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 3-layer block
   drafter fed by target hidden states at layers 5/23/41 and the final norm) is implemented in `src/dspark.cpp` and
   matches the llama.cpp reference's acceptance (greedy, n=3: 46% IQ1_S, 21% Q4_K_M on a natural prompt). Verifying

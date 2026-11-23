@@ -35,7 +35,7 @@ static void usage() {
             "  --tokens        print prompt token ids and exit\n"
             "  --profile       per-kernel GPU time for one decode step\n"
             "  --kbench        isolated kernel launch-shape sweep (development)\n"
-            "  --ubatch N      prompt tokens per forward pass (1..512, default 512)\n"
+            "  --ubatch N      prompt tokens per forward pass (1..1024, default 1024)\n"
             "  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n"
             "  --dspark [PATH] enable DSpark speculative decoding (default %s)\n"
             "  --draft-n N     DSpark draft tokens per step (1..7, default 3)\n"

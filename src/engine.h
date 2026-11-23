@@ -14,7 +14,9 @@ inline const char * kv_name(kv_type k) { return k == kv_type::f16 ? "f16" : k ==
 
 class engine {
 public:
-    static constexpr int MAX_T = 512;        // tokens per forward call (prefill chunk)
+    // tokens per forward call (prefill chunk). 1024 fills the MoE kernels' 64-entry expert tiles (~64 entries per
+    // expert); measured +14% prefill over 512, while 2048 adds only ~3% for twice the activations and SWA KV.
+    static constexpr int MAX_T = 1024;
     static constexpr int NT = 8;             // token tile of the batched kernels; the decode MoE path takes <= NT tokens
     static constexpr int RING = 16;          // conv history ring (positions)
     static constexpr int NSPLIT_MAX = 64;

@@ -19,20 +19,23 @@ hardware facts.
 - Shader disassembly: `MESA_SHADER_CACHE_DISABLE=1 INTEL_DEBUG=cs ./build/inkling --profile > log` (look for spills,
   `send` counts, `dpas`).
 
-## Current state (after commit fdcaf2f, Gemini's DSpark / XMX-MoE work, reviewed)
-| | decode tok/s | prefill pp512 tok/s |
-|---|---:|---:|
-| Q4_K_M, this engine | 17.0 - 18.9 | 227 - 246 |
-| AD-IQ1_S, this engine | 18.3 - 20.8 | 226 - 251 |
-| Q4_K_M, llama.cpp Vulkan | 9.6 | 111 |
+## Current state
+| | decode tok/s | prefill pp512 tok/s | prefill pp2048 tok/s |
+|---|---:|---:|---:|
+| Q4_K_M, this engine | 18.6 - 19.5 | 243 - 246 | 261 |
+| AD-IQ1_S, this engine | 18.0 - 20.6 | 231 - 237 | 256 - 260 |
+| Q4_K_M, llama.cpp Vulkan | 9.6 | 111 | |
 
-Measured in the `performance` platform profile; power-saver gives ~25% less prefill. The iGPU's GuC SLPC profile
-(`/sys/class/drm/card1/gt/gt0/slpc_power_profile`) defaults to `power_saving` and needs root to change; untested.
+Measured in the `performance` platform profile; power-saver gives ~25% less prefill. GPU power (RAPL uncore, via the
+sudo rules in ~/nixos-config): ~9-10 W in decode and prefill, package ~20 W on battery; pinning the minimum GPU clock
+to 2250 MHz changed nothing. The GuC SLPC profile is already `base` (`power_saving` is the only alternative).
 
 - Accuracy vs llama.cpp CPU on p2: KL 0.0007 - 0.0009 (ubatch >= 32), 0.0034 - 0.0043 (ubatch 2..8, int8 MoE
-  activations), 0.0007 - 0.0028 (ubatch 1); tq4 / tq3 as before. All ubatch values 1..512 checked.
+  activations), 0.0007 - 0.0028 (ubatch 1); tq4 / tq3 as before. All ubatch values 1..1024 checked; a 7207-token
+  prompt gives bit-identical logits at ubatch 1024, 512 and 128.
 - Decode: int8 activations + DP4A matvecs, token-major MoE. ~706 dispatches per token; a pipeline switch costs ~13 us.
-- Prefill: 512-token chunks (MAX_T). Dense projections, MoE (> 16 tokens), f16 attention and loop controllers on XMX;
+- Prefill: 1024-token chunks (MAX_T; +14% over 512, 2048 adds only ~3%). Dense projections, MoE (> 16 tokens), f16
+  attention and loop controllers on XMX;
   MoE tiles come from a worklist built by `moe_route.comp` and are launched with indirect dispatch.
 - KV cache: f16 default; TurboQuant `--kv tq4|tq3`.
 - Conv rings keep every position of chunks <= 12 tokens (speculative verify batches roll back), else the last 3.
@@ -42,7 +45,14 @@ Measured in the `performance` platform profile; power-saver gives ~25% less pref
   /tmp/p1.txt n=3: ours 44% / 21%, theirs 46% / 21% for IQ1_S / Q4_K_M). Net loss on natural text.
 
 ## Findings to keep (do not re-try blindly)
-- XMX for MoE prefill: slower with 128-token chunks (~8 entries per expert), faster with 512 (~32).
+- XMX for MoE prefill: slower with 128-token chunks (~8 entries per expert), faster with 512 (~32), fullest tiles at
+  1024 (~64 per expert, matching the 64-entry tiles).
+- OpenCL hybrid (branch `opencl-hybrid`): prefill matmuls in OpenCL C on Intel's runtime, buffers shared as DMA-bufs,
+  CPU waits at each API switch (~1.2 ms each). Per 512 tokens: dense Q4_K 175 vs 305 ms (IGC's 256 GRF + wide
+  per-thread loads), MoE gate/up 699-808 vs 631 ms (f16 dequant tile and int8 MMQ variants both lost: MMQ is bound by
+  the per-32-block f32 rescale, not XMX). End to end: dense-only +2-4%, everything in OpenCL -9%. Not merged.
+- Same-session A/B only: a stale profile (1020 ms Vulkan MoE gate/up, really 631) made the OpenCL work look like a
+  2x win before measuring both sides together.
 - XMX dense kernel: removing the MMA made no difference, removing the dequant saved ~20%. Register prefetch made it
   slower (spills: Mesa keeps ARL at 128 GRF). Larger tiles (34-50 KB SLM) are slower. The kernel is now 64x64 tokens
   with activations staged in SLM (256 threads); the old best was 64x32x128.
