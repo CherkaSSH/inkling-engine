@@ -19,6 +19,7 @@ struct server_options {
     int cache_slots = 1;    // prompt-cache checkpoints (each holds conv rings + sliding-window KV)
     int draft_n = 3;        // DSpark draft tokens per step (1..7)
     int idle_unload_s = -1; // seconds idle before unloading MoE experts (-1: 300s when streaming, 0: off)
+    bool warmup = true;     // warm up Vulkan pipelines before serving requests
 };
 
 int run_server(model & m, engine & e, tokenizer & tok, const server_options & opt, dspark * draft = nullptr);

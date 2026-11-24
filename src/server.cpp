@@ -131,6 +131,47 @@ public:
         }
     }
 
+    // Warm up Vulkan pipelines for batched prefill (>16), small batch (2..8), single-token decode (1), and DSpark.
+    void warmup() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (M.experts_unloaded()) M.reload_experts(true);
+        const int n_xmx = std::min({E.ubatch, E.n_ctx, 17});
+        std::vector<int32_t> warm((size_t) std::max(1, n_xmx), 0);
+
+        // 1. Batched prefill path (ntok > 16 -> XMX dense/ctrl/attn/MoE; or 9..16 if ubatch <= 16)
+        E.reset();
+        if (D) D->reset();
+        E.forward(warm.data(), (int) warm.size(), false);
+        if (D) D->inject(E.taps_addr(), E.tap_stride(), 0, (int) warm.size());
+
+        // 2. DSpark draft paths (temp > 0 exercises p0..p3; draft_n == 1 exercises n=1 LM head if draft_n > 1)
+        if (D) {
+            std::vector<int32_t> dt;
+            D->draft(warm[0], E.pos, draft_n, 1.0f, nullptr, dt);
+            if (draft_n > 1) D->draft(warm[0], E.pos, 1, 0.0f, nullptr, dt);
+        }
+
+        // 3. Small-batch path (2..8 -> DP4A matvec/MoE, plus all_logits LM head when DSpark is enabled)
+        const int n_med = std::min(E.n_ctx, D ? std::max(2, draft_n + 1) : 2);
+        if (n_med >= 2 && n_med <= engine::NT) {
+            E.reset();
+            E.forward(warm.data(), n_med, D != nullptr);
+            if (D) D->inject(E.taps_addr(), E.tap_stride(), 0, n_med);
+        }
+
+        // 4. Single-token decode path (ntok == 1)
+        E.reset();
+        E.forward(warm.data(), 1, false);
+        if (D) D->inject(E.taps_addr(), E.tap_stride(), 0, 1);
+
+        // Reset engine, drafter, and counters so the first real request starts cleanly.
+        E.reset();
+        E.timing = {};
+        if (D) { D->reset(); D->timing = {}; }
+        M.moe_stats = {};
+        last_activity = now_s();
+    }
+
     // Runs the prompt and samples until a stop token, max_tokens, or on_token returning false. on_token gets each
     // generated token (not the end-of-sampling token) along with the target logits for that token.
     gen_stats generate(const std::vector<int32_t> & ids, const gen_params & g,
@@ -362,6 +403,13 @@ int run_server(model & M, engine & E, tokenizer & tok, const server_options & op
     const size_t ckpt_bytes = E.state_bytes() + (D ? D->state_bytes() : 0);
     fprintf(stderr, "prompt cache: %d checkpoint slot(s) x %.0f MiB (allocated on first use)\n", opt.cache_slots,
             ckpt_bytes / 1048576.0);
+    if (opt.warmup) {
+        fprintf(stderr, "warming up...");
+        fflush(stderr);
+        const double t0 = now_s();
+        S->warmup();
+        fprintf(stderr, " done (%.2f s)\n", now_s() - t0);
+    }
     httplib::Server svr;
 
     svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},

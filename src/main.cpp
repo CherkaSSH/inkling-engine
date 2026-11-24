@@ -68,6 +68,7 @@ static void usage() {
             "  --cache-slots N prompt-cache checkpoints kept by the server (default 1; each holds the conv rings and\n"
             "                  the sliding-window KV, ~210 MiB with f16 KV, ~65 MiB with tq4)\n"
             "  --idle-unload S unload MoE experts after S seconds of server inactivity (default: 300s when streaming, 0 = off)\n"
+            "  --no-warmup     skip server startup warmup (compile Vulkan pipelines lazily on first request)\n"
             "  -v              verbose\n",
             k_default_model, k_default_dspark);
 }
@@ -124,7 +125,8 @@ int main(int argc, char ** argv) {
     int stream_tail_skip = 0;
     float stream_standin = 0.0f;
     kv_type kv = kv_type::f16;
-    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false;
+    bool interactive = false, raw = false, bench = false, verbose = false, print_tokens = false, profile = false, kbench = false,
+         warmup = true;
     model_options mopts;
     double effort = 0.9;
     sampler_params sp;
@@ -207,6 +209,7 @@ int main(int argc, char ** argv) {
         else if (a == "--serve") serve = next();
         else if (a == "--cache-slots") cache_slots = std::stoi(next());
         else if (a == "--idle-unload") idle_unload_s = std::stoi(next());
+        else if (a == "--no-warmup") warmup = false;
         else if (a == "-v") verbose = true;
         else { usage(); return 1; }
     }
@@ -296,6 +299,7 @@ int main(int argc, char ** argv) {
         so.cache_slots = std::max(0, cache_slots);
         so.draft_n = draft_n;
         so.idle_unload_s = idle_unload_s;
+        so.warmup = warmup;
         return run_server(M, E, tok, so, D.get());
     }
 
