@@ -1,4 +1,5 @@
 #include "dspark.h"
+#include "iq1s_grid.h"
 #include "util.h"
 
 #include <algorithm>
@@ -245,7 +246,7 @@ gpu_mat dspark::upload_mat(const std::vector<const gguf_tensor *> & parts) {
         case T_Q8_0: bq = 32; bs = 2; break;
         case T_Q5_0: bq = 16; bs = 2; bh = 4; break;
         case T_Q2_0: bq = 16; bs = 2; break;
-        case T_IQ1_S: bq = 32; bs = 2; bh = 16; break;
+        case T_IQ1_S: bq = 64; bs = 2; bh = 4; break;
         default: die("dspark: %s unsupported weight type %s", p0.name.c_str(), qi.name);
     }
     m.es_q = (uint64_t) M_rows * nb * bq;
@@ -282,7 +283,7 @@ gpu_mat dspark::upload_mat(const std::vector<const gguf_tensor *> & parts) {
                                 memcpy(aq.host + g * 16 + wi * 4, &dst_w, 4);
                             }
                         } break;
-                        case T_IQ1_S: memcpy(as.host + g * 2, blk, 2); memcpy(aq.host + g * 32, blk + 2, 32); memcpy(ah.host + g * 16, blk + 34, 16); break;
+                        case T_IQ1_S: repack_iq1s_block(blk, aq.host + g * 64, as.host + g * 2, ah.host + g * 4); break;
                     }
                 }
             }

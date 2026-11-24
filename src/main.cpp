@@ -6,17 +6,21 @@
 #include "sampler.h"
 #include "server.h"
 #include "tokenizer.h"
+#include "twodsd.h"
 #include "util.h"
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 static const char * k_default_model = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 static const char * k_default_dspark = "~/.lmstudio/models/unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf";
+static const char * k_default_2dsd_hub = "~/.cache/huggingface/hub/models--minseo25--2dsd-inkling-2-mini-varloop-dspark-drafter/snapshots";
 
 static void usage() {
     fprintf(stderr,
@@ -48,6 +52,17 @@ static void usage() {
             "  --stream-standin BUDGET  opt-in approximate decode: substitute resident expert if weight*logit_gap <= BUDGET (default 0)\n"
             "  --dspark [PATH] enable DSpark speculative decoding (default %s)\n"
             "  --draft-n N     DSpark draft tokens per step (1..7, default 3)\n"
+            "  --2dsd [DIR|none] enable 2DSD two-dimensional speculative decoding (default: auto HF cache snapshot;\n"
+            "                  'none' runs depth-only 2DSD without a drafter)\n"
+            "  --2dsd-stage S  2DSD schedule: stage1, stage2a, or stage2b (default stage2b)\n"
+            "  --2dsd-k N      2DSD block width including anchor (default 8 with drafter, 1 without)\n"
+            "  --2dsd-d1 D     2DSD Stage 1 review depth in 1..R (default 1)\n"
+            "  --2dsd-d2 D     2DSD Stage 2 review depth in d1+1..R-1 (default 2)\n"
+            "  --2dsd-conf P   2DSD DSpark confidence cutoff in [0, 1] (default 0 = off; 0.45 recommended)\n"
+            "  --2dsd-vocab N  2DSD drafter hot-vocab size (default 32768, 0 = full vocab; 100%% lossless)\n"
+            "  --2dsd-q4 / --2dsd-q8  2DSD drafter backbone quantization (default q4; q8 = full Q8_0)\n"
+            "  --2dsd-no-frozen  drop d1-rejected suffix instead of freezing (greedy stage1 only)\n"
+            "  --2dsd-gate G   2DSD Stage 2 sampling gate: argmax (default) or threshold in [0, 1)\n"
             "  --serve [HOST:]PORT  OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)\n"
             "                  with prompt caching; -n sets the default max_tokens (default: rest of the context)\n"
             "  --cache-slots N prompt-cache checkpoints kept by the server (default 1; each holds the conv rings and\n"
@@ -60,6 +75,20 @@ static void usage() {
 static std::string expand(std::string p) {
     if (!p.empty() && p[0] == '~') p = std::string(getenv("HOME")) + p.substr(1);
     return p;
+}
+
+static std::string find_default_2dsd_dir() {
+    namespace fs = std::filesystem;
+    const fs::path base = expand(k_default_2dsd_hub);
+    if (fs::exists(base) && fs::is_directory(base)) {
+        for (const auto & ent : fs::directory_iterator(base)) {
+            if (!ent.is_directory()) continue;
+            if (fs::exists(ent.path() / "config.json") && fs::exists(ent.path() / "model.safetensors")) {
+                return ent.path().string();
+            }
+        }
+    }
+    die("--2dsd: no drafter found under %s (pass --2dsd PATH or --2dsd none)", base.c_str());
 }
 
 static bool is_uint(const char * s) {
@@ -84,7 +113,10 @@ static int64_t parse_mem_bytes(const std::string & s) {
 }
 
 int main(int argc, char ** argv) {
-    std::string model_path = k_default_model, dspark_path, prompt, logits_path, serve;
+    std::string model_path = k_default_model, dspark_path, twodsd_dir, prompt, logits_path, serve;
+    bool use_2dsd = false, twodsd_k_set = false, twodsd_q4 = true;
+    int twodsd_vocab = 32768;
+    twodsd_options topts;
     int n_new = 512, n_ctx = 16384, pp = 512, tg = 128, ubatch = engine::MAX_T, draft_n = 3;
     bool n_new_set = false;
     int cache_slots = 1;
@@ -109,6 +141,28 @@ int main(int argc, char ** argv) {
             }
         }
         else if (a == "--draft-n") draft_n = std::stoi(next());
+        else if (a == "--2dsd") {
+            use_2dsd = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                twodsd_dir = argv[++i];
+            } else {
+                twodsd_dir = "auto";
+            }
+        }
+        else if (a == "--2dsd-stage") topts.stage = next();
+        else if (a == "--2dsd-k") { topts.k = std::stoi(next()); twodsd_k_set = true; }
+        else if (a == "--2dsd-d1") topts.d1 = std::stoi(next());
+        else if (a == "--2dsd-d2") topts.d2 = std::stoi(next());
+        else if (a == "--2dsd-conf") topts.draft_confidence = std::stof(next());
+        else if (a == "--2dsd-vocab") twodsd_vocab = std::stoi(next());
+        else if (a == "--2dsd-q4") twodsd_q4 = true;
+        else if (a == "--2dsd-q8") twodsd_q4 = false;
+        else if (a == "--2dsd-no-frozen") topts.frozen_suffix = false;
+        else if (a == "--2dsd-gate") {
+            std::string g = next();
+            if (g == "argmax") topts.stage2_gate_tau = -1.0f;
+            else topts.stage2_gate_tau = std::stof(g);
+        }
         else if (a == "-p") prompt = next();
         else if (a == "-f") { FILE * f = fopen(next().c_str(), "rb"); if (!f) die("cannot open prompt file"); char buf[4096]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) prompt.append(buf, r); fclose(f); }
         else if (a == "-i") interactive = true;
@@ -158,6 +212,21 @@ int main(int argc, char ** argv) {
     }
     model_path = expand(model_path);
     if (!dspark_path.empty()) dspark_path = expand(dspark_path);
+    if (use_2dsd) {
+        if (!dspark_path.empty()) die("--2dsd and --dspark cannot be used together");
+        if (!serve.empty()) die("--2dsd is not supported with --serve yet");
+        if (twodsd_dir == "none") {
+            twodsd_dir.clear();
+            if (!twodsd_k_set) topts.k = 1;
+            if (topts.k != 1) die("--2dsd none requires --2dsd-k 1 (no drafter loaded)");
+        } else {
+            if (twodsd_dir == "auto" || twodsd_dir.empty()) twodsd_dir = find_default_2dsd_dir();
+            else twodsd_dir = expand(twodsd_dir);
+        }
+        if (topts.k < 1 || topts.k > twodsd_drafter::MAX_BLOCK) die("--2dsd-k must be 1..%d", twodsd_drafter::MAX_BLOCK);
+        if (topts.draft_confidence < 0.0f || topts.draft_confidence > 1.0f) die("--2dsd-conf must be in [0, 1]");
+        if (topts.stage2_gate_tau >= 1.0f) die("--2dsd-gate must be 'argmax' or in [0, 1)");
+    }
     if (draft_n < 1 || draft_n > dspark::MAX_DRAFT) die("--draft-n must be 1..%d", dspark::MAX_DRAFT);
     if (stream_tail_skip < 0 || stream_tail_skip > 7) die("--stream-tail-skip must be 0..7");
     if (stream_standin < 0.0f) die("--stream-standin must be >= 0");
@@ -182,7 +251,7 @@ int main(int argc, char ** argv) {
     mopts.n_ctx = eff_ctx;
     mopts.kv_code_bytes = kv == kv_type::f16 ? 256 : kv == kv_type::tq4 ? 68 : 52;
     mopts.cache_slots = serve.empty() ? 0 : std::max(0, cache_slots);
-    mopts.with_dspark = !dspark_path.empty();
+    mopts.with_dspark = !dspark_path.empty() || (use_2dsd && !twodsd_dir.empty());
 
     vk_context vk;
     vk.init(verbose);
@@ -199,6 +268,18 @@ int main(int argc, char ** argv) {
     std::unique_ptr<dspark> D;
     if (!dspark_path.empty()) {
         D = std::make_unique<dspark>(dspark_path, M, E, vk, eff_ctx, true);
+    }
+
+    std::unique_ptr<twodsd_drafter> D2;
+    std::unique_ptr<twodsd_runner> R2;
+    if (use_2dsd) {
+        if (!twodsd_dir.empty() && topts.k > 1) {
+            D2 = std::make_unique<twodsd_drafter>(twodsd_dir, M, E, vk, eff_ctx, true, twodsd_vocab, twodsd_q4);
+        }
+        const auto ro_depths = twodsd_readout_depths(topts, M.hp.n_passes);
+        const std::vector<int> empty_layers;
+        R2 = std::make_unique<twodsd_runner>(
+            M, E, vk, ro_depths, D2 ? D2->feature_layers : empty_layers, D2 ? D2->final_feature : false, true);
     }
 
     if (!serve.empty()) {
@@ -232,6 +313,45 @@ int main(int argc, char ** argv) {
             false);
         while ((int) ids.size() < pp) ids.insert(ids.end(), base.begin(), base.end());
         ids.resize(pp);
+
+        if (R2) {
+            sampler_params bench_sp;
+            bench_sp.temp = 0.0f;
+            twodsd_executor exec(*R2, D2.get(), topts, bench_sp, M.hp.n_vocab);
+            // Warm up pipelines
+            std::vector<int32_t> warm_ids(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), 64));
+            exec.generate(warm_ids, 16, {});
+
+            R2->timing = {};
+            if (D2) D2->timing = {};
+            E.timing = {};
+            M.moe_stats = {};
+
+            const twodsd_result res = exec.generate(ids, tg + 1, {});
+            const auto & st = res.stats;
+            const int dec_tok = std::max(1, st.generated - 1);
+            const double pp_tps = pp / std::max(1e-9, st.prefill_s);
+            const double tg_tps = dec_tok / std::max(1e-9, st.decode_s);
+            printf("pp%d: %.1f tok/s   tg%d (2dsd %s k=%d d1=%d", pp, pp_tps, dec_tok, topts.stage.c_str(), topts.k, topts.d1);
+            if (topts.stage != "stage1") printf(" d2=%d", topts.d2);
+            if (topts.draft_confidence > 0.0f) printf(" conf=%.2f", topts.draft_confidence);
+            printf("): %.2f tok/s (%.1f ms/token, S=%.2fx, %.1f cells/call, %d calls)\n",
+                   tg_tps, st.decode_s * 1e3 / dec_tok, st.S_count,
+                   (double) st.cells / std::max(1, st.calls), st.calls);
+            printf("  commit: main=%d frozen=%d fork=%d bonus=%d | s1_prog=%.2f | promo=%d (reused=%d) | forks=%d | peak_nodes=%d\n",
+                   st.commit_main, st.commit_frozen, st.commit_fork, st.commit_bonus,
+                   st.stage1_mean_progress, st.promotions, st.promotion_reused_tokens, st.forks, R2->timing.peak_live_nodes);
+            printf("  timing: target %.1f ms (%.2f ms/call), commit %.1f ms, span %.1f ms",
+                   R2->timing.advance_s * 1e3, R2->timing.advance_s * 1e3 / std::max(1, st.calls),
+                   R2->timing.commit_s * 1e3, R2->timing.span_s * 1e3);
+            if (D2) {
+                printf(", draft %.1f ms (%d batches, %d leaves, %d/%d cut), ctx %.1f ms",
+                       D2->timing.draft_s * 1e3, st.drafter_batches, st.drafter_calls,
+                       st.draft_slots_cut, st.draft_slots + st.draft_slots_cut, D2->timing.extend_s * 1e3);
+            }
+            printf("\n");
+            return 0;
+        }
 
         auto inject_cb = [&](int p0, int cn) {
             if (D) D->inject(E.taps_addr(), E.tap_stride(), p0, cn);
@@ -400,7 +520,48 @@ int main(int argc, char ** argv) {
 
     sampler sm(sp);
     const int32_t end_sampling = tok.find("<|content_model_end_sampling|>");
+    std::unique_ptr<twodsd_executor> exec2d;
+    if (R2) exec2d = std::make_unique<twodsd_executor>(*R2, D2.get(), topts, sp, M.hp.n_vocab);
+    std::vector<int32_t> chat_history;
+
     auto generate = [&](const std::vector<int32_t> & ids) {
+        if (exec2d) {
+            std::unordered_set<int32_t> eos_set;
+            if (tok.eos >= 0) eos_set.insert(tok.eos);
+            if (end_sampling >= 0) eos_set.insert(end_sampling);
+            std::vector<int32_t> run_ids;
+            if (interactive) {
+                chat_history.insert(chat_history.end(), ids.begin(), ids.end());
+                run_ids = chat_history;
+            } else {
+                run_ids = ids;
+            }
+            R2->timing = {};
+            if (D2) D2->timing = {};
+            M.moe_stats = {};
+            const twodsd_result r = exec2d->generate(run_ids, n_new, eos_set, [&](int32_t t) {
+                if (!eos_set.count(t)) {
+                    fputs(tok.decode(t).c_str(), stdout);
+                    fflush(stdout);
+                }
+                return true;
+            });
+            if (interactive) {
+                for (int32_t t : r.output_ids) {
+                    if (!eos_set.count(t)) chat_history.push_back(t);
+                }
+            }
+            const auto & st = r.stats;
+            const int n_out = (int) r.output_ids.size() - ((!r.output_ids.empty() && eos_set.count(r.output_ids.back())) ? 1 : 0);
+            fprintf(stderr,
+                    "\n[prompt %zu tok, %.1f tok/s | gen %d tok, %.2f tok/s (2dsd %s k=%d S=%.2fx, %.1f cells/call, %d calls, m=%d f=%d k=%d b=%d)]\n",
+                    run_ids.size(), run_ids.size() / std::max(1e-9, st.prefill_s), n_out,
+                    std::max(1, st.generated - 1) / std::max(1e-9, st.decode_s),
+                    topts.stage.c_str(), topts.k, st.S_count,
+                    (double) st.cells / std::max(1, st.calls), st.calls,
+                    st.commit_main, st.commit_frozen, st.commit_fork, st.commit_bonus);
+            return;
+        }
         double t0 = now_s();
         const float * lg = E.prefill(ids, [&](int p0, int cn) {
             if (D) D->inject(E.taps_addr(), E.tap_stride(), p0, cn);

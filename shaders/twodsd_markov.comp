@@ -1,0 +1,315 @@
+#version 460
+// 2DSD Vanilla DSpark Markov head + confidence head (batched across n_leaves in one command buffer!).
+//   PHASE == 0: for each leaf, loads W1[PREV[leaf]][0..255] (BF16) -> quantizes to Q8_1 in shared memory,
+//               computes BASE[slot_row, row] + dot(W2_q8[row], latent_q8) over its vocab chunk -> per-WG max.
+//               grid: (256, n_leaves), local_size = 128, subgroup = 16.
+//   PHASE == 1: reduces 256 WG maxes -> argmax, computes confidence = sigmoid(dot([HID, W1[prev]], CONF_W) + CONF_B),
+//               updates PREV[leaf] = argmax, writes OUT_TOKS[leaf * max_slots + slot] and OUT_CONF[...].
+//               grid: (1, n_leaves), local_size = 256, subgroup = 16.
+//
+// LEAF_INFO[leaf] = { uint32_t slot_off; uint32_t n_slots; } (2 uint32s per leaf)
+#include "common.glsl"
+
+float bf16_to_f32(uint h) { return uintBitsToFloat(h << 16); }
+
+#if PHASE == 0
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t W1;        // [n_vocab][256] bf16
+    uint64_t W2Q;       // [n_vocab][8][32] int8
+    uint64_t W2S;       // [n_vocab][8] f16
+    uint64_t BASE;      // [total_slots][n_vocab] f32 (raw logits, no softcap)
+    uint64_t PREV;      // [n_leaves] uint32
+    uint64_t LEAF_INFO; // [n_leaves] x 2 uint32: { slot_off, n_slots }
+    uint64_t WG_MAX_V;  // [n_leaves][256] f32
+    uint64_t WG_MAX_I;  // [n_leaves][256] uint32
+    uint n_vocab, slot;
+    uint pad0, pad1;
+} pc;
+
+shared float sf[256];
+shared uint sxq[64];
+shared float sxd[8];
+shared float s_mv[16];
+shared uint s_mi[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint leaf = gl_WorkGroupID.y;
+
+    const uint slot_off = PU32(pc.LEAF_INFO).v[leaf * 2u + 0u];
+    const uint n_slots = PU32(pc.LEAF_INFO).v[leaf * 2u + 1u];
+    if (pc.slot >= n_slots) return;
+
+    const uint prev = PU32(pc.PREV).v[leaf];
+    // Load 256 BF16 values of W1[prev] into shared memory (1 uint32 = 2 BF16 per thread)
+    const uint pair = PU32(pc.W1 + uint64_t(prev) * 512ul).v[tid];
+    sf[tid * 2u + 0u] = bf16_to_f32(pair & 0xFFFFu);
+    sf[tid * 2u + 1u] = bf16_to_f32(pair >> 16);
+    barrier();
+
+    // 8 threads quantize the 8 32-element blocks into Q8_1 (sxq + sxd)
+    if (tid < 8u) {
+        const uint b0 = tid * 32u;
+        float amax = 0.0;
+        for (uint k = 0u; k < 32u; ++k) amax = max(amax, abs(sf[b0 + k]));
+        const float d = amax / 127.0;
+        const float id = d > 0.0 ? 1.0 / d : 0.0;
+        sxd[tid] = d;
+        for (uint j = 0u; j < 8u; ++j) {
+            const int q0 = clamp(int(round(sf[b0 + j * 4u + 0u] * id)), -127, 127);
+            const int q1 = clamp(int(round(sf[b0 + j * 4u + 1u] * id)), -127, 127);
+            const int q2 = clamp(int(round(sf[b0 + j * 4u + 2u] * id)), -127, 127);
+            const int q3 = clamp(int(round(sf[b0 + j * 4u + 3u] * id)), -127, 127);
+            sxq[tid * 8u + j] = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8)
+                              | (uint(q2 & 0xFF) << 16) | (uint(q3 & 0xFF) << 24);
+        }
+    }
+    barrier();
+
+    const uint lane = tid & 7u;      // 0..7 (one 32-block per lane)
+    const uint r_in = tid >> 3;      // 0..15
+    const uvec4 x0 = uvec4(sxq[lane * 8u + 0u], sxq[lane * 8u + 1u], sxq[lane * 8u + 2u], sxq[lane * 8u + 3u]);
+    const uvec4 x1 = uvec4(sxq[lane * 8u + 4u], sxq[lane * 8u + 5u], sxq[lane * 8u + 6u], sxq[lane * 8u + 7u]);
+    const float xd = sxd[lane];
+
+    const uint64_t base_row = pc.BASE + uint64_t(slot_off + pc.slot) * uint64_t(pc.n_vocab) * 4ul;
+
+    float best_v = -1e30;
+    uint best_i = 0u;
+
+    const uint nwg = gl_NumWorkGroups.x;
+    const uint rows_per_wg = (pc.n_vocab + nwg - 1u) / nwg;
+    const uint r_beg = wg * rows_per_wg;
+    const uint r_end = min(r_beg + rows_per_wg, pc.n_vocab);
+
+    for (uint row = r_beg + r_in; row < r_end; row += 16u) {
+        const uint blk = row * 8u + lane;
+        const uint64_t waddr = pc.W2Q + uint64_t(blk) * 32ul;
+        const uvec4 w0 = PU32x4(waddr).v[0u];
+        const uvec4 w1 = PU32x4(waddr).v[1u];
+        const int dp = sdot4(w0.x, x0.x) + sdot4(w0.y, x0.y) + sdot4(w0.z, x0.z) + sdot4(w0.w, x0.w)
+                     + sdot4(w1.x, x1.x) + sdot4(w1.y, x1.y) + sdot4(w1.z, x1.z) + sdot4(w1.w, x1.w);
+        const float wd = float(PF16(pc.W2S).v[blk]);
+        const float part = float(dp) * wd * xd;
+        const float dot_val = subgroupClusteredAdd(part, 8u);
+        if (lane == 0u) {
+            const float v = PF32(base_row).v[row] + dot_val;
+            if (v > best_v) { best_v = v; best_i = row; }
+        }
+    }
+
+    if (lane == 0u) {
+        s_mv[r_in] = best_v;
+        s_mi[r_in] = best_i;
+    }
+    barrier();
+    if (tid == 0u) {
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint k = 0u; k < 16u; ++k) {
+            if (s_mv[k] > bv) { bv = s_mv[k]; bi = s_mi[k]; }
+        }
+        PF32(pc.WG_MAX_V).v[leaf * 256u + wg] = bv;
+        PU32(pc.WG_MAX_I).v[leaf * 256u + wg] = bi;
+    }
+}
+
+#elif PHASE == 1
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t WG_MAX_V;  // [n_leaves][256] f32
+    uint64_t WG_MAX_I;  // [n_leaves][256] uint32
+    uint64_t PREV;      // [n_leaves] uint32
+    uint64_t LEAF_INFO; // [n_leaves] x 2 uint32: { slot_off, n_slots }
+    uint64_t HID;       // [total_slots][2304] f32
+    uint64_t W1;        // [n_vocab][256] bf16
+    uint64_t CONF_W;    // [2304 + 256] f32 (0 = skip confidence)
+    uint64_t OUT_TOKS;  // [n_leaves * max_slots] uint32
+    uint64_t OUT_CONF;  // [n_leaves * max_slots] f32
+    uint64_t IND_NEXT;  // [3] uint32 indirect dispatch args for slot+1 (0 if none)
+    uint64_t HOT_IDS;   // optional [draft_n_vocab] uint32 -> full vocab token ID (0 = identity)
+    uint slot, max_slots, gate_mode, pad0;
+    float conf_b, conf_thresh;
+} pc;
+
+shared float smv[16];
+shared uint smi[16];
+shared float scred[16];
+shared uint s_bi;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint leaf = gl_WorkGroupID.y;
+
+    const uint slot_off = PU32(pc.LEAF_INFO).v[leaf * 2u + 0u];
+    const uint n_slots = PU32(pc.LEAF_INFO).v[leaf * 2u + 1u];
+    if (pc.slot >= n_slots) return;
+
+    // 1. Reduce 256 WG maxes
+    const float v = PF32(pc.WG_MAX_V).v[leaf * 256u + tid];
+    const uint id = PU32(pc.WG_MAX_I).v[leaf * 256u + tid];
+    const float sg_max = subgroupMax(v);
+    const uint win_lane = subgroupBallotFindLSB(subgroupBallot(v == sg_max));
+    const uint sg_id = subgroupBroadcast(id, win_lane);
+    if (gl_SubgroupInvocationID == 0u) {
+        smv[gl_SubgroupID] = sg_max;
+        smi[gl_SubgroupID] = sg_id;
+    }
+
+    if (pc.gate_mode == 0u) {
+        // Legacy path: compute confidence for current slot using old prev
+        float cacc = 0.0;
+        if (pc.CONF_W != 0ul) {
+            const uint prev = PU32(pc.PREV).v[leaf];
+            const uint64_t hbase = pc.HID + uint64_t(slot_off + pc.slot) * 2304ul * 4ul;
+            for (uint k = tid; k < 2304u; k += 256u) {
+                cacc += PF32(hbase).v[k] * PF32(pc.CONF_W).v[k];
+            }
+            const uint w1_h = uint(PU16(pc.W1 + uint64_t(prev) * 512ul).v[tid]);
+            cacc += bf16_to_f32(w1_h) * PF32(pc.CONF_W).v[2304u + tid];
+            const float cs = subgroupAdd(cacc);
+            if (gl_SubgroupInvocationID == 0u) scred[gl_SubgroupID] = cs;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float bv = -1e30;
+            uint bi = 0u;
+            for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+                if (smv[k] > bv) { bv = smv[k]; bi = smi[k]; }
+            }
+            if (pc.HOT_IDS != 0ul) bi = PU32(pc.HOT_IDS).v[bi];
+            PU32(pc.PREV).v[leaf] = bi;
+            PU32(pc.OUT_TOKS).v[leaf * pc.max_slots + pc.slot] = bi;
+            if (pc.CONF_W != 0ul) {
+                float ctot = pc.conf_b;
+                for (uint k = 0u; k < gl_NumSubgroups; ++k) ctot += scred[k];
+                PF32(pc.OUT_CONF).v[leaf * pc.max_slots + pc.slot] = sigmoidf(ctot);
+            } else {
+                PF32(pc.OUT_CONF).v[leaf * pc.max_slots + pc.slot] = 1.0;
+            }
+        }
+        return;
+    }
+
+    // Gated path: OUT_CONF[slot] was already computed before markov_p0[slot].
+    // Commit argmax token bi, then pre-check confidence of slot+1 to skip unneeded W2 scans!
+    barrier();
+    if (tid == 0u) {
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+            if (smv[k] > bv) { bv = smv[k]; bi = smi[k]; }
+        }
+        if (pc.HOT_IDS != 0ul) bi = PU32(pc.HOT_IDS).v[bi];
+        s_bi = bi;
+        PU32(pc.PREV).v[leaf] = bi;
+        PU32(pc.OUT_TOKS).v[leaf * pc.max_slots + pc.slot] = bi;
+    }
+    barrier();
+
+    if (pc.slot + 1u < n_slots) {
+        const uint next_prev = s_bi;
+        const uint64_t hbase = pc.HID + uint64_t(slot_off + pc.slot + 1u) * 2304ul * 4ul;
+        float cacc = 0.0;
+        for (uint k = tid; k < 2304u; k += 256u) {
+            cacc += PF32(hbase).v[k] * PF32(pc.CONF_W).v[k];
+        }
+        const uint w1_h = uint(PU16(pc.W1 + uint64_t(next_prev) * 512ul).v[tid]);
+        cacc += bf16_to_f32(w1_h) * PF32(pc.CONF_W).v[2304u + tid];
+        const float cs = subgroupAdd(cacc);
+        if (gl_SubgroupInvocationID == 0u) scred[gl_SubgroupID] = cs;
+        barrier();
+
+        if (tid == 0u) {
+            float ctot = pc.conf_b;
+            for (uint k = 0u; k < gl_NumSubgroups; ++k) ctot += scred[k];
+            const float cnext = sigmoidf(ctot);
+            PF32(pc.OUT_CONF).v[leaf * pc.max_slots + pc.slot + 1u] = cnext;
+            if (cnext < pc.conf_thresh) {
+                PU32(pc.LEAF_INFO).v[leaf * 2u + 1u] = pc.slot + 1u;
+            } else if (pc.IND_NEXT != 0ul) {
+                PCU32(pc.IND_NEXT).v[0u] = 256u;
+                PCU32(pc.IND_NEXT).v[1u] = gl_NumWorkGroups.y;
+                PCU32(pc.IND_NEXT).v[2u] = 1u;
+            }
+        }
+    }
+}
+
+#elif PHASE == 2
+// Pre-check slot 0 confidence for all leaves BEFORE target LM head & Markov scans.
+// If every leaf fails conf[0] < conf_thresh, sets LM head and Markov indirect grids to (0,0,0) — skipping 766 MB!
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t HID;       // [total_slots][2304] f32
+    uint64_t W1;        // [n_vocab][256] bf16
+    uint64_t CONF_W;    // [2304 + 256] f32
+    uint64_t PREV;      // [n_leaves] uint32
+    uint64_t LEAF_INFO; // [n_leaves] x 2 uint32: { slot_off, n_slots }
+    uint64_t OUT_CONF;  // [n_leaves * max_slots] f32
+    uint64_t IND;       // [(1 + max_slots) * 3] uint32
+    uint n_leaves, max_slots, lm_gx, lm_gy;
+    float conf_b, conf_thresh;
+} pc;
+
+shared float scred[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    bool any_active = false;
+
+    for (uint leaf = 0u; leaf < pc.n_leaves; ++leaf) {
+        const uint slot_off = PU32(pc.LEAF_INFO).v[leaf * 2u + 0u];
+        const uint n_slots = PU32(pc.LEAF_INFO).v[leaf * 2u + 1u];
+        if (n_slots > 0u) {
+            const uint prev = PU32(pc.PREV).v[leaf];
+            const uint64_t hbase = pc.HID + uint64_t(slot_off) * 2304ul * 4ul;
+            float cacc = 0.0;
+            for (uint k = tid; k < 2304u; k += 256u) {
+                cacc += PF32(hbase).v[k] * PF32(pc.CONF_W).v[k];
+            }
+            const uint w1_h = uint(PU16(pc.W1 + uint64_t(prev) * 512ul).v[tid]);
+            cacc += bf16_to_f32(w1_h) * PF32(pc.CONF_W).v[2304u + tid];
+            const float cs = subgroupAdd(cacc);
+            if (gl_SubgroupInvocationID == 0u) scred[gl_SubgroupID] = cs;
+            barrier();
+
+            if (tid == 0u) {
+                float ctot = pc.conf_b;
+                for (uint k = 0u; k < gl_NumSubgroups; ++k) ctot += scred[k];
+                const float c0 = sigmoidf(ctot);
+                PF32(pc.OUT_CONF).v[leaf * pc.max_slots + 0u] = c0;
+                if (c0 < pc.conf_thresh) {
+                    PU32(pc.LEAF_INFO).v[leaf * 2u + 1u] = 0u;
+                } else {
+                    any_active = true;
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (tid == 0u) {
+        // IND[0] = LM head indirect grid
+        PCU32(pc.IND).v[0u] = any_active ? pc.lm_gx : 0u;
+        PCU32(pc.IND).v[1u] = any_active ? pc.lm_gy : 0u;
+        PCU32(pc.IND).v[2u] = any_active ? 1u : 0u;
+        // IND[1] = markov_p0[0] indirect grid
+        PCU32(pc.IND).v[3u] = any_active ? 256u : 0u;
+        PCU32(pc.IND).v[4u] = any_active ? pc.n_leaves : 0u;
+        PCU32(pc.IND).v[5u] = any_active ? 1u : 0u;
+        // IND[2..max_slots] = markov_p0[1..max_slots-1] initialized to 0
+        for (uint s = 1u; s < pc.max_slots; ++s) {
+            PCU32(pc.IND).v[(1u + s) * 3u + 0u] = 0u;
+            PCU32(pc.IND).v[(1u + s) * 3u + 1u] = 0u;
+            PCU32(pc.IND).v[(1u + s) * 3u + 2u] = 0u;
+        }
+    }
+}
+#endif

@@ -117,6 +117,32 @@ add_shader(dspark_markov_p1 dspark_markov_sample.comp -DPHASE=1)
 add_shader(dspark_markov_p2 dspark_markov_sample.comp -DPHASE=2)
 add_shader(dspark_markov_p3 dspark_markov_sample.comp -DPHASE=3)
 
+# 2DSD tree runner and loop-context DSpark drafter shaders
+add_shader(tree_gather_f32 tree_ops.comp -DOP=0)
+add_shader(tree_scatter_f32 tree_ops.comp -DOP=1)
+add_shader(tree_softcap_argmax tree_ops.comp -DOP=3)
+add_shader(attn_prep_tree_p0 attn_prep_tree.comp -DPHASE=0)
+add_shader(conv_res_tree_p0 conv_res_tree.comp -DPHASE=0)
+add_shader(conv_res_tree_p1 conv_res_tree.comp -DPHASE=1)
+foreach(KV f16 tq4 tq3)
+  set(KVDEF "")
+  if(KV STREQUAL "tq4")
+    set(KVDEF -DKV_TQ=4)
+  elseif(KV STREQUAL "tq3")
+    set(KVDEF -DKV_TQ=3)
+  endif()
+  add_shader(tree_commit_${KV} tree_ops.comp -DOP=2 ${KVDEF})
+  add_shader(attn_prep_tree_p1_${KV} attn_prep_tree.comp -DPHASE=1 ${KVDEF})
+  add_shader(attn_tree_${KV} attn_tree.comp ${KVDEF})
+endforeach()
+add_shader(twodsd_fc_quant twodsd_drafter_ops.comp -DOP=0)
+add_shader(twodsd_kv_rope_store twodsd_drafter_ops.comp -DOP=1)
+add_shader(twodsd_qk_rope_var twodsd_drafter_ops.comp -DOP=2)
+add_shader(twodsd_attn twodsd_drafter_ops.comp -DOP=3)
+add_shader(twodsd_markov_p0 twodsd_markov.comp -DPHASE=0)
+add_shader(twodsd_markov_p1 twodsd_markov.comp -DPHASE=1)
+add_shader(twodsd_markov_gate twodsd_markov.comp -DPHASE=2)
+
 # registry header: one array per variant + a lookup table
 set(REG ${CMAKE_BINARY_DIR}/shader_registry.inc)
 set(REG_CONTENT "")
@@ -137,8 +163,9 @@ target_include_directories(unicode PUBLIC third_party/unicode)
 target_compile_options(unicode PRIVATE -O2)
 
 add_executable(inkling
-  src/main.cpp src/gguf.cpp src/vk.cpp src/model.cpp src/engine.cpp src/dspark.cpp src/tokenizer.cpp src/sampler.cpp
-  src/chat.cpp src/server.cpp)
+  src/main.cpp src/gguf.cpp src/vk.cpp src/model.cpp src/engine.cpp src/dspark.cpp
+  src/twodsd_drafter.cpp src/twodsd_runner.cpp src/twodsd.cpp
+  src/tokenizer.cpp src/sampler.cpp src/chat.cpp src/server.cpp)
 add_dependencies(inkling shaders)
 target_include_directories(inkling PRIVATE src ${CMAKE_BINARY_DIR} ${HTTPLIB_INCLUDE})
 target_link_libraries(inkling PRIVATE Vulkan::Vulkan unicode pthread nlohmann_json::nlohmann_json)

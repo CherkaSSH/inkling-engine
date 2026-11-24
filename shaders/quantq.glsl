@@ -198,32 +198,16 @@ float wdot(WU w, XU x) {
 }
 #elif defined(TYPE_IQ1_S)
 #define UNIT 16u
-#ifdef IQ1S_SLM_GRID
-shared uint s_iq1s[1024];
-#endif
-uvec2 iq1s_grid_load(uint64_t Wg, uint idx) {
-#ifdef IQ1S_SLM_GRID
-    const uint p = (s_iq1s[idx >> 1] >> ((idx & 1u) << 4)) & 0xFFFFu;
-#else
-    const uint p = uint(PU16(Wg).v[idx]);
-#endif
-    const uint lo = p & 0xFFu, hi = p >> 8;
-    const uint w0 = (lo & 0x03u) | ((lo & 0x0Cu) << 6) | ((lo & 0x30u) << 12) | ((lo & 0xC0u) << 18);
-    const uint w1 = (hi & 0x03u) | ((hi & 0x0Cu) << 6) | ((hi & 0x30u) << 12) | ((hi & 0xC0u) << 18);
-    return uvec2(sub_bytes(w0, 0x01010101u), sub_bytes(w1, 0x01010101u));
-}
 WU wload(rowp P, uint64_t Wg, uint u) {
-    const uint b = u >> 4, ib = (u & 15u) >> 1, hf = u & 1u;
+    const uint b = u >> 4, ib = (u & 15u) >> 1;
+    const uint q = PU32(P.q).v[u];
     const float d = float(PF16(P.s).v[b]);
-    const uint qh = uint(PU16(P.h).v[b * 8u + ib]);
-    const uint qs = uint(PU16(P.q).v[u]);
-    const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
-    const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
-    const uint l0 = 2u * hf;
-    const uvec2 g0 = iq1s_grid_load(Wg, (qs & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8));
-    const uvec2 g1 = iq1s_grid_load(Wg, (qs >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8));
+    const uint hb = (PU32(P.h).v[b] >> (4u * ib)) & 15u;
+    const float dl = d * float(2u * (hb & 7u) + 1u);
+    const float delta = (hb & 8u) != 0u ? -0.125 : 0.125;
     WU w;
-    w.a = uvec4(g0, g1);
+    w.a = uvec4(sub_bytes(q & 0x03030303u, 0x01010101u), sub_bytes((q >> 2) & 0x03030303u, 0x01010101u),
+                sub_bytes((q >> 4) & 0x03030303u, 0x01010101u), sub_bytes((q >> 6) & 0x03030303u, 0x01010101u));
     w.b = uvec4(0u);
     w.f = vec4(dl, dl * delta, 0.0, 0.0);
     return w;

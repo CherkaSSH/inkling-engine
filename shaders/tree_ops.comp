@@ -1,0 +1,163 @@
+#version 460
+// 2DSD tree runner utility kernels:
+//   OP == 0: gather f32 rows: DST[t * dst_stride + dst_off + i] = SRC[IDX[t] * src_stride + src_off + i]
+//            grid: ((dim + 255) / 256, n)
+//   OP == 1: scatter f32 rows: DST[IDX[t] * dst_stride + dst_off + i] = SRC[t * src_stride + src_off + i]
+//            If IDX == 0, uses identity idx = t (useful for strided copy / broadcast).
+//            grid: ((dim + 255) / 256, n)
+//   OP == 2: commit tree KV + conv rows into prefix planes for committed nodes.
+//            Uses PLANES table (64 B / plane: pk, pv, pconv, tk, tv, tconv, cells, tree_cells).
+//            grid: (n_jobs, 3) — y=0: K, y=1: V, y=2: conv (6656 floats).
+//            Each job in JOBS[j] = { uint64_t plane_desc_addr; uint32_t slot, pos; } (16 B).
+//   OP == 3: optional softcap + per-row argmax over [n_rows, n_vocab] f32 logits.
+//            grid: (n_rows, 1), local_size = 256.
+#include "common.glsl"
+#include "attn_layout.glsl"
+#include "turboquant.glsl"
+
+#if OP == 0 || OP == 1
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t SRC, DST, IDX;
+    uint dim, n;
+    uint src_stride, src_off;
+    uint dst_stride, dst_off;
+    uint pad0, pad1;
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (i >= pc.dim || t >= pc.n) return;
+    const uint idx = pc.IDX != 0ul ? PU32(pc.IDX).v[t] : t;
+#if OP == 0
+    PU32(pc.DST + (uint64_t(t) * pc.dst_stride + pc.dst_off) * 4ul).v[i] =
+        PU32(pc.SRC + (uint64_t(idx) * pc.src_stride + pc.src_off) * 4ul).v[i];
+#else
+    PU32(pc.DST + (uint64_t(idx) * pc.dst_stride + pc.dst_off) * 4ul).v[i] =
+        PU32(pc.SRC + (uint64_t(t) * pc.src_stride + pc.src_off) * 4ul).v[i];
+#endif
+}
+
+#elif OP == 2
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t JOBS;      // array of { uint64_t plane_desc; uint32_t slot; uint32_t pos; } (16 bytes each)
+    uint n_jobs, ring;
+} pc;
+
+void main() {
+    const uint j = gl_WorkGroupID.x;
+    const uint kind = gl_WorkGroupID.y; // 0 = K, 1 = V, 2 = conv
+    const uint tid = gl_LocalInvocationID.x;
+    if (j >= pc.n_jobs) return;
+
+    const uint64_t job_addr = pc.JOBS + uint64_t(j) * 16ul;
+    const uint64_t pd = PU64(job_addr).v[0];
+    const uint slot = PU32(job_addr + 8ul).v[0];
+    const uint pos = PU32(job_addr + 12ul).v[0];
+
+    const uint64_t pk = PU64(pd).v[0];
+    const uint64_t pv = PU64(pd).v[1];
+    const uint64_t pconv = PU64(pd).v[2];
+    const uint64_t tk = PU64(pd).v[3];
+    const uint64_t tv = PU64(pd).v[4];
+    const uint64_t tconv = PU64(pd).v[5];
+    const uint cells = uint(PU64(pd).v[6]);
+    const uint tcells = uint(PU64(pd).v[7]);
+
+    if (kind < 2u) {
+        const uint64_t dst_base = (kind == 0u) ? pk : pv;
+        const uint64_t src_base = (kind == 0u) ? tk : tv;
+        const uint pcell = pos % cells;
+#ifdef KV_TQ
+        // Copy codes: N_KV * TQ_ROW_BYTES bytes = N_KV * (TQ_ROW_BYTES / 4) uint32s
+        const uint words_per_cell = N_KV * (TQ_ROW_BYTES / 4u);
+        const uint64_t dst_row = dst_base + uint64_t(pcell) * uint64_t(words_per_cell) * 4ul;
+        const uint64_t src_row = src_base + uint64_t(slot) * uint64_t(words_per_cell) * 4ul;
+        for (uint w = tid; w < words_per_cell; w += 256u) {
+            PU32(dst_row).v[w] = PU32(src_row).v[w];
+        }
+        // Copy scales: N_KV floats in the scale plane
+        if (tid < N_KV) {
+            const uint64_t dst_sc = dst_base + uint64_t(cells) * N_KV * TQ_ROW_BYTES + uint64_t(pcell) * N_KV * 4ul;
+            const uint64_t src_sc = src_base + uint64_t(tcells) * N_KV * TQ_ROW_BYTES + uint64_t(slot) * N_KV * 4ul;
+            PF32(dst_sc).v[tid] = PF32(src_sc).v[tid];
+        }
+#else
+        // f16: N_KV * HD halves = 1024 halves = 512 uint32s
+        const uint words_per_cell = (N_KV * HD) / 2u;
+        const uint64_t dst_row = dst_base + uint64_t(pcell) * uint64_t(words_per_cell) * 4ul;
+        const uint64_t src_row = src_base + uint64_t(slot) * uint64_t(words_per_cell) * 4ul;
+        for (uint w = tid; w < words_per_cell; w += 256u) {
+            PU32(dst_row).v[w] = PU32(src_row).v[w];
+        }
+#endif
+    } else {
+        // Copy conv: CONV_CH (6656) floats
+        const uint rslot = pos % pc.ring;
+        const uint64_t dst_row = pconv + uint64_t(rslot) * uint64_t(CONV_CH) * 4ul;
+        const uint64_t src_row = tconv + uint64_t(slot) * uint64_t(CONV_CH) * 4ul;
+        for (uint c = tid; c < CONV_CH; c += 256u) {
+            PF32(dst_row).v[c] = PF32(src_row).v[c];
+        }
+    }
+}
+
+#elif OP == 3
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t LOGITS;    // [n_rows, n_vocab] f32
+    uint64_t OUT_IDS;   // [n_rows] uint32 (optional, 0 = skip)
+    uint n_rows, n_vocab;
+    float softcap;      // >0: apply in-place softcap * tanh_safe(v / softcap)
+    uint pad0;
+} pc;
+
+shared float smv[16];
+shared uint smi[16];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n_rows) return;
+
+    const uint64_t base = pc.LOGITS + uint64_t(row) * uint64_t(pc.n_vocab) * 4ul;
+    float best_v = -1e30;
+    uint best_i = 0u;
+
+    for (uint col = tid; col < pc.n_vocab; col += 256u) {
+        float v = PF32(base).v[col];
+        if (pc.softcap > 0.0) {
+            v = pc.softcap * tanh_safe(v / pc.softcap);
+            PF32(base).v[col] = v;
+        }
+        if (v > best_v) {
+            best_v = v;
+            best_i = col;
+        }
+    }
+
+    if (pc.OUT_IDS == 0ul) return;
+
+    const float sg_max = subgroupMax(best_v);
+    const uint win = subgroupBallotFindLSB(subgroupBallot(best_v == sg_max));
+    const uint sg_id = subgroupBroadcast(best_i, win);
+    if (gl_SubgroupInvocationID == 0u) {
+        smv[gl_SubgroupID] = sg_max;
+        smi[gl_SubgroupID] = sg_id;
+    }
+    barrier();
+    if (tid == 0u) {
+        float bv = -1e30;
+        uint bi = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            if (smv[s] > bv) { bv = smv[s]; bi = smi[s]; }
+        }
+        PU32(pc.OUT_IDS).v[row] = bi;
+    }
+}
+#endif

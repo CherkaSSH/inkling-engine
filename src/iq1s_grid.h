@@ -1,6 +1,7 @@
 // iq1s_grid from ggml (MIT), 2048 x 8 signed bytes in {-1,0,1}
 #pragma once
 #include <cstdint>
+#include <cstring>
 static const uint64_t k_iq1s_grid[2048] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,
@@ -515,3 +516,43 @@ static const uint64_t k_iq1s_grid[2048] = {
     0x0101010101ffff01, 0x0101010101ff01ff, 0x0101010101ff0101, 0x0101010101000000,
     0x010101010101ffff, 0x010101010101ff01, 0x01010101010101ff, 0x0101010101010101,
 };
+
+// Pre-build 2048-entry table mapping 8-trit grid idx -> 16-bit Q2_0-swizzled trit pairs:
+//   lo 4 trits k=0..3 -> bits 0..1 of bytes 0..3; hi 4 trits k=4..7 -> bits 2..3 of bytes 0..3.
+static inline uint32_t iq1s_swizzle_half(uint64_t g, int shift_bits) {
+    uint32_t w = 0;
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t v = (uint32_t) ((int8_t) ((g >> (8 * k)) & 0xFF) + 1);
+        w |= (v & 3u) << (8 * (k & 3) + 2 * (k >> 2) + shift_bits);
+    }
+    return w;
+}
+
+static inline void repack_iq1s_block(const uint8_t * blk, uint8_t * dst_q, uint8_t * dst_s, uint8_t * dst_h) {
+    static const struct lut_t {
+        uint32_t lo[2048];
+        uint32_t hi[2048];
+        lut_t() {
+            for (int i = 0; i < 2048; ++i) {
+                lo[i] = iq1s_swizzle_half(k_iq1s_grid[i], 0);
+                hi[i] = iq1s_swizzle_half(k_iq1s_grid[i], 4);
+            }
+        }
+    } lut;
+    memcpy(dst_s, blk, 2);
+    uint16_t qh[8];
+    memcpy(qh, blk + 34, 16);
+    uint32_t h32 = 0;
+    for (int ib = 0; ib < 8; ++ib) h32 |= uint32_t((qh[ib] >> 12) & 15u) << (4 * ib);
+    memcpy(dst_h, &h32, 4);
+    const uint8_t * qs = blk + 2;
+    for (int u = 0; u < 16; ++u) {
+        const uint16_t q = qh[u >> 1];
+        const int l0 = (u & 1) * 6;
+        const uint32_t idx0 = uint32_t(qs[2 * u + 0]) | (uint32_t((q >> l0) & 7u) << 8);
+        const uint32_t idx1 = uint32_t(qs[2 * u + 1]) | (uint32_t((q >> (l0 + 3)) & 7u) << 8);
+        const uint32_t w = lut.lo[idx0] | lut.hi[idx1];
+        memcpy(dst_q + u * 4, &w, 4);
+    }
+}
+

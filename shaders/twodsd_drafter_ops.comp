@@ -1,0 +1,331 @@
+#version 460
+// 2DSD loop-context DSpark drafter compute kernels:
+//   OP == 0: quantize f32 features [n][K] -> q8_1 blobs (stride K + K/2 bytes).
+//            grid: ((K + 255) / 256, n), local_size = 256, subgroup = 32.
+//   OP == 1: per-head K RMSNorm + NeoX RoPE + f16 store into KV cache (prefix or span buffer).
+//            grid: (n, 8), local_size = 128, subgroup = 16.
+//   OP == 2: in-place per-head Q/K RMSNorm + NeoX RoPE on fused QKV [total_q][5120] with per-row POS[t].
+//            grid: (total_q, 32), local_size = 128, subgroup = 16.
+//   OP == 3: multi-leaf bidirectional attention over shared prefix KV [0, prefix_len) + per-leaf span KV + block KV.
+//            grid: (8 kv_heads, nsplit, n_leaves), local_size = 384 (24 subgroups of 16).
+#include "common.glsl"
+
+#if OP == 0
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t X;       // [n][K] f32
+    uint64_t OQ;      // [n] q8_1 blobs (stride K + K/2 bytes)
+    uint K, n;
+    uint x_stride, pad0;
+} pc;
+
+shared int sqi[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x * 256u + tid;
+    const uint t = gl_WorkGroupID.y;
+    if (col >= pc.K || t >= pc.n) return;
+
+    const float val = PF32(pc.X + uint64_t(t) * uint64_t(pc.x_stride) * 4ul).v[col];
+    const float amax = subgroupMax(abs(val));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const int qi = int(round(val * id));
+    sqi[tid] = qi;
+    const int s16 = subgroupClusteredAdd(qi, 16u);
+    barrier();
+
+    const uint64_t bstride = uint64_t(pc.K) + uint64_t(pc.K >> 1);
+    const uint64_t ob = pc.OQ + uint64_t(t) * bstride;
+    if ((tid & 3u) == 0u) {
+        const uint w = uint(sqi[tid + 0u] & 0xFF)
+                     | (uint(sqi[tid + 1u] & 0xFF) << 8)
+                     | (uint(sqi[tid + 2u] & 0xFF) << 16)
+                     | (uint(sqi[tid + 3u] & 0xFF) << 24);
+        PU32(ob).v[col >> 2] = w;
+    }
+    if ((tid & 15u) == 0u) {
+        PF32x2(ob + uint64_t(pc.K)).v[col >> 4] = vec2(d, d * float(s16));
+    }
+}
+
+#elif OP == 1
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t KV;       // [n][2048] f32 (K at 0..1023, V at 1024..2047)
+    uint64_t KNORM;    // [128] f32
+    uint64_t KC;       // [cap][8][128] f16
+    uint64_t VC;       // [cap][8][128] f16
+    uint64_t POS;      // [n] uint32, or 0 to use pos0 + t
+    uint64_t DST_ROW;  // [n] uint32, or 0 to use dst0 + t
+    uint pos0, dst0;
+    uint n, pad0;
+    float rope_theta, eps;
+} pc;
+
+shared float sk[128];
+shared float red[8];
+shared float s_inv;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    if (t >= pc.n) return;
+
+    const uint pos = pc.POS != 0ul ? PU32(pc.POS).v[t] : (pc.pos0 + t);
+    const uint row = pc.DST_ROW != 0ul ? PU32(pc.DST_ROW).v[t] : (pc.dst0 + t);
+
+    const uint64_t kv_row = pc.KV + uint64_t(t) * 2048ul * 4ul;
+    const float kv = PF32(kv_row).v[h * 128u + i];
+    const float vv = PF32(kv_row).v[1024u + h * 128u + i];
+
+    const float ss = subgroupAdd(kv * kv);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (i == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += red[s];
+        s_inv = inversesqrt(tot / 128.0 + pc.eps);
+    }
+    barrier();
+
+    sk[i] = kv * s_inv * PF32(pc.KNORM).v[i];
+    barrier();
+
+    const uint half_i = i & 63u;
+    const float freq = pow(pc.rope_theta, -float(2u * half_i) / 128.0);
+    const float angle = float(pos) * freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const float x1 = sk[half_i];
+    const float x2 = sk[half_i + 64u];
+    const float k_rot = (i < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+
+    const uint64_t dst_row = uint64_t(row * 8u + h) * 128ul * 2ul;
+    PF16(pc.KC + dst_row).v[i] = float16_t(k_rot);
+    PF16(pc.VC + dst_row).v[i] = float16_t(vv);
+}
+
+#elif OP == 2
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV;
+    uint64_t QNORM;
+    uint64_t KNORM;
+    uint64_t POS;      // [total_q] uint32
+    uint total_q, pad0;
+    float rope_theta, eps;
+} pc;
+
+shared float sh[128];
+shared float red[8];
+shared float s_inv;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    if (t >= pc.total_q) return;
+
+    const bool is_q = h < 24u;
+    const uint64_t base = pc.QKV + (uint64_t(t) * 5120ul + uint64_t(h) * 128ul) * 4ul;
+    const uint pos = PU32(pc.POS).v[t];
+
+    const float v = PF32(base).v[i];
+    const float ss = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    if (i == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += red[s];
+        s_inv = inversesqrt(tot / 128.0 + pc.eps);
+    }
+    barrier();
+
+    const float w = PF32(is_q ? pc.QNORM : pc.KNORM).v[i];
+    sh[i] = v * s_inv * w;
+    barrier();
+
+    const uint half_i = i & 63u;
+    const float freq = pow(pc.rope_theta, -float(2u * half_i) / 128.0);
+    const float angle = float(pos) * freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const float x1 = sh[half_i];
+    const float x2 = sh[half_i + 64u];
+    PF32(base).v[i] = (i < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
+}
+
+#elif OP == 3
+layout(local_size_x = 384) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV;       // [total_q][5120] f32
+    uint64_t PK, PV;    // [max_len][8][128] f16 (verified prefix KV)
+    uint64_t SK, SV;    // [total_span][8][128] f16 (in-flight span KV)
+    uint64_t LEAVES;    // [n_leaves] x 4 uint32: { q_off, k_len, span_off, span_len }
+    uint64_t PART;      // [total_q * 24 * nsplit * 130] f32
+    uint prefix_len, nsplit;
+    float scale;
+    uint pad0;
+} pc;
+
+#define KTILE 16u
+shared float s_k[KTILE][128];
+shared float s_v[KTILE][128];
+
+void main() {
+    const uint g = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint leaf = gl_WorkGroupID.z;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;             // 0..23
+    const uint q = sg / 3u;                    // 0..7
+    const uint h = sg - q * 3u;                // 0..2
+    const uint lane = gl_SubgroupInvocationID; // 0..15
+    const uint d0 = lane * 8u;
+
+    const uint q_off = PU32(pc.LEAVES).v[leaf * 4u + 0u];
+    const uint k_len = PU32(pc.LEAVES).v[leaf * 4u + 1u];
+    const uint span_off = PU32(pc.LEAVES).v[leaf * 4u + 2u];
+    const uint span_len = PU32(pc.LEAVES).v[leaf * 4u + 3u];
+    const bool q_active = q < k_len;
+
+    float qr[8];
+    if (q_active) {
+        const uint64_t qaddr = pc.QKV + (uint64_t(q_off + q) * 5120ul + uint64_t(3u * g + h) * 128ul + uint64_t(d0)) * 4ul;
+        const vec4 q0 = PF32x4(qaddr).v[0u];
+        const vec4 q1 = PF32x4(qaddr).v[1u];
+        qr[0] = q0.x; qr[1] = q0.y; qr[2] = q0.z; qr[3] = q0.w;
+        qr[4] = q1.x; qr[5] = q1.y; qr[6] = q1.z; qr[7] = q1.w;
+    } else {
+        [[unroll]] for (uint d = 0u; d < 8u; ++d) qr[d] = 0.0;
+    }
+
+    float m = -1e30;
+    float l = 0.0;
+    float o[8];
+    [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = 0.0;
+
+    // 1. Shared verified prefix KV [0, prefix_len) split across nsplit
+    const uint chunk = (pc.prefix_len + pc.nsplit - 1u) / pc.nsplit;
+    const uint beg = y * chunk;
+    const uint end = min(beg + chunk, pc.prefix_len);
+
+    for (uint base = beg; base < end; base += KTILE) {
+        const uint nt = min(KTILE, end - base);
+        if (tid < nt * 16u) {
+            const uint j = tid >> 4;
+            const uint c8 = tid & 15u;
+            const uint64_t row_off = uint64_t(((base + j) * 8u + g) * 128u + c8 * 8u) * 2ul;
+            const uvec4 kv = PU32x4(pc.PK + row_off).v[0];
+            const uvec4 vv = PU32x4(pc.PV + row_off).v[0];
+            const vec2 k0 = unpackHalf2x16(kv.x), k1 = unpackHalf2x16(kv.y), k2 = unpackHalf2x16(kv.z), k3 = unpackHalf2x16(kv.w);
+            const vec2 v0 = unpackHalf2x16(vv.x), v1 = unpackHalf2x16(vv.y), v2 = unpackHalf2x16(vv.z), v3 = unpackHalf2x16(vv.w);
+            const uint sd0 = c8 * 8u;
+            s_k[j][sd0 + 0u] = k0.x; s_k[j][sd0 + 1u] = k0.y; s_k[j][sd0 + 2u] = k1.x; s_k[j][sd0 + 3u] = k1.y;
+            s_k[j][sd0 + 4u] = k2.x; s_k[j][sd0 + 5u] = k2.y; s_k[j][sd0 + 6u] = k3.x; s_k[j][sd0 + 7u] = k3.y;
+            s_v[j][sd0 + 0u] = v0.x; s_v[j][sd0 + 1u] = v0.y; s_v[j][sd0 + 2u] = v1.x; s_v[j][sd0 + 3u] = v1.y;
+            s_v[j][sd0 + 4u] = v2.x; s_v[j][sd0 + 5u] = v2.y; s_v[j][sd0 + 6u] = v3.x; s_v[j][sd0 + 7u] = v3.y;
+        }
+        barrier();
+        if (q_active) {
+            for (uint j = 0u; j < nt; ++j) {
+                float dot_p = 0.0;
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[j][d0 + d];
+                const float sc = subgroupAdd(dot_p) * pc.scale;
+                const float mn = max(m, sc);
+                const float alpha = exp(m - mn);
+                const float w = exp(sc - mn);
+                l = l * alpha + w;
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = o[d] * alpha + w * s_v[j][d0 + d];
+                m = mn;
+            }
+        }
+        barrier();
+    }
+
+    // 2. Last split also attends to this leaf's in-flight span KV and block KV
+    if (y == pc.nsplit - 1u) {
+        for (uint base = 0u; base < span_len; base += KTILE) {
+            const uint nt = min(KTILE, span_len - base);
+            if (tid < nt * 16u) {
+                const uint j = tid >> 4;
+                const uint c8 = tid & 15u;
+                const uint64_t row_off = uint64_t(((span_off + base + j) * 8u + g) * 128u + c8 * 8u) * 2ul;
+                const uvec4 kv = PU32x4(pc.SK + row_off).v[0];
+                const uvec4 vv = PU32x4(pc.SV + row_off).v[0];
+                const vec2 k0 = unpackHalf2x16(kv.x), k1 = unpackHalf2x16(kv.y), k2 = unpackHalf2x16(kv.z), k3 = unpackHalf2x16(kv.w);
+                const vec2 v0 = unpackHalf2x16(vv.x), v1 = unpackHalf2x16(vv.y), v2 = unpackHalf2x16(vv.z), v3 = unpackHalf2x16(vv.w);
+                const uint sd0 = c8 * 8u;
+                s_k[j][sd0 + 0u] = k0.x; s_k[j][sd0 + 1u] = k0.y; s_k[j][sd0 + 2u] = k1.x; s_k[j][sd0 + 3u] = k1.y;
+                s_k[j][sd0 + 4u] = k2.x; s_k[j][sd0 + 5u] = k2.y; s_k[j][sd0 + 6u] = k3.x; s_k[j][sd0 + 7u] = k3.y;
+                s_v[j][sd0 + 0u] = v0.x; s_v[j][sd0 + 1u] = v0.y; s_v[j][sd0 + 2u] = v1.x; s_v[j][sd0 + 3u] = v1.y;
+                s_v[j][sd0 + 4u] = v2.x; s_v[j][sd0 + 5u] = v2.y; s_v[j][sd0 + 6u] = v3.x; s_v[j][sd0 + 7u] = v3.y;
+            }
+            barrier();
+            if (q_active) {
+                for (uint j = 0u; j < nt; ++j) {
+                    float dot_p = 0.0;
+                    [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[j][d0 + d];
+                    const float sc = subgroupAdd(dot_p) * pc.scale;
+                    const float mn = max(m, sc);
+                    const float alpha = exp(m - mn);
+                    const float w = exp(sc - mn);
+                    l = l * alpha + w;
+                    [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = o[d] * alpha + w * s_v[j][d0 + d];
+                    m = mn;
+                }
+            }
+            barrier();
+        }
+
+        // Leaf's own block KV (k_len <= 8)
+        if (tid < k_len * 16u) {
+            const uint j = tid >> 4;
+            const uint c8 = tid & 15u;
+            const uint64_t kaddr = pc.QKV + (uint64_t(q_off + j) * 5120ul + 3072ul + uint64_t(g) * 128ul + uint64_t(c8 * 8u)) * 4ul;
+            const uint64_t vaddr = pc.QKV + (uint64_t(q_off + j) * 5120ul + 4096ul + uint64_t(g) * 128ul + uint64_t(c8 * 8u)) * 4ul;
+            const vec4 k0 = PF32x4(kaddr).v[0u];
+            const vec4 k1 = PF32x4(kaddr).v[1u];
+            const vec4 v0 = PF32x4(vaddr).v[0u];
+            const vec4 v1 = PF32x4(vaddr).v[1u];
+            const uint sd0 = c8 * 8u;
+            s_k[j][sd0 + 0u] = k0.x; s_k[j][sd0 + 1u] = k0.y; s_k[j][sd0 + 2u] = k0.z; s_k[j][sd0 + 3u] = k0.w;
+            s_k[j][sd0 + 4u] = k1.x; s_k[j][sd0 + 5u] = k1.y; s_k[j][sd0 + 6u] = k1.z; s_k[j][sd0 + 7u] = k1.w;
+            s_v[j][sd0 + 0u] = v0.x; s_v[j][sd0 + 1u] = v0.y; s_v[j][sd0 + 2u] = v0.z; s_v[j][sd0 + 3u] = v0.w;
+            s_v[j][sd0 + 4u] = v1.x; s_v[j][sd0 + 5u] = v1.y; s_v[j][sd0 + 6u] = v1.z; s_v[j][sd0 + 7u] = v1.w;
+        }
+        barrier();
+        if (q_active) {
+            for (uint bj = 0u; bj < k_len; ++bj) {
+                float dot_p = 0.0;
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[bj][d0 + d];
+                const float sc = subgroupAdd(dot_p) * pc.scale;
+                const float mn = max(m, sc);
+                const float alpha = exp(m - mn);
+                const float w = exp(sc - mn);
+                l = l * alpha + w;
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) o[d] = o[d] * alpha + w * s_v[bj][d0 + d];
+                m = mn;
+            }
+        }
+    }
+
+    if (q_active) {
+        const uint64_t paddr = pc.PART + (uint64_t((q_off + q) * 24u + 3u * g + h) * uint64_t(pc.nsplit) + uint64_t(y)) * 130ul * 4ul;
+        if (lane == 0u) {
+            PF32(paddr).v[0u] = m;
+            PF32(paddr).v[1u] = l;
+        }
+        [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+            PF32(paddr).v[2u + d0 + d] = o[d];
+        }
+    }
+}
+#endif

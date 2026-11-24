@@ -18,17 +18,10 @@ layout(push_constant) uniform PC {
 shared uint s_ent[NT];
 #define XQ(t, g) PU32x4(pc.ACT).v[s_ent[t] * (pc.astride >> 4) + (g)]
 #define XM(t, g) PF32x2(pc.ACT).v[s_ent[t] * (pc.astride >> 3) + (pc.K >> 3) + (g)]
-#ifdef TYPE_IQ1_S
-#define IQ1S_SLM_GRID
-#endif
 #include "quantq.glsl"
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-#ifdef IQ1S_SLM_GRID
-    for (uint i = tid; i < 1024u; i += gl_WorkGroupSize.x) s_iq1s[i] = PU32(pc.Wg).v[i];
-    barrier();
-#endif
     const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
     const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;
     const uint lane = tid % LPR;

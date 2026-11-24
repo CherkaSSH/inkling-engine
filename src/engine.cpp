@@ -313,8 +313,8 @@ void engine::dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uin
     }
 }
 
-void engine::dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier) {
-    vk.barrier_full(cb);   // the indirect arguments were written by an earlier dispatch
+void engine::dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier, bool pre_barrier) {
+    if (pre_barrier) vk.barrier_full(cb);   // the indirect arguments were written by an earlier dispatch
     vk.dispatch_indirect(cb, p, push, act.buf, ind_off);
     if (profile) {
         ts_names.push_back(p.name);
@@ -562,7 +562,7 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         const uint32_t n_dn_blk = (wd.M + rows - 1) / rows;
         route_push r{b_ids, b_cnt, b_off, b_list, b_tiles, b_ind,
                      (uint32_t) ntok * hp.n_expert_used, (uint32_t) hp.n_expert, n_ff / 32, n_dn_blk};
-        dispatch(pipe("moe_route", 256, 32), &r, 1);
+        dispatch(pipe("moe_route", 256, 32), &r, 1, 1, 1, false);
     }
 
     const bool do_prefetch = (ntok == 1 && prefetch_k > 0 && next_ip >= 0 && M.layers[next_ip].gate_up.streamed);
@@ -776,7 +776,7 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         d.CNT = b_cnt; d.OFF = b_off; d.LIST = b_list; d.TILES = b_tiles;
         d.es_q = wd.es_q; d.es_s = wd.es_s; d.es_h = wd.es_h; d.ESC = wd.exp_scale; d.SLOT = slot_dn;
         d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = wd.K;
-        dispatch_indirect(pipe(std::string("moe_down_xmx_") + moe_tname(wd), 512, 16), &d, o_ind + 12);
+        dispatch_indirect(pipe(std::string("moe_down_xmx_") + moe_tname(wd), 512, 16), &d, o_ind + 12, true, false);
         conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
     } else {             // small batch (2..16): DP4A grouped by expert via indirect active-expert dispatch
         gumm_push p{};
@@ -794,7 +794,7 @@ uint64_t engine::layer(int slot, int ip, uint64_t in, uint64_t out, std::vector<
         d.K = wd.K; d.M = wd.M; d.blk_row = wd.blk_row; d.astride = blob(wd.K);
         const auto & dp = pipe(std::string("moe_down_mm_") + moe_tname(wd) + "_l" + std::to_string(lpr_d) + "_r" + std::to_string(R_ROWS),
                                MV_WG, 16);
-        dispatch_indirect(dp, &d, o_ind + 12);
+        dispatch_indirect(dp, &d, o_ind + 12, true, false);
         conv_res(b_mo, hp.n_expert_used, b_wts, b_F, ring[slot], L.ffn_post_conv, 4352, out);
     }
     return out;

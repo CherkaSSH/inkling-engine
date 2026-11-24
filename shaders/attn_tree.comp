@@ -1,0 +1,199 @@
+#version 460
+// Split-K tree attention for one kv head (3 query heads) over prefix [lo, prefix_len) + tree path [prefix_len, pos].
+// Exact same arithmetic and partial layout as attn.comp; feeds directly into attn_combine_{f16,tq4,tq3}.
+// grid: x = kv head (0..7), y = split (0..nsplit-1), z = row (0..ntok-1).
+//
+// RowMeta stride = 80 uint32s:
+//   [0]=slot, [1]=pos, [2]=plane, [3]=hist_tree_mask, [4..6]=hist_idx[0..2], [7]=path_len, [8..71]=path_slots[]
+// PlaneDesc stride = 8 uint64s (64 B):
+//   [0]=pk, [1]=pv, [2]=pconv, [3]=tk, [4]=tv, [5]=tconv, [6]=cells, [7]=tree_cells
+#include "common.glsl"
+#include "attn_layout.glsl"
+#include "turboquant.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t Q, R, QKV, PLANES, META, RELB, PART;
+    uint prefix_len, ntok, window, extent;
+    uint nsplit, pad0;
+    float scale, pad1;
+} pc;
+
+#define META_STRIDE 80u
+
+shared float sq[3][HD];
+shared float sr[3][N_REL];
+shared float ssink[3];
+shared float sp[3][128];
+shared float sred[3][16];
+shared uint s_path[64];
+#ifdef KV_TQ
+shared float s_cb[TQ_LEVELS];
+shared float s_vs[128];
+#endif
+
+void main() {
+    const uint g = gl_WorkGroupID.x, y = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint mb = t * META_STRIDE;
+    const uint p = PU32(pc.META).v[mb + 1u];
+    const uint plane = PU32(pc.META).v[mb + 2u];
+    const uint path_len = PU32(pc.META).v[mb + 7u];
+    if (tid < path_len && tid < 64u) s_path[tid] = PU32(pc.META).v[mb + 8u + tid];
+
+    const uint64_t pd = pc.PLANES + uint64_t(plane) * 64ul;
+    const uint64_t pk = PU64(pd).v[0];
+    const uint64_t pv = PU64(pd).v[1];
+    const uint64_t tk = PU64(pd).v[3];
+    const uint64_t tv = PU64(pd).v[4];
+    const uint cells = uint(PU64(pd).v[6]);
+    const uint tcells = uint(PU64(pd).v[7]);
+
+    const uint lo = (pc.window != 0u && p + 1u > pc.window) ? p + 1u - pc.window : 0u;
+    const uint n = p - lo + 1u;
+    const uint chunk = (n + pc.nsplit - 1u) / pc.nsplit;
+    const uint beg = lo + y * chunk;
+    const uint end = min(beg + chunk, p + 1u);
+
+    const uint64_t q_row = pc.Q + uint64_t(t) * 3072ul * 4ul;
+    const uint64_t r_row = pc.R + uint64_t(t) * 384ul * 4ul;
+    const uint64_t qkv_row = pc.QKV + uint64_t(t) * uint64_t(QKV_STRIDE) * 4ul;
+    [[unroll]] for (uint h = 0; h < 3u; ++h) sq[h][tid] = PF32(q_row).v[(3u * g + h) * HD + tid];
+    if (tid < 48u) sr[tid / 16u][tid % 16u] = PF32(r_row).v[(3u * g + tid / 16u) * N_REL + tid % 16u];
+    if (tid < 3u) ssink[tid] = PF32(qkv_row).v[OFF_S + 3u * g + tid];
+#ifdef KV_TQ
+    if (tid < TQ_LEVELS) s_cb[tid] = TQ_CB[tid];
+    const uint64_t pks_plane = pk + uint64_t(cells) * N_KV * TQ_ROW_BYTES;
+    const uint64_t pvs_plane = pv + uint64_t(cells) * N_KV * TQ_ROW_BYTES;
+    const uint64_t tks_plane = tk + uint64_t(tcells) * N_KV * TQ_ROW_BYTES;
+    const uint64_t tvs_plane = tv + uint64_t(tcells) * N_KV * TQ_ROW_BYTES;
+#endif
+    barrier();
+
+    float m[3] = float[3](-1e30, -1e30, -1e30);
+    float l[3] = float[3](0.0, 0.0, 0.0);
+    float o[3] = float[3](0.0, 0.0, 0.0);
+
+    for (uint base = beg; base < end; base += 128u) {
+        const uint pos = base + tid;
+        const bool valid = pos < end;
+        float s[3] = float[3](-1e30, -1e30, -1e30);
+        if (valid) {
+            const bool in_tree = pos >= pc.prefix_len;
+            const uint cell = in_tree ? s_path[pos - pc.prefix_len] : (pos % cells);
+            const uint64_t kbase = in_tree ? tk : pk;
+            float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+#ifdef KV_TQ
+            const uint row = cell * N_KV + g;
+#if KV_TQ == 4
+            const uint64_t ka = kbase + uint64_t(row) * 64ul;
+            [[unroll]] for (uint w4 = 0; w4 < 4u; ++w4) {
+                const uvec4 q4 = PU32x4(ka).v[w4];
+                [[unroll]] for (uint wi = 0; wi < 4u; ++wi) {
+                    const uint word = q4[wi];
+                    [[unroll]] for (uint nb = 0; nb < 8u; ++nb) {
+                        const float c = s_cb[(word >> (4u * nb)) & 15u];
+                        const uint j = 32u * w4 + 8u * wi + nb;
+                        d0 += c * sq[0][j]; d1 += c * sq[1][j]; d2 += c * sq[2][j];
+                    }
+                }
+            }
+#else
+            const uint64_t ka = kbase + uint64_t(row) * 48ul;
+            const uvec4 p0 = PU32x4(ka).v[0u];
+            const uvec4 p1 = PU32x4(ka).v[1u];
+            const uvec4 p2 = PU32x4(ka).v[2u];
+            [[unroll]] for (uint wi = 0; wi < 4u; ++wi) {
+                for (uint bit = 0; bit < 32u; ++bit) {
+                    const uint code = ((p0[wi] >> bit) & 1u) | (((p1[wi] >> bit) & 1u) << 1) | (((p2[wi] >> bit) & 1u) << 2);
+                    const float c = s_cb[code];
+                    const uint j = 32u * wi + bit;
+                    d0 += c * sq[0][j]; d1 += c * sq[1][j]; d2 += c * sq[2][j];
+                }
+            }
+#endif
+            const float ks = PF32(in_tree ? tks_plane : pks_plane).v[row];
+            d0 *= ks; d1 *= ks; d2 *= ks;
+            s_vs[tid] = PF32(in_tree ? tvs_plane : pvs_plane).v[row];
+#else
+            const uint64_t ka = kbase + uint64_t(cell * N_KV + g) * uint64_t(HD) * 2ul;
+            [[unroll]] for (uint k = 0; k < HD / 8u; ++k) {
+                const uvec4 kv = PU32x4(ka).v[k];
+                const vec2 a = unpackHalf2x16(kv.x), b = unpackHalf2x16(kv.y), c = unpackHalf2x16(kv.z), e = unpackHalf2x16(kv.w);
+                const uint j = 8u * k;
+                d0 += a.x * sq[0][j] + a.y * sq[0][j + 1u] + b.x * sq[0][j + 2u] + b.y * sq[0][j + 3u] + c.x * sq[0][j + 4u] + c.y * sq[0][j + 5u] + e.x * sq[0][j + 6u] + e.y * sq[0][j + 7u];
+                d1 += a.x * sq[1][j] + a.y * sq[1][j + 1u] + b.x * sq[1][j + 2u] + b.y * sq[1][j + 3u] + c.x * sq[1][j + 4u] + c.y * sq[1][j + 5u] + e.x * sq[1][j + 6u] + e.y * sq[1][j + 7u];
+                d2 += a.x * sq[2][j] + a.y * sq[2][j + 1u] + b.x * sq[2][j + 2u] + b.y * sq[2][j + 3u] + c.x * sq[2][j + 4u] + c.y * sq[2][j + 5u] + e.x * sq[2][j + 6u] + e.y * sq[2][j + 7u];
+            }
+#endif
+            const uint dist = p - pos;
+            float b0 = 0.0, b1 = 0.0, b2 = 0.0;
+            if (dist < pc.extent) {
+                [[unroll]] for (uint r4 = 0; r4 < 4u; ++r4) {
+                    const vec4 rb = PF32x4(pc.RELB).v[dist * 4u + r4];
+                    const uint r = 4u * r4;
+                    b0 += dot(rb, vec4(sr[0][r], sr[0][r + 1u], sr[0][r + 2u], sr[0][r + 3u]));
+                    b1 += dot(rb, vec4(sr[1][r], sr[1][r + 1u], sr[1][r + 2u], sr[1][r + 3u]));
+                    b2 += dot(rb, vec4(sr[2][r], sr[2][r + 1u], sr[2][r + 2u], sr[2][r + 3u]));
+                }
+            }
+            s[0] = d0 * pc.scale + b0 - ssink[0];
+            s[1] = d1 * pc.scale + b1 - ssink[1];
+            s[2] = d2 * pc.scale + b2 - ssink[2];
+        }
+        [[unroll]] for (uint h = 0; h < 3u; ++h) {
+            const float mx = subgroupMax(s[h]);
+            if (gl_SubgroupInvocationID == 0u) sred[h][gl_SubgroupID] = mx;
+        }
+        barrier();
+        float mnew[3];
+        [[unroll]] for (uint h = 0; h < 3u; ++h) {
+            float mx = m[h];
+            for (uint i = 0; i < gl_NumSubgroups; ++i) mx = max(mx, sred[h][i]);
+            mnew[h] = mx;
+            sp[h][tid] = valid ? exp(s[h] - mx) : 0.0;
+        }
+        barrier();
+        const uint cnt = min(128u, end - base);
+        [[unroll]] for (uint h = 0; h < 3u; ++h) {
+            const float f = exp(m[h] - mnew[h]);
+            o[h] *= f;
+            l[h] *= f;
+            m[h] = mnew[h];
+        }
+        for (uint j = 0; j < cnt; ++j) {
+            const uint kpos = base + j;
+            const bool in_tree = kpos >= pc.prefix_len;
+            const uint cell = in_tree ? s_path[kpos - pc.prefix_len] : (kpos % cells);
+            const uint64_t vbase = in_tree ? tv : pv;
+#ifdef KV_TQ
+            const uint row = cell * N_KV + g;
+#if KV_TQ == 4
+            const uint code = (PU32(vbase + uint64_t(row) * 64ul).v[tid / 8u] >> (4u * (tid & 7u))) & 15u;
+#else
+            const uint64_t va = vbase + uint64_t(row) * 48ul;
+            const uint wi = tid >> 5, bit = tid & 31u;
+            const uint code = ((PU32(va).v[wi] >> bit) & 1u) | (((PU32(va).v[wi + 4u] >> bit) & 1u) << 1) |
+                              (((PU32(va).v[wi + 8u] >> bit) & 1u) << 2);
+#endif
+            const float v = s_cb[code] * s_vs[j];
+#else
+            const float v = float(PF16(vbase + uint64_t(cell * N_KV + g) * uint64_t(HD) * 2ul).v[tid]);
+#endif
+            o[0] += sp[0][j] * v;
+            o[1] += sp[1][j] * v;
+            o[2] += sp[2][j] * v;
+            l[0] += sp[0][j];
+            l[1] += sp[1][j];
+            l[2] += sp[2][j];
+        }
+        barrier();
+    }
+    [[unroll]] for (uint h = 0; h < 3u; ++h) {
+        const uint base = ((t * N_HEAD + 3u * g + h) * pc.nsplit + y) * 130u;
+        if (tid == 0u) { PF32(pc.PART).v[base] = m[h]; PF32(pc.PART).v[base + 1u] = l[h]; }
+        PF32(pc.PART).v[base + 2u + tid] = o[h];
+    }
+}

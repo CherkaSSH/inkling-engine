@@ -38,9 +38,9 @@ struct rowp { uint64_t q, s, h; };
 #define BS 2u
 #define BH 0u
 #elif defined(TYPE_IQ1_S)
-#define BQ 32u
+#define BQ 64u
 #define BS 2u
-#define BH 16u
+#define BH 4u
 #elif defined(TYPE_NVFP4)
 #define BQ 36u     // native 36 B block_nvfp4: d[4] UE4M3 scales + qs[32] nibbles (64 elements)
 #define BS 0u

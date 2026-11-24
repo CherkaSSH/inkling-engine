@@ -255,7 +255,7 @@ static void mat_plane_sizes(uint32_t type, uint32_t K, uint32_t M, uint32_t & bl
             case T_Q8_0: bq = 32; bs = 2; break;
             case T_Q5_0: bq = 16; bs = 2; bh = 4; break;
             case T_Q2_0: bq = 16; bs = 2; break;
-            case T_IQ1_S: bq = 32; bs = 2; bh = 16; break;
+            case T_IQ1_S: bq = 64; bs = 2; bh = 4; break;
             case T_NVFP4: bq = 36; break;
             default: die("%s: weight type %s not supported", name, qi.name);
         }
@@ -298,7 +298,7 @@ static void repack_rows(const gguf_tensor & t, int64_t e, int64_t r0, int64_t r1
                         memcpy(dst_q + g * 16 + wi * 4, &dst_w, 4);
                     }
                 } break;
-                case T_IQ1_S: memcpy(dst_s + g * 2, blk, 2); memcpy(dst_q + g * 32, blk + 2, 32); memcpy(dst_h + g * 16, blk + 34, 16); break;
+                case T_IQ1_S: repack_iq1s_block(blk, dst_q + g * 64, dst_s + g * 2, dst_h + g * 4); break;
             }
         }
     }
@@ -372,7 +372,7 @@ static void repack_one_expert(const gguf_tensor & t, const uint8_t * exp_src, ui
                         memcpy(dst_q + g * 16 + wi * 4, &dst_w, 4);
                     }
                 } break;
-                case T_IQ1_S: memcpy(dst_s + g * 2, blk, 2); memcpy(dst_q + g * 32, blk + 2, 32); memcpy(dst_h + g * 16, blk + 34, 16); break;
+                case T_IQ1_S: repack_iq1s_block(blk, dst_q + g * 64, dst_s + g * 2, dst_h + g * 4); break;
             }
         }
     }
@@ -968,9 +968,9 @@ model::model(const std::string & path, vk_context & vk_, bool verbose, const mod
         die("model dimensions differ from the Inkling 2 Mini shapes the kernels are specialised for");
     }
 
-    // tables: pack IQ1_S grid (2048 x 8 trits in {-1,0,1}) to 2 bits/trit = 4 KB so workgroups can stage it in SLM
+    // tables: [0..4096) packed 2-bit/trit for XMX SLM; [4096..20480) raw 2048 x uvec2 signed bytes for L1-cached DP4A
     {
-        auto a = gpu_alloc(2048 * 2);
+        auto a = gpu_alloc(4096 + sizeof(k_iq1s_grid));
         uint16_t * dst = (uint16_t *) a.host;
         for (int i = 0; i < 2048; ++i) {
             const uint64_t g = k_iq1s_grid[i];
@@ -981,6 +981,7 @@ model::model(const std::string & path, vk_context & vk_, bool verbose, const mod
             }
             dst[i] = p;
         }
+        memcpy(a.host + 4096, k_iq1s_grid, sizeof(k_iq1s_grid));
         iq1s_grid = a.addr;
     }
 

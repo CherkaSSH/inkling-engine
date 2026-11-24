@@ -53,6 +53,7 @@ public:
     struct { double embed = 0, record = 0, gpu = 0, gpu_exec = 0, gpu_sync = 0, stream = 0; int calls = 0, syncs = 0; } timing;   // host-side seconds per phase
 
 private:
+    friend class twodsd_runner;
     model & M;
     vk_context & vk;
     const hparams & hp;
@@ -90,7 +91,7 @@ private:
     void begin_cb();
     void flush_cb();
     void dispatch(const vk_pipeline & p, const void * push, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool barrier = true);
-    void dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier = true);
+    void dispatch_indirect(const vk_pipeline & p, const void * push, VkDeviceSize ind_off, bool barrier = true, bool pre_barrier = true);
 
     void mix(const std::vector<uint64_t> & states, uint64_t query, int nq, uint64_t out, const uint64_t * nw,
              uint64_t inv = 0, uint64_t outq = 0, bool barrier = true);

@@ -1,0 +1,59 @@
+#version 460
+// Tree-aware short-conv + optional residual epilogue (for both wo [n_used=1, WTS=0] and MoE down [n_used=8, WTS=b_wts]).
+//   PHASE == 0: compute raw_sum(t, c) and store into TCONV[plane, slot, chan_off + c].
+//               grid: ((M + 255) / 256, ntok)
+//   PHASE == 1: read 3 history taps from TCONV/PCONV + current from TCONV, apply static short conv + optional RES -> Y.
+//               grid: ((M + 255) / 256, ntok)
+#include "common.glsl"
+#include "attn_layout.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t MO, Y, RES, PLANES, META, CW, WTS;
+    uint M, n_used, ntok, ring;
+    uint chan_off, pad0, pad1, pad2;
+} pc;
+
+#define META_STRIDE 80u
+
+void main() {
+    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (c >= pc.M || t >= pc.ntok) return;
+
+    const uint mb = t * META_STRIDE;
+    const uint slot = PU32(pc.META).v[mb + 0u];
+    const uint plane = PU32(pc.META).v[mb + 2u];
+    const uint64_t pd = pc.PLANES + uint64_t(plane) * 64ul;
+    const uint64_t tconv = PU64(pd).v[5];
+    const uint ch = pc.chan_off + c;
+
+#if PHASE == 0
+    float s = 0.0;
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        const uint ent = t * pc.n_used + k;
+        s += (pc.WTS != 0ul ? PF32(pc.WTS).v[ent] : 1.0) * PF32(pc.MO + uint64_t(ent) * uint64_t(pc.M) * 4ul).v[c];
+    }
+    PF32(tconv + uint64_t(slot) * uint64_t(CONV_CH) * 4ul).v[ch] = s;
+#else
+    const uint hmask = PU32(pc.META).v[mb + 3u];
+    const uint64_t pconv = PU64(pd).v[2];
+    float x[4];
+    [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+        const uint hidx = PU32(pc.META).v[mb + 4u + k];
+        if ((hmask & (1u << k)) != 0u) {
+            x[k] = PF32(tconv + uint64_t(hidx) * uint64_t(CONV_CH) * 4ul).v[ch];
+        } else if (hidx != 0xFFFFFFFFu) {
+            x[k] = PF32(pconv + uint64_t(hidx % pc.ring) * uint64_t(CONV_CH) * 4ul).v[ch];
+        } else {
+            x[k] = 0.0;
+        }
+    }
+    x[3] = PF32(tconv + uint64_t(slot) * uint64_t(CONV_CH) * 4ul).v[ch];
+    const vec4 cw = PF32x4(pc.CW).v[c];
+    const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
+    const uint64_t row_off = uint64_t(t) * uint64_t(pc.M) * 4ul;
+    PF32(pc.Y + row_off).v[c] = (pc.RES != 0ul ? PF32(pc.RES + row_off).v[c] : 0.0) + v;
+#endif
+}

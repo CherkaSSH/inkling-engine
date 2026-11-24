@@ -10,9 +10,6 @@
 #include "quant.glsl"
 #define XQ(t, g) uvec4(0u)
 #define XM(t, g) vec2(0.0)
-#ifdef TYPE_IQ1_S
-#define IQ1S_SLM_GRID
-#endif
 #include "quantq.glsl"
 
 #define NTH 512u
@@ -50,10 +47,6 @@ void main() {
     const uint off = PU32(pc.OFF).v[e];
 
     if (tid < nt) s_ent[tid] = PU32(pc.LIST).v[off + j0 + tid];
-#ifdef IQ1S_SLM_GRID
-    s_iq1s[tid] = PU32(pc.Wg).v[tid];
-    s_iq1s[tid + NTH] = PU32(pc.Wg).v[tid + NTH];
-#endif
     barrier();
 
     const uint r0 = blk * 32u;
@@ -78,37 +71,27 @@ void main() {
         const uint u0 = k0 / UNIT;
 #ifdef TYPE_IQ1_S
         {
-            // BM=64 x (BK/16=8) = 512 == NTH: direct 2-bit trit -> f16 selection (3 values per unit)
+            // BM=64 x (BK/16=8) = 512 == NTH: direct 2-bit swizzled trit -> f16 selection (zero LUT!)
             const uint i = tid >> 3, u = u0 + (tid & 7u);
             const uint wrow = i < 32u ? (r0 + i) : (r0 + (i - 32u) + pc.n_ff);
             const rowp P = row_base(Wq, Ws, Wh, wrow, pc.blk_row);
-            const uint b = u >> 4, ib = (u & 15u) >> 1, hf = u & 1u;
+            const uint b = u >> 4, ib = (u & 15u) >> 1;
+            const uint q = PU32(P.q).v[u];
             const float d = float(PF16(P.s).v[b]);
-            const uint qh = uint(PU16(P.h).v[b * 8u + ib]);
-            const uint qs = uint(PU16(P.q).v[u]);
-            const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
-            const float m = dl * ((qh & 0x8000u) != 0u ? -0.125 : 0.125);
+            const uint hb = (PU32(P.h).v[b] >> (4u * ib)) & 15u;
+            const float dl = d * float(2u * (hb & 7u) + 1u);
+            const float m = dl * ((hb & 8u) != 0u ? -0.125 : 0.125);
             const uint h01 = packHalf2x16(vec2(m - dl, m));
             const uint h0 = h01 & 0xFFFFu, h1 = h01 >> 16;
             const uint h2 = packHalf2x16(vec2(m + dl, 0.0)) & 0xFFFFu;
             const uint h0s = h0 << 16, h1s = h1 << 16, h2s = h2 << 16;
-            const uint l0 = 2u * hf;
             const uint base = i * STR_A + ((tid & 7u) << 3);
-            {
-                const uint idx0 = (qs & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
-                const uint p0 = (s_iq1s[idx0 >> 1] >> ((idx0 & 1u) << 4)) & 0xFFFFu;
-                [[unroll]] for (uint k = 0; k < 4u; ++k) {
-                    const uint c0 = (p0 >> (4u * k)) & 3u, c1 = (p0 >> (4u * k + 2u)) & 3u;
-                    s_a[base + k] = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
-                }
-            }
-            {
-                const uint idx1 = (qs >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8);
-                const uint p1 = (s_iq1s[idx1 >> 1] >> ((idx1 & 1u) << 4)) & 0xFFFFu;
-                [[unroll]] for (uint k = 0; k < 4u; ++k) {
-                    const uint c0 = (p1 >> (4u * k)) & 3u, c1 = (p1 >> (4u * k + 2u)) & 3u;
-                    s_a[base + 4u + k] = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
-                }
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                const uint sh = 2u * j;
+                const uint c0 = (q >> sh) & 3u, c1 = (q >> (sh + 8u)) & 3u;
+                const uint c2 = (q >> (sh + 16u)) & 3u, c3 = (q >> (sh + 24u)) & 3u;
+                s_a[base + 2u * j]      = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
+                s_a[base + 2u * j + 1u] = (c2 == 1u ? h1 : (c2 == 0u ? h0 : h2)) | (c3 == 1u ? h1s : (c3 == 0u ? h0s : h2s));
             }
         }
 #else

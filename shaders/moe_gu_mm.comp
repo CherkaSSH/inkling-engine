@@ -22,9 +22,6 @@ shared uint s_ent[NT];
 shared uint s_tok[NT];
 #define XQ(t, g) PU32x4(pc.X).v[s_tok[t] * (pc.xstride >> 4) + (g)]
 #define XM(t, g) PF32x2(pc.X).v[s_tok[t] * (pc.xstride >> 3) + (pc.K >> 3) + (g)]
-#ifdef TYPE_IQ1_S
-#define IQ1S_SLM_GRID
-#endif
 #include "quantq.glsl"
 
 shared float s_act[NT][32];
@@ -32,10 +29,6 @@ shared float s_d[NT];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-#ifdef IQ1S_SLM_GRID
-    for (uint i = tid; i < 1024u; i += gl_WorkGroupSize.x) s_iq1s[i] = PU32(pc.Wg).v[i];
-    barrier();
-#endif
     const uint grp = tid / LPR, lane = tid % LPR;
     const uint blk = gl_WorkGroupID.x;
     const uint e = PU32(pc.TILES).v[gl_WorkGroupID.y] >> 16;

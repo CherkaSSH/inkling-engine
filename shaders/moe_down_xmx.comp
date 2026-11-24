@@ -10,9 +10,6 @@
 #include "quant.glsl"
 #define XQ(t, g) uvec4(0u)
 #define XM(t, g) vec2(0.0)
-#ifdef TYPE_IQ1_S
-#define IQ1S_SLM_GRID
-#endif
 #include "quantq.glsl"
 
 #define NTH 512u
@@ -48,10 +45,6 @@ void main() {
     const uint off = PU32(pc.OFF).v[e];
 
     if (tid < nt) s_ent[tid] = PU32(pc.LIST).v[off + j0 + tid];
-#ifdef IQ1S_SLM_GRID
-    s_iq1s[tid] = PU32(pc.Wg).v[tid];
-    s_iq1s[tid + NTH] = PU32(pc.Wg).v[tid + NTH];
-#endif
     barrier();
 
     uint64_t Wq, Ws, Wh;

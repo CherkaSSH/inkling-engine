@@ -1,0 +1,172 @@
+#version 460
+// Tree-aware post-projection attention prep for ntok tree nodes (possibly across mixed planes & positions).
+//   PHASE == 0: store raw K and V inputs into TCONV[plane, slot] so siblings/children in the same call see each other.
+//               grid: (16, ntok) — x: 0..7 K heads, 8..15 V heads; local_size = 128.
+//   PHASE == 1: read 3 history taps from TCONV/PCONV via META[t], apply static/dynamic short conv, L2-clip K /
+//               RMS-norm V, store into TK[plane, slot] / TV[plane, slot]; also Q clip+tau -> QOUT, R clip+tau -> ROUT.
+//               grid: (41, ntok) — 0..7 K, 8..15 V, 16..39 Q, 40 R; local_size = 128.
+//
+// RowMeta stride = 80 uint32s:
+//   [0]=slot, [1]=pos, [2]=plane, [3]=hist_tree_mask, [4..6]=hist_idx[0..2], [7]=path_len, [8..71]=path_slots[]
+// PlaneDesc stride = 8 uint64s (64 B):
+//   [0]=pk, [1]=pv, [2]=pconv, [3]=tk, [4]=tv, [5]=tconv, [6]=cells, [7]=tree_cells
+#include "common.glsl"
+#include "attn_layout.glsl"
+#include "turboquant.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint64_t QKV, PLANES, META;
+    uint64_t KCONV, VCONV, QCLIP, RCLIP;
+    uint64_t QOUT, ROUT;
+    uint ntok, ring, full, pad0;
+    float alpha, inv_floor, qk_clip, rel_clip;
+} pc;
+
+#define META_STRIDE 80u
+
+#if PHASE == 0
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint i = gl_LocalInvocationID.x;
+    if (t >= pc.ntok) return;
+
+    const bool isv = wg >= 8u;
+    const uint h = wg & 7u;
+    const uint c = h * HD + i;
+    const uint off = isv ? OFF_V : OFF_K;
+    const uint ch = (isv ? 1024u : 0u) + c;
+
+    const uint mb = t * META_STRIDE;
+    const uint slot = PU32(pc.META).v[mb + 0u];
+    const uint plane = PU32(pc.META).v[mb + 2u];
+    const uint64_t tconv = PU64(pc.PLANES + uint64_t(plane) * 64ul).v[5];
+
+    PF32(tconv + uint64_t(slot) * uint64_t(CONV_CH) * 4ul).v[ch] =
+        PF32(pc.QKV + uint64_t(t) * uint64_t(QKV_STRIDE) * 4ul).v[off + c];
+}
+#else
+shared float red[16];
+
+float head_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) s += red[i];
+    barrier();
+    return s;
+}
+
+float tau_of(uint pos) {
+    return 1.0 + pc.alpha * log(max(1.0, float(pos + 1u) * pc.inv_floor));
+}
+
+void kv_store(uint64_t base, uint tcells, uint row, uint i, float x) {
+#ifdef KV_TQ
+    const float u = rht_forward(x, i);
+    const float sigma = sqrt(head_sum(u * u) / float(HD));
+    const uint code = tq_code(sigma > 0.0 ? u / sigma : 0.0);
+    const float c = TQ_CB[code];
+    const float uc = head_sum(u * c), cc = head_sum(c * c);
+#if KV_TQ == 4
+    const uint word = subgroupClusteredOr(code << (4u * (i & 7u)), 8u);
+    if ((i & 7u) == 0u) PU32(base + uint64_t(row) * 64ul).v[i / 8u] = word;
+#else
+    [[unroll]] for (uint b = 0; b < 3u; ++b) {
+        const uvec4 plane = subgroupBallot(((code >> b) & 1u) != 0u);
+        if (gl_SubgroupInvocationID == 0u) PU32(base + uint64_t(row) * 48ul).v[b * 4u + gl_SubgroupID] = plane.x;
+    }
+#endif
+    if (i == 0u) PF32(base + uint64_t(tcells) * N_KV * TQ_ROW_BYTES).v[row] = cc > 0.0 ? uc / cc : 0.0;
+#else
+    PF16(base + uint64_t(row) * uint64_t(HD) * 2ul).v[i] = float16_t(x);
+#endif
+}
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint i = gl_LocalInvocationID.x;
+    if (t >= pc.ntok) return;
+
+    const uint mb = t * META_STRIDE;
+    const uint slot = PU32(pc.META).v[mb + 0u];
+    const uint pos = PU32(pc.META).v[mb + 1u];
+    const uint64_t qkv_row = pc.QKV + uint64_t(t) * uint64_t(QKV_STRIDE) * 4ul;
+
+    if (wg < 16u) {
+        const bool isv = wg >= 8u;
+        const uint h = wg & 7u;
+        const uint c = h * HD + i;
+        const uint off = isv ? OFF_V : OFF_K;
+        const uint offp = isv ? OFF_VP : OFF_KP;
+        const uint ch = (isv ? 1024u : 0u) + c;
+        const vec4 cw = PF32x4(isv ? pc.VCONV : pc.KCONV).v[c];
+
+        const uint plane = PU32(pc.META).v[mb + 2u];
+        const uint hmask = PU32(pc.META).v[mb + 3u];
+        const uint64_t pd = pc.PLANES + uint64_t(plane) * 64ul;
+        const uint64_t pconv = PU64(pd).v[2];
+        const uint64_t tk = PU64(pd).v[3];
+        const uint64_t tv = PU64(pd).v[4];
+        const uint64_t tconv = PU64(pd).v[5];
+        const uint tcells = uint(PU64(pd).v[7]);
+
+        float xs[4];
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+            const uint hidx = PU32(pc.META).v[mb + 4u + k];
+            if ((hmask & (1u << k)) != 0u) {
+                xs[k] = PF32(tconv + uint64_t(hidx) * uint64_t(CONV_CH) * 4ul).v[ch];
+            } else if (hidx != 0xFFFFFFFFu) {
+                xs[k] = PF32(pconv + uint64_t(hidx % pc.ring) * uint64_t(CONV_CH) * 4ul).v[ch];
+            } else {
+                xs[k] = 0.0;
+            }
+        }
+        xs[3] = PF32(qkv_row).v[off + c];
+
+        float v = xs[3] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3];
+        float scale = 0.44721359549995793; // 1/sqrt(5)
+        if (pc.full != 0u) {
+            const vec4 dyn = PF32x4(qkv_row + uint64_t(offp) * 4ul).v[h];
+            v += dyn.x * xs[3] + dyn.y * xs[2] + dyn.z * xs[1] + dyn.w * xs[0];
+            scale = 1.0 / 3.0;
+        }
+        v *= scale;
+
+        if (!isv) {
+            const float nrm = sqrt(head_sum(v * v)) + 1e-6;
+            v *= clamp(pc.qk_clip / nrm, 0.0, 1.0);
+            kv_store(tk, tcells, slot * N_KV + h, i, v);
+        } else {
+            const float ms = head_sum(v * v) / float(HD);
+            v *= inversesqrt(ms + 1e-6);
+            kv_store(tv, tcells, slot * N_KV + h, i, v);
+        }
+    } else if (wg < 40u) {
+        const uint h = wg - 16u;
+        const float sc = PF32(pc.QCLIP).v[h * HD + i];
+        float v = PF32(qkv_row).v[OFF_Q + h * HD + i] * sc;
+        const float nrm = sqrt(head_sum(v * v)) + 1e-6;
+        v *= clamp(pc.qk_clip / nrm, 0.0, 1.0);
+        if (pc.full != 0u) v *= tau_of(pos);
+#ifdef KV_TQ
+        v = rht_forward(v, i);
+#endif
+        PF32(pc.QOUT + uint64_t(t) * 3072ul * 4ul).v[h * HD + i] = v;
+    } else {
+        const float tau = pc.full != 0u ? tau_of(pos) : 1.0;
+        const uint64_t rout_row = pc.ROUT + uint64_t(t) * 384ul * 4ul;
+        [[unroll]] for (uint j = 0; j < 3u; ++j) {
+            const uint chn = i + 128u * j;
+            float v = PF32(qkv_row).v[OFF_R + chn] * PF32(pc.RCLIP).v[chn];
+            const float nrm = sqrt(subgroupClusteredAdd(v * v, 16u)) + 1e-6;
+            v *= clamp(pc.rel_clip / nrm, 0.0, 1.0);
+            PF32(rout_row).v[chn] = v * tau;
+        }
+    }
+}
+#endif
