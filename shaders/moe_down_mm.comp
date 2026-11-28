@@ -59,7 +59,7 @@ void main() {
             if (lane == 0u && row0 < pc.M) {
                 const uint ent = s_ent[0];
                 [[unroll]] for (uint r = 0; r < R; ++r)
-                    if (row0 + r < pc.M) PF32(pc.MO).v[ent * pc.M + row0 + r] = acc0[r] * esc;
+                    if (row0 + r < pc.M) { precise const float mo = acc0[r] * esc; PF32(pc.MO).v[ent * pc.M + row0 + r] = mo; }
             }
         } else {
             float acc[NT][R];
@@ -85,7 +85,7 @@ void main() {
                 [[unroll]] for (uint j = 0; j < NT; ++j)
                     if (j < nt)
                         [[unroll]] for (uint r = 0; r < R; ++r)
-                            if (row0 + r < pc.M) PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = acc[j][r] * esc;
+                            if (row0 + r < pc.M) { precise const float mo = acc[j][r] * esc; PF32(pc.MO).v[s_ent[j] * pc.M + row0 + r] = mo; }
             }
         }
     }

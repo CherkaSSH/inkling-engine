@@ -1,0 +1,10 @@
+{
+  "name": "03-requant-attn-plain",
+  "ctx": 32000,
+  "mem_cap_gib": 24.0,
+  "args": ["--requant-attn"],
+  "bench_pp": [512, 2048],
+  "bench_tg": 32,
+  "server_panel": true,
+  "max_tokens": 96
+}

@@ -1,0 +1,23 @@
+[package]
+name = "inkling"
+version = "0.1.0"
+edition = "2024"
+description = "Vulkan compute inference engine for Inkling 2 Mini (inkling2_loop)"
+
+[dependencies]
+ash = "0.38"
+fancy-regex = "0.14"
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Keep panic = "unwind": server.rs isolates per-request panics via catch_unwind.
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -18,11 +18,15 @@ layout(push_constant) uniform PC {
 
 shared float s_hist[32][3];
 
+// `precise` pins the rounding order (product, then sum in slot order) so the single-token fused path
+// (moe_down_q.comp) produces bit-identical results.
 float raw_sum(uint t, uint c) {
     float s = 0.0;
     for (uint k = 0; k < pc.n_used; ++k) {
         const uint ent = t * pc.n_used + k;
-        s += (pc.WTS != 0ul ? PF32(pc.WTS).v[ent] : 1.0) * PF32(pc.MO).v[ent * pc.M + c];
+        precise const float p = (pc.WTS != 0ul ? PF32(pc.WTS).v[ent] : 1.0) * PF32(pc.MO).v[ent * pc.M + c];
+        precise const float a = s + p;
+        s = a;
     }
     return s;
 }
@@ -53,8 +57,9 @@ void main() {
         }
         for (uint t = t0; t < t1; ++t) {
             x[3] = raw_sum(t, c);
-            const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
-            PF32(pc.Y).v[t * pc.M + c] = (pc.RES != 0ul ? PF32(pc.RES).v[t * pc.M + c] : 0.0) + v;
+            precise const float v = (x[3] + cw.x * x[0] + cw.y * x[1] + cw.z * x[2] + cw.w * x[3]) * 0.44721359549995793;
+            precise const float y = (pc.RES != 0ul ? PF32(pc.RES).v[t * pc.M + c] : 0.0) + v;
+            PF32(pc.Y).v[t * pc.M + c] = y;
             x[0] = x[1]; x[1] = x[2]; x[2] = x[3];
         }
     }

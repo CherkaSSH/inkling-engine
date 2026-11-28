@@ -1,0 +1,46 @@
+#version 460
+// DFlash2 target feature concat + Q8_1 quantization:
+// Packs 4 taps [4][tap_stride] f32 -> [ntok] q8_1 blobs for K=9216 (stride 13824 B).
+// grid: (36, ntok), local_size = 256, subgroup = 32 (9216 / 256 = 36).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t TAPS;        // [4][tap_stride] f32
+    uint64_t OUTQ;        // [ntok] q8_1 blobs for K=9216 (stride 13824 B)
+    uint tap_stride;      // floats per tap (max_t * 2304)
+    uint pad0;
+} pc;
+
+shared int sqi[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x * 256u + tid; // 0..9215
+    const uint t = gl_WorkGroupID.y;
+    const uint tap = col / 2304u;
+    const uint ch = col - tap * 2304u;
+
+    const float val = PF32(pc.TAPS).v[tap * pc.tap_stride + t * 2304u + ch];
+
+    const float amax = subgroupMax(abs(val));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const int qi = int(round(val * id));
+    sqi[tid] = qi;
+    const int s16 = subgroupClusteredAdd(qi, 16u);
+    barrier();
+
+    const uint64_t ob = pc.OUTQ + uint64_t(t) * 13824ul;
+    if ((tid & 3u) == 0u) {
+        const uint w = uint(sqi[tid + 0u] & 0xFF)
+                     | (uint(sqi[tid + 1u] & 0xFF) << 8)
+                     | (uint(sqi[tid + 2u] & 0xFF) << 16)
+                     | (uint(sqi[tid + 3u] & 0xFF) << 24);
+        PU32(ob).v[col >> 2] = w;
+    }
+    if ((tid & 15u) == 0u) {
+        PF32x2(ob + 9216ul).v[col >> 4] = vec2(d, d * float(s16));
+    }
+}

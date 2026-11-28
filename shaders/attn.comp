@@ -34,7 +34,10 @@ void main() {
     const uint p = pc.pos0 + t;
     const uint lo = (pc.window != 0u && p + 1u > pc.window) ? p + 1u - pc.window : 0u;
     const uint n = p - lo + 1u;
-    const uint chunk = (n + pc.nsplit - 1u) / pc.nsplit;
+    // Splits per query depend only on its own visible length (as for a single-token decode), so a token's
+    // result does not depend on the batch it is verified in; extra workgroups (y >= ns) write empty partials.
+    const uint ns = min(pc.nsplit, max(1u, (n + 127u) / 128u));
+    const uint chunk = (n + ns - 1u) / ns;
     const uint beg = lo + y * chunk;
     const uint end = min(beg + chunk, p + 1u);
 

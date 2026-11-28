@@ -1,0 +1,229 @@
+# Inference Optimisation Plan & Log — Inkling-2-Mini-AD-IQ1_S (Arc 140T)
+
+## Targets & Constraints
+- **Model**: `Inkling-2-Mini-AD-IQ1_S.gguf` (6.88 GB disk / 7.37 GiB GPU) + HF 2DSD drafter `minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter`
+- **Machine**: Core Ultra 7 255H / Arc 140T iGPU (Mesa 26.3.1 ANV, 30.8 GiB unified LPDDR5X)
+- **Fixed power state (user-approved)**: Battery (`ac_online=0`), `platform_profile=balanced`, `gt_max=2250 MHz`
+- **Target context**: `32,000` tokens (`-c 32000`)
+- **Memory cap**: `24.0 GiB` unified (DRM resident + anon RSS, enforced by `opt/harness.py` watchdog)
+- **Quality policy**: Lossy trades allowed when explicitly labelled and measured (KL vs llama.cpp CPU `/tmp/ref3_cpu.f32`, greedy check, 32K needle retrieval)
+- **Target metrics**: 2DSD decode, plain c1 decode, prefill (`pp512`/`pp2048`), server startup / warmup / TTFT
+
+## Baseline (`00-baseline`, 2026-11-26)
+| Metric | Baseline | Practical Ceiling | % Ceiling | Peak Mem |
+|---|---:|---:|---:|---:|
+| Plain c1 decode (6-prompt server median, `-c 32000`) | **18.73 tok/s** (18.60–18.96) | 34.7 tok/s (46.1 w/ `--requant-attn`) | 54.0% | 9.94 GiB |
+| Plain `--bench` `tg32` @ `pp512` / `pp2048` | **17.99 / 16.82 tok/s** (55.6 / 59.5 ms) | 34.7 tok/s | 51.8% | 9.60 GiB |
+| Prefill `--bench` `pp512` / `pp2048` | **223.0 / 240.2 tok/s** | ~535 / 510 tok/s (AC) | 42–47% | 9.60 GiB |
+| Server startup (`ready_s` / `load_s`) | **10.81 s** (load 9.5 s, warmup 1.3 s) | ~3–5 s | — | 9.94 GiB |
+| Server short-prompt TTFT (53 tok, cold) | **953.8 ms** | ~100–150 ms | — | 9.94 GiB |
+| Server warm prefix-cache TTFT (396 cached + ~20 new) | **765.3 ms** (`cached_tokens=396`) | ~80–120 ms | — | 9.94 GiB |
+| 2DSD decode (HF drafter, default `stage2b k=8`, 6-prompt CLI median) | **6.36 tok/s** (`S=2.68x`, `18.0 cells/call`) | ~60–90 tok/s | <11% | 11.35 GiB |
+| Fidelity KL vs llama.cpp CPU (`/tmp/p2.txt`) | **0.001068** (top1 match, top20 20/20) | lossless ref | — | — |
+
+## Ranked Lever Hypotheses (from baseline + `--profile` + static inspection)
+1. **Startup (`9.5 s -> ~2-3 s`, lossless)**: `src/model.rs:300` `parallel_rows(e_cnt=128)` divides `128 / 64 = 2` -> repacks all 5.5 GB of MoE weights on **2 threads instead of 16**!
+2. **Short-prompt / warm-cache Server TTFT (`954 ms / 765 ms -> ~200 ms`, lossless)**: `src/engine.rs:1444` triggers 64-entry XMX MoE tiles at `ntok > 16` instead of `ntok > 64` (unlike `twodsd_runner.rs` which already uses `MOE_MM_MAX = 64`). At 20–53 tokens, each expert has 1–3 entries padded to 64 -> ~700 ms wasted!
+3. **2DSD decode (`6.36 tok/s` -> target >25–35+ tok/s)**: At `k=8`, `cells/call = 18.0` -> expert union touches ~68% of all 128 experts + drafter cost + `k` / `--2dsd-q4` / `--2dsd-vocab` / `--2dsd-conf` / `--2dsd-stage` / `--requant-attn` / `2dsd none` depth-only (already 21 tok/s!). Profile exact breakdown first, then sweep & optimize kernels.
+4. **Plain c1 decode (`18.73 tok/s` -> target >24–30+ tok/s)**:
+   - `--requant-attn` (labelled lossy, saves 645 MB/tok, +25% ceiling to 46.1 tok/s; also accelerates 2DSD core/coda & prefill!)
+   - `--kv tq4` (labelled lossy, saves 1 GiB KV + 3.5× less KV bandwidth at `ctx=32000`)
+   - Kernel work: `MV_WG` / `lpr` / `R_ROWS` tuning (`mvq_Q8_0`/`Q4_K`/`Q6_K`), `moe_gu_IQ1_S` (256 µs vs 92 µs DRAM floor!), `moe_down_Q2_0` (112 µs vs 48 µs `l4_r2`!), and optional lossy LM-head `Q4_K` requant (-120 MB/tok, -1.3 ms/tok).
+5. **Prefill (`223 / 240 tok/s` -> target >300–400 tok/s)**:
+   - `moe_gu_xmx_IQ1_S` (1,209 ms = 35.1%) + `moe_down_xmx_Q2_0` (633 ms = 18.4%) = **53.5% of prefill**! Check `INTEL_DEBUG=cs` for spills / `BK=64` SIMD8 (`NTH=256, sg=8`) + `attn_prefill_f16` + `--requant-attn` (`mm_dense_Q8_0 -> Q4_K`).
+6. **Server**: wire `--2dsd` into `--serve` (if 2DSD beats plain decode!) + check warmup speed (`ready_s - load_s`).
+
+## Experiment Log
+*(Appended chronologically with interleaved A/B controls and verdicts.)*
+
+### Exp 01 — Parallelize MoE expert repacking across all 16 CPU cores (`src/model.rs`)
+- **Change**: `parallel_for(e_cnt, 1, ...)` instead of `parallel_rows(128)` (`128/64 = 2` threads!).
+- **Interleaved A/B (`-c 32000`, `/tmp/p2.txt`)**:
+  - `ctl-A`: `9.6 s` | **`cand-01`: `5.8 s`** | `ctl-B`: `9.3 s`
+- **Quality**: Bit-identical logits (`cmp` exit 0, `KL=0.001068`).
+- **Verdict**: **ACCEPTED** (`-39%` load time, `1.63x` faster startup).
+
+### Exp 02 — Raise Engine MoE XMX threshold `16 -> 64` (`MOE_MM_MAX`, `src/engine.rs`, `src/generate.rs`)
+- **Change**: Match `twodsd_runner.rs` (`MOE_MM_MAX=64`) so batches of 17–64 tokens use DP4A `moe_gu_mm`/`moe_down_mm` instead of sparse 64-entry XMX tiles.
+- **Interleaved A/B (`-c 32000`, `--bench`)**:
+  - `pp20`: `ctl-A 36.6` / **`cand-02 77.5`** / `ctl-B 36.9 tok/s` (**+111%**, 544 → 258 ms)
+  - `pp53`: `ctl-A 74.7` / **`cand-02 111.5`** / `ctl-B 73.5 tok/s` (**+50.5%**, 715 → 475 ms)
+  - `pp64`: `ctl-A 81.6` / **`cand-02 106.0`** / `ctl-B 83.1 tok/s` (**+28.7%**, 777 → 604 ms)
+- **Quality**: `ubatch=32` vs llama.cpp CPU `/tmp/ref3_cpu.f32`: `KL=0.001202`, top1 match, top10 10/10, top20 20/20.
+- **Verdict**: **ACCEPTED** (lossless, massive short-prompt & warm-cache TTFT win).
+
+### Exp 03 — Labelled lossy `--requant-attn` (`Q8_0 -> Q4_K` on attention `attn_in` + `wo`)
+- **Change**: Enable existing `--requant-attn` flag (saves 645.4 MB/tok across 48 visits, -250 MiB GPU mem).
+- **Interleaved A/B (`-c 32000`, `opt/harness.py`, after Exp 01+02)**:
+  - Server `median_decode_tps`: `ctl-A 19.63` / **`cand-03 23.37`** / `ctl-B 19.80 tok/s` (**+18.5%**)
+  - `--bench pp512 tg32`: `ctl-A 19.18` / **`cand-03 22.49`** / `ctl-B 19.16 tok/s` (**+17.3%**)
+  - `--bench pp2048 tg32`: `ctl-A 18.15` / **`cand-03 21.89`** / `ctl-B 18.16 tok/s` (**+20.5%**)
+  - `--bench pp512`: `ctl-A 216.9` / **`cand-03 239.2`** / `ctl-B 217.3 tok/s` (**+10.2%**)
+  - Peak mem: `9.94 -> 9.69 GiB` (-250 MiB).
+  - Tradeoff: `load_s` `5.7 -> 10.6 s` (+4.9 s CPU requant, target for optimization).
+- **Quality (labelled lossy)**: `/tmp/p2.txt` vs llama.cpp CPU: `KL=0.009096`, `top1 220 vs 220`, `top10 8/10`, `top20 20/20`, 0 looping on 6-prompt panel.
+- **Verdict**: **ACCEPTED** (as best lossy config; will optimize CPU requant time in startup pass).
+
+### Exp 04 — SIMD8 (`NTH=256, sg=8`) `BM=128, BN=64, BK=64` for `moe_gu_xmx.comp` + `moe_down_xmx.comp`
+- **Change**: Eliminated `5:9` register spills in `moe_gu_xmx_IQ1_S`, doubled M-tile reuse of `s_b` (`X16`/`ACT16`), halved barriers, added 2-unit coalesced `uvec2` dequant for `IQ1_S` (sharing `b, ib`) and `Q2_0` (sharing `sc`).
+- **Profile (1024-tok prefill)**:
+  - `moe_gu_xmx_IQ1_S`: `1208.8 -> 1028.7 ms` (**-14.9%**)
+  - `moe_down_xmx_Q2_0`: `633.2 -> 530.8 ms` (**-16.2%**)
+- **Interleaved A/B (`-c 32000`, lossless default flags)**:
+  - `pp512`: `ctl-A 218.0` / **`cand-04 246.7`** / `ctl-B 217.7 tok/s` (**+13.2%**)
+  - `pp2048`: `ctl-A 226.7` / **`cand-04 256.8`** / `ctl-B 229.2 tok/s` (**+12.7%**)
+- **Quality**: `/tmp/p2.txt` vs llama.cpp CPU: `KL=0.001068` (unchanged to 6 decimal places, top1 match, top20 20/20).
+- **Verdict**: **ACCEPTED** (lossless, +13% prefill across the board).
+
+### Exp 05 — Coalesced 2-unit `uvec2` + zero-`sub_bytes` DP4A in `moe_gu_q.comp`, `moe_down_q.comp`, `quantq.glsl`
+- **Change**: Eliminated `sub_bytes` via `XM.y` identity and fused adjacent units into `uvec2` loads sharing `P.s`/`P.h`.
+- **Microbench (`--kbench`, L3-cached)**: `moe_gu_IQ1_S_l8` `129.5 -> 114.7 us` (+12.8%), `moe_down_Q2_0_n1_l8_r2` `49.3 -> 39.4 us` (+25.1%).
+- **Interleaved A/B (`--requant-attn --bench --pp 512 --tg 64`)**:
+  - `ctl-A`: `22.53 tok/s` (gpu 42.91 ms) | **`cand-05`: `22.40 tok/s` (gpu 43.16 ms)** | `ctl-B`: `22.65 tok/s` (gpu 42.68 ms)
+- **Quality**: `ubatch=1` `KL=0.001734`, top10 10/10.
+- **Verdict**: **REJECTED** (reverted). Real DRAM-cold decode is bandwidth/barrier-tail bound, not ALU bound; did not beat controls.
+
+### Exp 06 — Eliminate WC GPU memory readback in `Model::embed` (`src/model.rs`)
+- **Change**: Stage dequantized + RMS-normed embedding in a cached stack `[f32; 2304]` buffer before one `copy_from_slice` into uncached WC GPU memory (`e.h_emb`). Previously read back 4,608 floats from WC memory at ~16 MB/s (`0.50 ms/tok` CPU stall!).
+- **Interleaved A/B (`-c 32000`, lossless default flags)**:
+  - `embed`: `0.50 ms -> 0.01 ms` (**50x faster**)
+  - `pp512`: `ctl-A 249.8` / **`cand-06 327.9`** / `ctl-B 239.3 tok/s` (**+34.1%**, **+47% vs baseline!**)
+  - `pp2048`: `ctl-A 259.0` / **`cand-06 341.4`** / `ctl-B 259.3 tok/s` (**+31.8%**, **+42% vs baseline!**)
+  - `tg32 @ pp512`: `ctl-A 18.86` / **`cand-06 20.31`** / `ctl-B 19.73 tok/s` (**+5.3%**)
+  - `tg32 @ pp2048`: `ctl-A 18.66` / **`cand-06 19.34`** / `ctl-B 18.47 tok/s` (**+4.2%**)
+- **Quality**: Bit-identical logits (`cmp` exit 0, `KL=0.001068`).
+- **Verdict**: **ACCEPTED** (huge lossless win across prefill, decode, DSpark, and 2DSD).
+
+### Exp 07 — Fast O(1) error + stack-staged WC write in `quantize_q8_0_to_q4_k_row` (`src/model.rs`)
+- **Change**: Replace second 32-element `mad` loop in `make_q4_subblock` with exact algebraic identity and stage each 144-byte Q4_K block on stack before one copy into WC GPU memory.
+- **Interleaved A/B (`--requant-attn` load time)**:
+  - `ctl-A`: `9.8 s` | **`cand-07`: `9.3 s`** | `ctl-B`: `9.8 s` (-0.5 s).
+- **Quality**: `KL=0.008199` (slightly better than `0.009096`), top1 match, top20 20/20.
+- **Verdict**: **ACCEPTED**.
+
+### Exp 08 — Eliminate redundant barriers between small `gather_f32`/`scatter_f32` in `src/twodsd_runner.rs`
+- **Change**: Removed ~85 redundant compute barriers between independent small gather/scatter dispatches per 2DSD call.
+- **Interleaved A/B (`--requant-attn --bench --pp 128 --tg 64`)**:
+  - `HF stage1 k=4 conf=0.5 q4`: `ctl-A 30.08` / **`cand-08 29.88`** / `ctl-B 30.95 tok/s`
+  - `none stage2b`: `ctl-A 23.24` / **`cand-08 22.43`** / `ctl-B 22.97 tok/s`
+- **Quality**: Exact greedy match.
+- **Verdict**: **REJECTED** (reverted). Confirms `HANDOFF.md`: small-kernel barrier elimination yields 0% gain because GPU time is dominated by the big weight-streaming matvecs.
+
+### Exp 09: Labelled lossy `--requant-head` (`output.weight` → Q4_K)
+- **Interleaved A/B (`--requant-attn --bench --pp 512 --tg 64`)**: `ctl-A 21.38` / **`cand-09 22.87`** / `ctl-B 24.15 tok/s`
+- **Quality**: `KL=0.012759` (vs 0.008199), top20 19/20.
+- **Verdict**: **REJECTED** (flag removed). Didn't beat ctl-B and made quality worse.
+
+## Post-Exp-07 Verification (`bg_17`, `-c 32000`, lossless vs `--requant-attn`)
+| Benchmark / Gate | Lossless (Q8_0 attn) | `--requant-attn` (Q4_K attn) |
+|---|---:|---:|
+| 22K-tok needle retrieval (`-c 32000`, `-n 256`, `MAGENTA-4417`) | **PASS** (pp 254.5, tg 15.04 tok/s) | **PASS** (pp 206.0, tg 15.34 tok/s) |
+| `--bench --pp 512 --tg 64` | pp **262.8** / tg **19.27 tok/s** (51.9 ms) | pp **278.4** / tg **21.38 tok/s** (46.8 ms) |
+| `--bench --pp 2048 --tg 64` | pp **270.4** / tg **18.90 tok/s** (52.9 ms) | pp **334.1** / tg **24.10 tok/s** (41.5 ms) |
+| `--2dsd HF stage1 k=4 conf=0.5 q4 --bench --pp 128 --tg 64` | pp 137.6 / tg **26.17 tok/s** (S=6.19x, 8.6 cells/call) | pp 126.6 / tg **27.55 tok/s** (S=6.86x, 8.9 cells/call) |
+
+## Blueprint tickets T1–T3 (`opt/BLUEPRINT.md`); run on battery, `balanced`, NVFP4 download running in the background
+
+### T1: 2DSD drafter/target mismatch warning + drafter defaults `stage1 k=4 conf=0.5`
+- `twodsd_drafter.rs`: warns when the drafter's `loopedtf_drafter.target`/`target_checkpoint` names a varloop target (the engine only loads fixed-loop models).
+- `main.rs`: with a drafter, unset `--2dsd-stage/-k/-conf` default to `stage1` / 4 / 0.5 (was stage2b / 8 / 0). `--2dsd none` keeps stage2b k=1.
+- Prose, `-c 8192 --requant-attn --temp 0 -n 384`: 2DSD 13.48 / 14.30 / 12.79 tok/s (S≈1.9–2.0x, 4.0–4.2 cells/call) vs plain ~23 tok/s. Old default: 6.4 tok/s.
+- **Acceptance "≥ plain decode" NOT met.** The drafter does not match the base model, so no default fixes it. Keep 2DSD opt-in, with the warning.
+
+### T2: runtime chunk (`--ubatch` sizes the buffers) + exact memory accounting
+- `Engine::new(.., ubatch, ..)` allocates for `alloc_t(ubatch) = clamp(ubatch, 128, 1024)`. This covers activations (`ActLayout`), SWA KV, DSpark taps and moe ids.
+- `model.rs` budget uses `Engine::activation_bytes(hp, max_t)` and `n_swa + max_t`; the hard-coded 456 MiB and `+1024` are gone.
+- KL `--raw -f /tmp/p2.txt`: 0.001068 at ub 1024 and 256; 0.001202 at ub 32. Same as before.
+- Base vs new, ub 1024, pp2048/tg64 at `-c 32000` (interleaved): base 342.8 / 351.0, new 349.8 / 351.4 pp tok/s. Unchanged.
+
+| ub | pp2048 tok/s (run 1 / run 2) | tg64 tok/s | measured peak GiB | estimate GiB |
+|---|---|---|---|---|
+| 1024 | 352.3 / 335.6 | 18.49 / 17.95 | 9.601 | 9.88 |
+| 512 | 303.0 / 298.8 (−12%) | 18.48 / 17.54 | 9.304 | — |
+| 256 | 227.8 / 230.8 (−33%) | 18.21 / 18.49 | 9.158 | 9.44 |
+
+- The estimate's chunk-dependent part is exact: estimate Δ(1024→256) = 0.44 GiB, measured Δ = 0.443 GiB.
+- The absolute estimate is 0.28 GiB above the measured peak because the `sys_overhead` safety margin is 256 MiB. That misses the "within 1%" target by 2.9%; the margin was kept on purpose.
+
+### T3: CPU suffix speculative decoding (`--suffix`, `src/suffix.rs`)
+- **Proposer:** latest earlier match of the 6/4/3-token context suffix (prompt + output) proposes the following tokens. The adaptive cap (≤ `--draft-n`, ≤ NT−1) grows after a fully accepted draft and drops to accepted+1 after a miss. Shorter matches draft one token fewer per step down.
+- **Wiring:** `generate::Drafter::{Dspark, Suffix}`. Also usable from `--serve --suffix`.
+- **Sampler change:** `verify_draft(.., None)` now treats a draft as deterministic (q = δ), so temp > 0 accepts a token with probability P(x).
+- **Interleaved A/B** (ctl-A / suffix / ctl-B), `--requant-attn --temp 0 -n 384 --draft-n 7`:
+
+| prompt | ctl-A | suffix | ctl-B | tok/step | acc |
+|---|---|---|---|---|---|
+| code_edit (rename variable) | 22.92 | **32.91 (1.44x)** | 22.67 | 3.83 | 77.3% |
+| json_edit (add field) | 22.85 | **30.51 (1.34x)** | 22.86 | 3.92 | 76.7% |
+| code_gen (quicksort) | 22.90 | **24.40 (1.05x)** | 23.22 | 2.27 | 59.6% |
+| prose1 | 22.95 | 22.75 (0.98x) | 23.27 | 1.69 | 47.2% |
+| prose2 | 22.94 | 23.09 (1.00x) | 23.01 | 1.85 | 53.7% |
+| prose3 | 22.88 | 22.81 (0.99x) | 23.40 | 1.56 | 40.5% |
+
+- **Greedy text:** code_edit is identical to plain; the other 5 drift after a near-tie (char 142–783).
+  - DSpark drifts the same way on prose1 (char 163).
+  - Cause: verify runs the batched n = 2..8 kernels, whose logits differ in the last bits from the n = 1 decode path.
+  - Suffix output is exactly greedy under the verify logits. "Bit-identical to plain" would need the batched and single-token kernels to agree bit for bit; no speculative path here has that today.
+- **Verdict:** ACCEPTED as opt-in.
+  - Edit/rewrite targets met: ≥1.25x (1.34–1.44x).
+  - Prose: 0.98–1.00x vs the ≥0.98x target. prose1 sits exactly at 0.98x against ctl-A and is below ctl-B.
+
+## Blueprint tickets T4–T5 (battery, `balanced`)
+
+### T4: NVFP4 quality tier (`ggml-org/Inkling-2-Mini-GGUF:NVFP4`, 15.90 GiB on GPU)
+- Loads through the existing GGUF loader; no code changes needed.
+- Quality on `/tmp/p2.txt` vs the cached `unsloth UD-Q8_K_XL` (native NVFP4 + BF16): **KL 0.000397**, top-1 match, top-10 9/10, top-20 19/20.
+  - Against `/tmp/ref3_cpu.f32` (an IQ1_S CPU reference, not a quality reference) KL is 0.337. That number measures how far IQ1_S is from NVFP4, not an error.
+
+| config | pp512 tok/s | tg tok/s | peak GiB |
+|---|---|---|---|
+| `-c 4096` | 320.3 | 15.40 | 17.54 |
+| `-c 4096 --requant-attn` | 322.5 | 16.44 | 17.04 |
+| `-c 65536 --kv tq4 --ubatch 512` | 284.6 | 15.76 | 17.48 |
+
+- **Verdict:** all T4 targets met (decode ≥ 14, pp512 ≥ 150, peak ≤ 20.8 GiB at 64K tq4).
+
+### Batched-verify parity fix (all speculative modes)
+- Before: greedy text with DSpark / suffix / DFlash2 drifted from plain greedy after a near-tie. A probe showed n=1 decode and the n=2..8 verify logits differed by max|d| = 0.55.
+- Two causes, found by forcing the single-token path onto the batched kernels one component at a time:
+  1. **MoE down + short-conv epilogue.** `moe_down_q` (n=1, fused) and `moe_down_mm` + `moe_combine` (batched) rounded the expert weight, expert scale, slot sum and conv in different orders, and the compiler fused them differently. All three now compute `wts * (dot * esc)`, sum in slot order, then the conv, each step marked `precise`.
+  2. **Attention split-K.** `attn.comp` sized the splits from the whole batch (`pos0 + ntok`), so a query's partial sums depended on the batch. Each query now uses its own split count (the single-token formula). Extra workgroups write empty partials, which add exactly 0.
+- After: max|d| = 0 for n = 2, 3, 4, 8 on IQ1_S (± requant-attn) and NVFP4. Greedy text is identical to plain decode for DFlash2 (8/8 prompts), DSpark (2/2) and suffix (2/2). This also fixes the T3 caveat.
+- Plain decode is unchanged. Interleaved tg128, base Exp 07 / new: 25.46 / 26.16 tok/s; with the old `moe_down_q` / new: 25.42–25.87 / 25.76–26.45.
+- Prefill KL moved slightly because `moe_combine` also serves the prefill path: lossless 0.000891 (was 0.001068); `--requant-attn` 0.009703 (was 0.008199–0.009096; the gate is ≤ 0.0090, so it is 0.0007 over).
+
+### T5: DFlash2 drafter (`--dflash [DIR]`, `src/dflash.rs`)
+- **Shared loader:** safetensors mmap, bump allocator and Q8_0/Q4_K packers moved from `twodsd_drafter.rs` into `src/st_weights.rs`; 2DSD uses the same code (smoke-tested).
+- **New shaders:**
+  - `dflash_concat_q8`: the 4 target taps concatenated into an int8 blob.
+  - `dflash_conv`: the 2-tap grouped dynamic conv.
+  - The DSpark attention, RoPE, combine and SwiGLU shaders now take `N_HEAD`/`N_FF` defines; `dflash_*` variants are built with 32 heads and FF 6912.
+- **Forward:** taps [5, 23, 41, final norm] → fc → hidden_norm → context K/V (k_norm + RoPE θ=1e4) for 5 sliding-window layers (window 2048). The 8-token block is the anchor plus 7 masks, embedded with the target tok_norm, and runs 5 bidirectional layers with input- and output-side convs around attention and the MLP.
+- **Heads:** the GPU runs the selector hidden projection and the target LM head over the unpadded vocab. The CPU takes the top-16 per slot and walks the pairwise selector (softcap 30 applied after the correction).
+- **Defaults:** Q8_0 weights (398 MiB; `--dflash-q4` gives 211 MiB at slightly lower acceptance).
+  - Adaptive draft length up to 7: it grows after a fully accepted draft and drops to accepted+2 after a miss.
+  - Throughput fallback: when measured speculative tok/s falls below plain tok/s, it runs plain steps, 32 at first and doubling up to 512 while speculation keeps losing.
+- `--serve --dflash` is rejected for now; the server only supports DSpark and suffix.
+- **Reference check:** a numpy BF16 implementation of the drafter (from `sglang_inkling_dflash2.py` and SGLang `dflash.py`) was run on dumped engine taps, NVFP4 target, 34-token prompt, 7 draft slots.
+  - Hidden-state cosine 0.9994–0.9996.
+  - **Logit KL ≤ 0.000817 on every slot** (target ≤ 1e-3); top-1 matches on all 7.
+  - The selector path is identical to the reference.
+- **Interleaved A/B** (plain ctl-A / dflash / plain ctl-B, `--temp 0 -n 256`, greedy text identical in every row):
+
+| target | prompt | ctl-A | DFlash2 | ctl-B | tok/step | speedup |
+|---|---|---|---|---|---|---|
+| IQ1_S requant-attn | math | 27.60 | **36.14** | 27.93 | 4.05 | 1.30× |
+| IQ1_S requant-attn | code_gen | 27.48 | **36.72** | 28.67 | 4.33 | 1.31× |
+| IQ1_S requant-attn | code_edit | 27.74 | **49.50** | 28.27 | 6.84 | 1.77× |
+| IQ1_S requant-attn | prose (fallback on) | 25.70 | 25.51 | 25.67 | 2.70 | 0.99× |
+| NVFP4 | math | 18.06 | **33.02** | 17.72 | 5.15 | 1.85× |
+| NVFP4 | code_gen | 17.37 | **29.20** | 17.03 | 4.44 | 1.70× |
+| NVFP4 | code_edit | 16.41 | **31.39** | 16.30 | 5.38 | 1.92× |
+| NVFP4 | prose | 16.44 | **18.12** | 16.45 | 2.66 | 1.10× |
+
+- Needle (22K, IQ1_S requant-attn): PASS with and without DFlash2, identical text; 18.02 vs 18.78 tok/s (fallback active).
+- **Draft cost per step** (IQ1_S, nd=1): 11.5 ms, of which GPU 11.3. The 5-layer block is ~6.5 ms (≈2.6× its weight-read time: the NT=8 DP4A kernels are compute-bound on small matrices); the LM head is ~4.4 ms (bandwidth-bound).
+  - This is why prose on the fast IQ1_S target only breaks even. Next lever: XMX block forward, or a hot-vocab LM head.
+- **Verdict:** ACCEPTED.
+  - Met: KL ≤ 1e-3; greedy identical; acceptance ≥ 3.0 tok/step on code and math; ≥ 1.3× on IQ1_S code; NVFP4 prose 1.10×.
+  - Missed: IQ1_S prose ≥ 1.1× (0.99×; the fallback keeps it at parity instead of the 0.91× seen before it).

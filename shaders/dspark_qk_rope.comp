@@ -3,6 +3,10 @@
 // Layout per token: Q[0..3071] (24 heads), K[3072..4095] (8 heads), V[4096..5119] (8 heads).
 // grid: (B, 32) — x = token in block (0..7), y = head (0..23 Q, 24..31 K).
 #include "common.glsl"
+#ifndef N_HEAD
+#define N_HEAD 24u
+#endif
+#define QKV_DIM (N_HEAD * 128u + 2048u)
 
 layout(local_size_x = 128) in;
 
@@ -22,8 +26,8 @@ void main() {
     const uint i = gl_LocalInvocationID.x;
     const uint t = gl_WorkGroupID.x;
     const uint h = gl_WorkGroupID.y;
-    const bool is_q = h < 24u;
-    const uint off = t * 5120u + h * 128u;   // Q is [0..3071], K is [3072..4095] -> contiguous h*128!
+    const bool is_q = h < N_HEAD;
+    const uint off = t * QKV_DIM + h * 128u;
 
     const float v = PF32(pc.QKV).v[off + i];
     const float ss = subgroupAdd(v * v);

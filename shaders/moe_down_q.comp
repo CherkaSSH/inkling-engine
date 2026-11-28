@@ -36,9 +36,9 @@ void main() {
     const uint row0 = wrow0 + rg * R;
 
     float acc[NT][R];
-    float wts[NT];
+    float wts[NT], escs[NT];
     [[unroll]] for (uint t = 0; t < NT; ++t) {
-        wts[t] = 0.0;
+        wts[t] = 0.0; escs[t] = 1.0;
         [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
     }
 
@@ -46,8 +46,9 @@ void main() {
     [[unroll]] for (uint t = 0; t < NT; ++t) {
         if (t < pc.ntok) {
             const uint e = PU32(pc.IDS).v[t * pc.n_used + slot];
-            const float esc = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
-            wts[t] = PF32(pc.WTS).v[t * pc.n_used + slot] * esc;
+            // weight and per-expert scale are applied as wts * (dot * esc), the order moe_down_mm + moe_combine use
+            escs[t] = pc.ESC != 0ul ? PF32(pc.ESC).v[e] : 1.0;
+            wts[t] = PF32(pc.WTS).v[t * pc.n_used + slot];
             uint64_t Wq, Ws, Wh;
             if (pc.SLOT != 0ul) {
                 const uint64_t base = PU64(pc.SLOT).v[e];
@@ -69,7 +70,9 @@ void main() {
     }
     [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) {
         const float v = subgroupClusteredAdd(acc[t][r], LPR);
-        if (lane == 0u) part[slot][t][rg * R + r] = wts[t] * v;
+        precise const float mo = v * escs[t];
+        precise const float pv = wts[t] * mo;
+        if (lane == 0u) part[slot][t][rg * R + r] = pv;
     }
     barrier();
 
@@ -78,7 +81,7 @@ void main() {
         float raw[NT];
         [[unroll]] for (uint t = 0; t < NT; ++t) {
             float s = 0.0;
-            [[unroll]] for (uint k = 0; k < 8u; ++k) s += part[k][t][tid];
+            [[unroll]] for (uint k = 0; k < 8u; ++k) { precise const float a = s + part[k][t][tid]; s = a; }
             raw[t] = s;
         }
         const vec4 cw = PF32x4(pc.CW).v[row];
@@ -95,8 +98,9 @@ void main() {
                     const int tt = int(t) - 3 + int(k);
                     xs[k] = tt >= 0 ? raw[uint(max(tt, 0))] : hist[uint(min(tt + 3, 2))];
                 }
-                const float v = (raw[t] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3]) * 0.44721359549995793;
-                PF32(pc.Y).v[t * pc.M + row] = PF32(pc.RES).v[t * pc.M + row] + v;
+                precise const float v = (raw[t] + cw.x * xs[0] + cw.y * xs[1] + cw.z * xs[2] + cw.w * xs[3]) * 0.44721359549995793;
+                precise const float y = PF32(pc.RES).v[t * pc.M + row] + v;
+                PF32(pc.Y).v[t * pc.M + row] = y;
             }
         }
         [[unroll]] for (uint t = 0; t < NT; ++t) {

@@ -2,6 +2,11 @@
 // DSpark split-K attention combine -> quantizes output [8][3072] directly into q8_1 blobs for attn_output.
 // grid: (24 heads, 8 block tokens). local_size = 128, subgroup_size = 32 (4 blocks of 32 per head).
 #include "common.glsl"
+#ifndef N_HEAD
+#define N_HEAD 24u
+#endif
+#define Q_DIM (N_HEAD * 128u)
+#define Q_BLOB (Q_DIM + Q_DIM / 2u)
 
 layout(local_size_x = 128) in;
 
@@ -18,7 +23,7 @@ void main() {
     const uint h = gl_WorkGroupID.x;
     const uint q = gl_WorkGroupID.y;
     const uint i = gl_LocalInvocationID.x;
-    const uint base_head = (q * 24u + h) * pc.nsplit;
+    const uint base_head = (q * N_HEAD + h) * pc.nsplit;
 
     float m = -1e30;
     for (uint s = 0u; s < pc.nsplit; ++s) {
@@ -49,7 +54,7 @@ void main() {
     const int s16 = subgroupClusteredAdd(qi, 16u);
     barrier();
 
-    const uint64_t ob = pc.OUTQ + uint64_t(q) * 4608ul;
+    const uint64_t ob = pc.OUTQ + uint64_t(q) * uint64_t(Q_BLOB);
     if ((i & 3u) == 0u) {
         const uint w = uint(sqi[i + 0u] & 0xFF)
                      | (uint(sqi[i + 1u] & 0xFF) << 8)
@@ -58,6 +63,6 @@ void main() {
         PU32(ob).v[h * 32u + (i >> 2)] = w;
     }
     if ((i & 15u) == 0u) {
-        PF32x2(ob + 3072ul).v[h * 8u + (i >> 4)] = vec2(d, d * float(s16));
+        PF32x2(ob + uint64_t(Q_DIM)).v[h * 8u + (i >> 4)] = vec2(d, d * float(s16));
     }
 }

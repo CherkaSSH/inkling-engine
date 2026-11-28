@@ -1,9 +1,9 @@
 #version 460
 // Batched MoE gate/up on XMX, dispatched over the (expert, j0) tile worklist of 64 entries (moe_route.comp):
-//   grid: x = 32-row block (n_ff/32), y = tile_id (indirect dispatch)
-//   32 subgroups of 16 (512 threads) arranged 4(M) x 8(N): each subgroup owns 8 gate + 8 up rows x 8 entries
-//   (acc_g, acc_u: 16 GRFs).
-//   shared uint SLM avoids Mesa's uvec4 load.slm.d32x3 overhead; IQ1_S stages its 4 KB grid in SLM.
+//   grid: x = 64-row block (n_ff/64), y = tile_id (indirect dispatch)
+//   32 subgroups of 8 (256 threads, SIMD8 -> 0 spills) arranged 4(M) x 8(N): each subgroup owns
+//   16 gate + 16 up rows x 8 entries (acc_g0, acc_g1, acc_u0, acc_u1: 32 GRFs).
+//   BM=128 (64 gate + 64 up), BN=64, BK=64 (128 for Q6_K): halves X16 loads & barriers vs BM=64.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
@@ -12,7 +12,7 @@
 #define XM(t, g) vec2(0.0)
 #include "quantq.glsl"
 
-#define NTH 512u
+#define NTH 256u
 layout(local_size_x = NTH) in;
 
 layout(push_constant) uniform PC {
@@ -25,9 +25,13 @@ layout(push_constant) uniform PC {
     uint xstride, astride;   // in f16 elements
 } pc;
 
-#define BM 64u
+#define BM 128u
 #define BN 64u
+#ifdef TYPE_Q6_K
 #define BK 128u
+#else
+#define BK 64u
+#endif
 #define BK_B 64u
 #define STR_A (BK / 2u + 4u)
 #define STR_B (BK_B / 2u + 4u)
@@ -38,7 +42,7 @@ shared uint s_ent[BN];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
-    const uint sg_m = sg >> 3, sg_n = sg & 7u;   // 4 along M (8 gate + 8 up) x 8 along N (8 entries each)
+    const uint sg_m = sg >> 3, sg_n = sg & 7u;   // 4 along M (16 gate + 16 up) x 8 along N (8 entries each)
     const uint blk = gl_WorkGroupID.x;
     const uint tile = PU32(pc.TILES).v[gl_WorkGroupID.y];
     const uint e = tile >> 16, j0 = tile & 0xFFFFu;
@@ -49,7 +53,7 @@ void main() {
     if (tid < nt) s_ent[tid] = PU32(pc.LIST).v[off + j0 + tid];
     barrier();
 
-    const uint r0 = blk * 32u;
+    const uint r0 = blk * 64u;
     uint64_t Wq, Ws, Wh;
     if (pc.SLOT != 0ul) {
         const uint64_t base = PU64(pc.SLOT).v[e];
@@ -62,21 +66,27 @@ void main() {
     const uint xstride8 = pc.xstride >> 3;
     const uint astride8 = pc.astride >> 3;
 
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_g =
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_g0 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_u =
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_g1 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_u0 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc_u1 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
     for (uint k0 = 0; k0 < pc.K; k0 += BK) {
         const uint u0 = k0 / UNIT;
 #ifdef TYPE_IQ1_S
         {
-            // BM=64 x (BK/16=8) = 512 == NTH: direct 2-bit swizzled trit -> f16 selection (zero LUT!)
-            const uint i = tid >> 3, u = u0 + (tid & 7u);
-            const uint wrow = i < 32u ? (r0 + i) : (r0 + (i - 32u) + pc.n_ff);
+            // BM=128 x (BK/16=4) = 512 units -> 2 adjacent units (u, u+1) per thread sharing exact same (b, ib)!
+            const uint i = tid >> 1;
+            const uint pair = tid & 1u;
+            const uint u = u0 + pair * 2u;
+            const uint wrow = i < 64u ? (r0 + i) : (r0 + (i - 64u) + pc.n_ff);
             const rowp P = row_base(Wq, Ws, Wh, wrow, pc.blk_row);
             const uint b = u >> 4, ib = (u & 15u) >> 1;
-            const uint q = PU32(P.q).v[u];
+            const uvec2 q2 = PU32x2(P.q).v[u >> 1];
             const float d = float(PF16(P.s).v[b]);
             const uint hb = (PU32(P.h).v[b] >> (4u * ib)) & 15u;
             const float dl = d * float(2u * (hb & 7u) + 1u);
@@ -85,19 +95,23 @@ void main() {
             const uint h0 = h01 & 0xFFFFu, h1 = h01 >> 16;
             const uint h2 = packHalf2x16(vec2(m + dl, 0.0)) & 0xFFFFu;
             const uint h0s = h0 << 16, h1s = h1 << 16, h2s = h2 << 16;
-            const uint base = i * STR_A + ((tid & 7u) << 3);
-            [[unroll]] for (uint j = 0; j < 4u; ++j) {
-                const uint sh = 2u * j;
-                const uint c0 = (q >> sh) & 3u, c1 = (q >> (sh + 8u)) & 3u;
-                const uint c2 = (q >> (sh + 16u)) & 3u, c3 = (q >> (sh + 24u)) & 3u;
-                s_a[base + 2u * j]      = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
-                s_a[base + 2u * j + 1u] = (c2 == 1u ? h1 : (c2 == 0u ? h0 : h2)) | (c3 == 1u ? h1s : (c3 == 0u ? h0s : h2s));
+            const uint base0 = i * STR_A + (pair << 4);
+            [[unroll]] for (uint p = 0; p < 2u; ++p) {
+                const uint q = p == 0u ? q2.x : q2.y;
+                const uint base = base0 + (p << 3);
+                [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                    const uint sh = 2u * j;
+                    const uint c0 = (q >> sh) & 3u, c1 = (q >> (sh + 8u)) & 3u;
+                    const uint c2 = (q >> (sh + 16u)) & 3u, c3 = (q >> (sh + 24u)) & 3u;
+                    s_a[base + 2u * j]      = (c0 == 1u ? h1 : (c0 == 0u ? h0 : h2)) | (c1 == 1u ? h1s : (c1 == 0u ? h0s : h2s));
+                    s_a[base + 2u * j + 1u] = (c2 == 1u ? h1 : (c2 == 0u ? h0 : h2)) | (c3 == 1u ? h1s : (c3 == 0u ? h0s : h2s));
+                }
             }
         }
 #else
-        if (tid < BM * units_per_chunk) {
-            const uint i = tid / units_per_chunk, u = u0 + tid % units_per_chunk;
-            const uint wrow = i < 32u ? (r0 + i) : (r0 + (i - 32u) + pc.n_ff);
+        for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
+            const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
+            const uint wrow = i < 64u ? (r0 + i) : (r0 + (i - 64u) + pc.n_ff);
             const WU w = wload(row_base(Wq, Ws, Wh, wrow, pc.blk_row), pc.Wg, u);
             [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
                 const uint base = i * STR_A + ((wpos(u, r) - k0) >> 1);
@@ -113,47 +127,57 @@ void main() {
 #endif
         [[unroll]] for (uint kh = 0; kh < BK; kh += BK_B) {
             const uint k8_base = (k0 + kh) >> 3;
-            // BN=64 x 8 uvec4 = 512 == NTH: exactly 1 coalesced load per thread!
-            const uint col = tid >> 3, k8 = tid & 7u;
-            const uvec4 xv = col < nt ? PU32x4(pc.X16).v[(s_ent[col] / pc.n_used) * xstride8 + k8_base + k8] : uvec4(0u);
-            const uint bo = col * STR_B + 4u * k8;
-            s_b[bo] = xv.x; s_b[bo + 1u] = xv.y; s_b[bo + 2u] = xv.z; s_b[bo + 3u] = xv.w;
+            // BN=64 x 8 uvec4 = 512 -> 2 coalesced uvec4 loads per thread on the same column
+            const uint col = tid >> 2, k8_0 = (tid & 3u) << 1;
+            const uint tok = col < nt ? (s_ent[col] / pc.n_used) : 0u;
+            const uint bo = col * STR_B + 4u * k8_0;
+            const uvec4 xv0 = col < nt ? PU32x4(pc.X16).v[tok * xstride8 + k8_base + k8_0] : uvec4(0u);
+            const uvec4 xv1 = col < nt ? PU32x4(pc.X16).v[tok * xstride8 + k8_base + k8_0 + 1u] : uvec4(0u);
+            s_b[bo] = xv0.x; s_b[bo + 1u] = xv0.y; s_b[bo + 2u] = xv0.z; s_b[bo + 3u] = xv0.w;
+            s_b[bo + 4u] = xv1.x; s_b[bo + 5u] = xv1.y; s_b[bo + 6u] = xv1.z; s_b[bo + 7u] = xv1.w;
             barrier();
 
             if (8u * sg_n < nt) {
                 [[dont_unroll]] for (uint kk = 0; kk < BK_B / 16u; ++kk) {
-                    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ag, au;
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ag0, ag1, au0, au1;
                     coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
                     const uint a_off = (kh >> 1) + 8u * kk;
-                    coopMatLoad(ag, s_a, (8u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(au, s_a, (32u + 8u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
                     coopMatLoad(b, s_b, (8u * sg_n) * STR_B + 8u * kk, STR_B, gl_CooperativeMatrixLayoutColumnMajor);
-                    acc_g = coopMatMulAdd(ag, b, acc_g);
-                    acc_u = coopMatMulAdd(au, b, acc_u);
+                    coopMatLoad(ag0, s_a, (16u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(ag1, s_a, (16u * sg_m + 8u) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(au0, s_a, (64u + 16u * sg_m) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(au1, s_a, (64u + 16u * sg_m + 8u) * STR_A + a_off, STR_A, gl_CooperativeMatrixLayoutRowMajor);
+                    acc_g0 = coopMatMulAdd(ag0, b, acc_g0);
+                    acc_g1 = coopMatMulAdd(ag1, b, acc_g1);
+                    acc_u0 = coopMatMulAdd(au0, b, acc_u0);
+                    acc_u1 = coopMatMulAdd(au1, b, acc_u1);
                 }
             }
             barrier();
         }
     }
 
-    // SiTU in registers, then store 32 x 64 f32 result into s_a (2048 uints <= 4352 uints)
+    // SiTU in registers, then store 64 x 64 f32 result into s_a (4096 uints <= 4608 uints)
     if (8u * sg_n < nt) {
-        for (int k = 0; k < acc_g.length(); ++k) {
-            const float g = acc_g[k] * esc, u = acc_u[k] * esc;
-            acc_g[k] = pc.beta * tanh_safe(g / pc.beta) * sigmoidf(g) * (pc.lb * tanh_safe(u / pc.lb));
+        for (int k = 0; k < acc_g0.length(); ++k) {
+            const float g0 = acc_g0[k] * esc, u0 = acc_u0[k] * esc;
+            acc_g0[k] = pc.beta * tanh_safe(g0 / pc.beta) * sigmoidf(g0) * (pc.lb * tanh_safe(u0 / pc.lb));
+            const float g1 = acc_g1[k] * esc, u1 = acc_u1[k] * esc;
+            acc_g1[k] = pc.beta * tanh_safe(g1 / pc.beta) * sigmoidf(g1) * (pc.lb * tanh_safe(u1 / pc.lb));
         }
-        coopMatStore(acc_g, s_a, (8u * sg_m) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc_g0, s_a, (16u * sg_m) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc_g1, s_a, (16u * sg_m + 8u) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);
     }
     barrier();
 
-    // Pack 32 rows per entry into 4 x uvec4 (8 f16 each), coalesced writes to ACT16
-    if (tid < nt * 4u) {
-        const uint col = tid >> 2, c8 = tid & 3u, rbase = c8 * 8u;
+    // Pack 64 rows per entry into 8 x uvec4 (8 f16 each), coalesced writes to ACT16
+    for (uint idx = tid; idx < nt * 8u; idx += NTH) {
+        const uint col = idx >> 3, c8 = idx & 7u, rbase = c8 * 8u;
         const vec2 v0 = vec2(uintBitsToFloat(s_a[(rbase + 0u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 1u) * 64u + col]));
         const vec2 v1 = vec2(uintBitsToFloat(s_a[(rbase + 2u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 3u) * 64u + col]));
         const vec2 v2 = vec2(uintBitsToFloat(s_a[(rbase + 4u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 5u) * 64u + col]));
         const vec2 v3 = vec2(uintBitsToFloat(s_a[(rbase + 6u) * 64u + col]), uintBitsToFloat(s_a[(rbase + 7u) * 64u + col]));
-        PU32x4(pc.ACT16).v[s_ent[col] * astride8 + blk * 4u + c8] =
+        PU32x4(pc.ACT16).v[s_ent[col] * astride8 + blk * 8u + c8] =
             uvec4(packHalf2x16(v0), packHalf2x16(v1), packHalf2x16(v2), packHalf2x16(v3));
     }
 }

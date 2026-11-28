@@ -5,14 +5,20 @@
 // grid: (8 kv_heads, nsplit, 1).
 // Writes unnormalized partials (m, l, o[128]) at PART[((q * 24 + 3*g + h) * nsplit + y) * 130].
 #include "common.glsl"
+#ifndef N_HEAD
+#define N_HEAD 24u
+#endif
+#define GQA (N_HEAD / 8u)
+#define Q_DIM (N_HEAD * 128u)
+#define QKV_DIM (Q_DIM + 2048u)
 
-layout(local_size_x = 384) in;
+layout(local_size_x = 8 * GQA * 16) in;
 
 layout(push_constant) uniform PC {
-    uint64_t QKV;     // [8][5120] f32: Q at 0, K at 3072, V at 4096
+    uint64_t QKV;     // [8][QKV_DIM] f32: Q at 0, K at Q_DIM, V at Q_DIM + 1024
     uint64_t KC;      // [cells][8][128] f16
     uint64_t VC;      // [cells][8][128] f16
-    uint64_t PART;    // [8 * 24 * nsplit * 130] f32
+    uint64_t PART;    // [8 * N_HEAD * nsplit * 130] f32
     uint pos0;        // number of committed context tokens before the block
     uint cells;       // KV cache capacity (swa_cells or n_ctx)
     uint window;      // 0 = full, >0 = sliding window before pos0 (1024)
@@ -29,16 +35,16 @@ void main() {
     const uint g = gl_WorkGroupID.x;
     const uint y = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationID.x;
-    const uint sg = gl_SubgroupID;             // 0..23
-    const uint q = sg / 3u;                    // 0..7 (query token in block)
-    const uint h = sg - q * 3u;                // 0..2 (GQA head within KV group g)
+    const uint sg = gl_SubgroupID;             // 0..(8*GQA-1)
+    const uint q = sg / GQA;                   // 0..7 (query token in block)
+    const uint h = sg - q * GQA;               // 0..(GQA-1) (GQA head within KV group g)
     const uint lane = gl_SubgroupInvocationID; // 0..15 (owns dims lane*8 .. lane*8+7)
     const uint d0 = lane * 8u;
 
     // Load 1 query head for token q into registers (8 floats/lane)
     float qr[8];
     {
-        const uint qoff = q * 5120u + (3u * g + h) * 128u + d0;
+        const uint qoff = q * QKV_DIM + (GQA * g + h) * 128u + d0;
         const vec4 q0 = PF32x4(pc.QKV).v[qoff >> 2];
         const vec4 q1 = PF32x4(pc.QKV).v[(qoff >> 2) + 1u];
         qr[0] = q0.x; qr[1] = q0.y; qr[2] = q0.z; qr[3] = q0.w;
@@ -97,8 +103,8 @@ void main() {
         if (tid < 128u) {
             const uint j = tid >> 4;     // 0..7 (block token)
             const uint c8 = tid & 15u;   // 0..15 (8-float chunk)
-            const uint koff = j * 5120u + 3072u + g * 128u + c8 * 8u;
-            const uint voff = j * 5120u + 4096u + g * 128u + c8 * 8u;
+            const uint koff = j * QKV_DIM + Q_DIM + g * 128u + c8 * 8u;
+            const uint voff = j * QKV_DIM + (Q_DIM + 1024u) + g * 128u + c8 * 8u;
             const vec4 k0 = PF32x4(pc.QKV).v[koff >> 2];
             const vec4 k1 = PF32x4(pc.QKV).v[(koff >> 2) + 1u];
             const vec4 v0 = PF32x4(pc.QKV).v[voff >> 2];
@@ -125,7 +131,7 @@ void main() {
     }
 
     // Store partials
-    const uint pbase = ((q * 24u + 3u * g + h) * pc.nsplit + y) * 130u;
+    const uint pbase = ((q * N_HEAD + GQA * g + h) * pc.nsplit + y) * 130u;
     if (lane == 0u) {
         PF32(pc.PART).v[pbase + 0u] = m;
         PF32(pc.PART).v[pbase + 1u] = l;

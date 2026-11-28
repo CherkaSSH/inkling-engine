@@ -1,0 +1,10 @@
+{
+  "name": "00-baseline-2dsd",
+  "ctx": 32000,
+  "mem_cap_gib": 24.0,
+  "args": ["--2dsd", "$DRAFTER_2DSD"],
+  "bench_pp": [512],
+  "bench_tg": 64,
+  "cli_panel": true,
+  "max_tokens": 96
+}

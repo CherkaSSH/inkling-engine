@@ -1,8 +1,16 @@
 { pkgs ? import <nixpkgs> {} }:
 pkgs.mkShell {
-  packages = with pkgs; [ cmake ninja gcc pkg-config shaderc glslang vulkan-headers vulkan-loader vulkan-tools spirv-headers
-    httplib nlohmann_json python3 ];
+  packages = with pkgs; [
+    shaderc
+    glslang
+    vulkan-headers
+    vulkan-loader
+    vulkan-tools
+    spirv-headers
+    python3
+  ];
   shellHook = ''
     export VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json
+    export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   '';
 }

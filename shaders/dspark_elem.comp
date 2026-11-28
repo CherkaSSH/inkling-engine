@@ -62,11 +62,15 @@ void main() {
 }
 
 #elif OP == 1
+#ifndef N_FF
+#define N_FF 9216u
+#endif
+#define FF_BLOB (N_FF + N_FF / 2u)
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
-    uint64_t GU;      // [ntok][18432] f32 (gate [0..9215], up [9216..18431])
-    uint64_t OQ;      // [ntok] q8_1 blobs for K=9216 (stride 13824 B)
+    uint64_t GU;      // [ntok][2 * N_FF] f32 (gate [0..N_FF-1], up [N_FF..2*N_FF-1])
+    uint64_t OQ;      // [ntok] q8_1 blobs for K=N_FF (stride FF_BLOB B)
 } pc;
 
 shared int sqi[256];
@@ -76,8 +80,8 @@ void main() {
     const uint col = gl_WorkGroupID.x * 256u + tid;
     const uint t = gl_WorkGroupID.y;
 
-    const float g = PF32(pc.GU).v[t * 18432u + col];
-    const float u = PF32(pc.GU).v[t * 18432u + 9216u + col];
+    const float g = PF32(pc.GU).v[t * (2u * N_FF) + col];
+    const float u = PF32(pc.GU).v[t * (2u * N_FF) + N_FF + col];
     const float val = (g / (1.0 + exp(-g))) * u;
 
     const float amax = subgroupMax(abs(val));
@@ -88,7 +92,7 @@ void main() {
     const int s16 = subgroupClusteredAdd(qi, 16u);
     barrier();
 
-    const uint64_t ob = pc.OQ + uint64_t(t) * 13824ul;
+    const uint64_t ob = pc.OQ + uint64_t(t) * uint64_t(FF_BLOB);
     if ((tid & 3u) == 0u) {
         const uint w = uint(sqi[tid + 0u] & 0xFF)
                      | (uint(sqi[tid + 1u] & 0xFF) << 8)
@@ -97,7 +101,7 @@ void main() {
         PU32(ob).v[col >> 2] = w;
     }
     if ((tid & 15u) == 0u) {
-        PF32x2(ob + 9216ul).v[col >> 4] = vec2(d, d * float(s16));
+        PF32x2(ob + uint64_t(N_FF)).v[col >> 4] = vec2(d, d * float(s16));
     }
 }
 
