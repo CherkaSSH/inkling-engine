@@ -234,3 +234,10 @@
 - Acceptance (full → fast tok/step): math 4.02 → 4.08, code_gen 3.44 → 3.31 (−0.13), code_edit 2.81 → 2.81, prose 2.68 → 3.16.
 - `--bench --pp 512 --tg 64`, nd=7, interleaved full/fast/full/fast: draft GPU 19.83 / 18.53 / 18.78 / 16.34 ms per step (≈ −1.9 ms).
 - Gate "head ≤ 2.2 ms" is below the bandwidth floor: 201,024 × 2304 Q4_K = 260 MB ≈ 3.1 ms at 85 GB/s. Only the 32K hot-vocab variant can reach ≤ 0.8 ms, and no token-frequency table exists in the repo.
+
+### A2: DFlash2 M=8 XMX block (`dflash_xmx`) — REJECTED, reverted
+- Shader: int8 activation blob expanded to f16 in SLM, Q8_0/Q4_K weights dequantized to f16 in SLM (mm_xmx staging), coopmat 8x8x16, NTH=256 SIMD8, 0:0 spills. Replaced qkv / wo / gate_up / down; kernel projections stayed on DP4A. Kept at /tmp/a2/dflash_xmx.comp.attempt2.
+- Interleaved `--bench --pp 128 --tg 64 --dflash --draft-n 1` (IQ1_S requant-attn), draft ms/step, A1 DP4A vs XMX:
+  - attempt 1 (BM=64, BK=128, 4 K slices): 11.02 / 12.84, 11.30 / 13.06, 11.23 / 11.31 (XMX slower).
+  - attempt 2 (BM=32, BK=128, 8 K slices, 2x workgroups): 13.46 / 12.66, 13.34 / 13.97, 13.50 / 13.24 (parity).
+- Gate (block ≤ 3.0 ms, total ≤ 5.0 ms) not reached. With 8 tokens the four big matvecs are not the draft bottleneck on this path; next suspect is the ~75 barrier-separated small dispatches per draft (5 layers × ~15), i.e. per-dispatch latency, which XMX does not address.
