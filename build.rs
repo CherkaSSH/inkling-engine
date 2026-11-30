@@ -63,6 +63,27 @@ fn collect_variants() -> Vec<Variant> {
                 "moe_gu_q.comp",
                 vec![format!("-DTYPE_{t}"), format!("-DLPR={lpr}")],
             );
+            // qwen4exp: SwiGLU experts and a plain weighted down sum
+            add(
+                format!("moe_gu_silu_{t}_l{lpr}"),
+                "moe_gu_q.comp",
+                vec![format!("-DTYPE_{t}"), format!("-DLPR={lpr}"), "-DACT_SILU".into()],
+            );
+            for r in [1u32, 2] {
+                for nt in [1u32, 8] {
+                    add(
+                        format!("moe_down_plain_{t}_n{nt}_l{lpr}_r{r}"),
+                        "moe_down_q.comp",
+                        vec![
+                            format!("-DTYPE_{t}"),
+                            format!("-DNT={nt}"),
+                            format!("-DLPR={lpr}"),
+                            format!("-DR={r}"),
+                            "-DPLAIN".into(),
+                        ],
+                    );
+                }
+            }
             add(
                 format!("moe_gu_mm_{t}_l{lpr}"),
                 "moe_gu_mm.comp",

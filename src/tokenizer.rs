@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::die;
 use crate::gguf::GgufFile;
-use crate::unicode;
+use crate::unicode::{self, PreTokenizer};
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -11,6 +11,9 @@ pub struct Tokenizer {
     tok2id: HashMap<String, i32>,
     merge_rank: HashMap<String, i32>,
     specials: Vec<i32>, // sorted by length descending
+    pre: PreTokenizer,
+    /// inkling2: a pre-token that is itself a vocabulary entry skips the merges (llama.cpp ignore_merges)
+    ignore_merges: bool,
     pub eos: i32,
 }
 
@@ -44,12 +47,18 @@ impl Tokenizer {
             .collect();
         specials.sort_by(|&a, &b| tokens[b as usize].len().cmp(&tokens[a as usize].len()));
 
+        let (pre, ignore_merges) = match f.get_str("tokenizer.ggml.pre") {
+            "qwen35" => (PreTokenizer::Qwen35, false),
+            _ => (PreTokenizer::Gpt4o, true),
+        };
         Self {
             tokens,
             types,
             tok2id,
             merge_rank,
             specials,
+            pre,
+            ignore_merges,
             eos,
         }
     }
@@ -73,11 +82,12 @@ impl Tokenizer {
     }
 
     fn bpe(&self, word: &str, out: &mut Vec<i32>) {
-        // ignore_merges: a pre-token that is itself a vocabulary entry is emitted directly
-        let id = self.find(word);
-        if id >= 0 {
-            out.push(id);
-            return;
+        if self.ignore_merges {
+            let id = self.find(word);
+            if id >= 0 {
+                out.push(id);
+                return;
+            }
         }
         let mut sym: Vec<String> = word.chars().map(|c| c.to_string()).collect();
         let mut key = String::with_capacity(64);
@@ -123,7 +133,7 @@ impl Tokenizer {
             if s.is_empty() {
                 return;
             }
-            for w in unicode::split_and_byte_encode(s) {
+            for w in unicode::split_and_byte_encode(s, self.pre) {
                 self.bpe(&w, out);
             }
         };

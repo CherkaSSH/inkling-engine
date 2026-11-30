@@ -66,7 +66,7 @@ void main() {
             ag0 = subgroupClusteredAdd(ag0, LPR) * esc;
             au0 = subgroupClusteredAdd(au0, LPR) * esc;
             if (lane == 0u)
-                s_act[0][grp] = pc.beta * tanh_safe(ag0 / pc.beta) * sigmoidf(ag0) * (pc.lb * tanh_safe(au0 / pc.lb));
+                s_act[0][grp] = GLU(ag0, au0);
         } else {
             float ag[NT], au[NT];
             [[unroll]] for (uint j = 0; j < NT; ++j) { ag[j] = 0.0; au[j] = 0.0; }
@@ -88,7 +88,7 @@ void main() {
             }
             if (lane == 0u) {
                 [[unroll]] for (uint j = 0; j < NT; ++j)
-                    if (j < nt) s_act[j][grp] = pc.beta * tanh_safe(ag[j] / pc.beta) * sigmoidf(ag[j]) * (pc.lb * tanh_safe(au[j] / pc.lb));
+                    if (j < nt) s_act[j][grp] = GLU(ag[j], au[j]);
             }
         }
         barrier();

@@ -321,3 +321,25 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
 - Gate, IQ1_S `--requant-attn`, old binary vs new, `cmp`: prefill logits, `--ubatch 4` logits, greedy decode and `--stream 1024` greedy decode are **byte-identical**.
   - `--stream-standin` output differs, but it also differs run to run on the old binary (3 runs, 3 hashes), because the stand-in choice depends on which experts' async loads have finished.
 - New GPU unit tests (`src/route_tests.rs`, `cargo test --lib route_tests`) cover `topk` at 512 experts / 10 used / 37 tokens and `moe_route` at 512 experts / 3000 entries (counts, offsets, list membership, 64-entry tiles, indirect args). Both pass.
+
+### B2: `qwen4exp` loader, quant coverage, SwiGLU, tokenizer — DONE (gate met)
+- `src/qwen4/model.rs`:
+  - `Arch` (`Inkling2Loop` / `Qwen4Exp`) picks the code path in `main`. qwen4exp runs `src/qwen4/cli.rs`; the inkling path is unchanged.
+  - `Q4Params` parses every `qwen4exp.*` key used by llama.cpp `load_arch_hparams`: SSM, HC, indexer, compress ratios → `kpool`, M-RoPE sections, PLE hash arrays, and `full_attention_interval` → `is_recurrent`.
+  - `Q4Model::load` maps each tensor per layer type (GDN / QSA / PLE / MoE / shared expert / HC mixers / head). Merged reads: `ssm_beta|alpha`, `attn_k|v`, `indexer q|k`, per-expert `gate|up` and shared `gate|up`.
+  - Token embeddings and `per_layer_token_embd` stay in the mmap. Any tensor left unmapped is fatal.
+- Quant coverage:
+  - CPU dequant for Q5_0, Q5_K and IQ4_XS.
+  - Types without a GPU kernel (Q5_K, IQ4_XS, …) are upcast to F16 at load (`has_gpu_kernel`).
+  - `upload_mat` now concatenates expert tensors on the repack path.
+  - IQ2_S / IQ2_XS are not covered yet (needed only for some third-party checkpoints).
+- SwiGLU: a `GLU(g, u)` macro in `common.glsl`. With `-DACT_SILU` it is `silu(g)·u` (`moe_gu_silu_*` variants); the inkling SiTU expansion is unchanged.
+- `moe_down_q -DPLAIN` (`moe_down_plain_*`) gives the plain router-weighted expert sum without inkling's short-conv epilogue.
+- Tokenizer: `tokenizer.ggml.pre = qwen35` selects llama.cpp's QWEN35 regex and normal BPE merges. Inkling keeps GPT-4o + ignore_merges.
+  - The micro vocabulary is synthetic (`t0`…), so real-text parity and the Qwen3.8 chat template are checked at B7 against the real GGUF.
+- Shared-expert / io_uring overlap only matters with streamed experts and moves to B7 (the micro model is fully resident).
+- Gate:
+  - Both micro files (Q4_K_M and F16) load with 0 missing and 0 unmapped tensors (315 / 315).
+  - GPU weights 144,859,392 B against an estimate of 144,859,392 B (0.000% apart); the Vulkan allocation is 144,863,232 B. F16 file: 364,416,768 B, also exact.
+  - Inkling prefill logits, greedy and `--stream` greedy output are still byte-identical to the pre-B1 binary, and tokenization is unchanged.
+- Tool: `tools/ref_dump.cpp` (`/tmp/ref_dump`) writes every llama.cpp graph tensor matching a name prefix as f32; repeated names get `~1`, `~2`.

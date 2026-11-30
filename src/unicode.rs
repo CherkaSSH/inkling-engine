@@ -8,6 +8,19 @@ const GPT4O_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[
 static GPT4O_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(GPT4O_PATTERN).expect("invalid GPT-4o pre-tokenizer regex"));
 
+/// llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 (Qwen3.5 / Qwen3.8 tokenizer.json)
+const QWEN35_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+static QWEN35_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(QWEN35_PATTERN).expect("invalid Qwen3.5 pre-tokenizer regex"));
+
+/// Pre-tokenizer regex, from the GGUF `tokenizer.ggml.pre`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreTokenizer {
+    Gpt4o,
+    Qwen35,
+}
+
 struct ByteMaps {
     byte_to_char: [char; 256],
     byte_to_utf8: [String; 256],
@@ -61,15 +74,19 @@ pub fn cpt_to_byte(cpt: u32) -> Option<u8> {
     if v >= 0 { Some(v as u8) } else { None }
 }
 
-/// Split `text` with the GPT-4o pre-tokenizer regex and byte-encode each piece
+/// Split `text` with the pre-tokenizer regex and byte-encode each piece
 /// into GPT-2 byte-level UTF-8 (exact match with llama.cpp's `unicode_regex_split`).
-pub fn split_and_byte_encode(text: &str) -> Vec<String> {
+pub fn split_and_byte_encode(text: &str, pre: PreTokenizer) -> Vec<String> {
+    let re: &Regex = match pre {
+        PreTokenizer::Gpt4o => &GPT4O_RE,
+        PreTokenizer::Qwen35 => &QWEN35_RE,
+    };
     let maps = &*BYTE_MAPS;
     let mut out = Vec::new();
     let mut pos = 0usize;
     let len = text.len();
     while pos < len {
-        match GPT4O_RE.find_from_pos(text, pos) {
+        match re.find_from_pos(text, pos) {
             Ok(Some(m)) => {
                 if m.start() > pos {
                     // Emit any unmatched prefix verbatim (matches llama.cpp fallback)

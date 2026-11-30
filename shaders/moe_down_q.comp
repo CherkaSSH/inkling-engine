@@ -3,7 +3,7 @@
 //   workgroup = n_used (<= 16) subgroups of 16 lanes, subgroup s handles expert slot s; partial sums meet in
 //   shared memory.
 //   raw[t][c] = sum_slot wt[t][slot] * (W_e[c] . act[t][slot])
-//   y[t][c]   = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)
+//   y[t][c]   = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)   (PLAIN: y[t][c] = raw[t][c])
 // Within a subgroup, groups of LPR lanes own R consecutive rows; rows per workgroup = (16/LPR)*R.
 #include "common.glsl"
 #include "quant.glsl"
@@ -85,6 +85,11 @@ void main() {
             for (uint k = 0; k < pc.n_used; ++k) { precise const float a = s + part[k][t][tid]; s = a; }
             raw[t] = s;
         }
+#ifdef PLAIN
+        // qwen4exp: the router-weighted expert sum only
+        [[unroll]] for (uint t = 0; t < NT; ++t) if (t < pc.ntok) PF32(pc.Y).v[t * pc.M + row] = raw[t];
+        return;
+#endif
         const vec4 cw = PF32x4(pc.CW).v[row];
         const uint ch = pc.chan_off + row;
         float hist[3];

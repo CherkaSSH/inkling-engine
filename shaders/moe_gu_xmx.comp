@@ -161,9 +161,9 @@ void main() {
     if (8u * sg_n < nt) {
         for (int k = 0; k < acc_g0.length(); ++k) {
             const float g0 = acc_g0[k] * esc, u0 = acc_u0[k] * esc;
-            acc_g0[k] = pc.beta * tanh_safe(g0 / pc.beta) * sigmoidf(g0) * (pc.lb * tanh_safe(u0 / pc.lb));
+            acc_g0[k] = GLU(g0, u0);
             const float g1 = acc_g1[k] * esc, u1 = acc_u1[k] * esc;
-            acc_g1[k] = pc.beta * tanh_safe(g1 / pc.beta) * sigmoidf(g1) * (pc.lb * tanh_safe(u1 / pc.lb));
+            acc_g1[k] = GLU(g1, u1);
         }
         coopMatStore(acc_g0, s_a, (16u * sg_m) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(acc_g1, s_a, (16u * sg_m + 8u) * 64u + 8u * sg_n, 64u, gl_CooperativeMatrixLayoutRowMajor);

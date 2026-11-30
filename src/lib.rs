@@ -6,6 +6,7 @@ pub mod generate;
 pub mod gguf;
 pub mod iq1s_grid;
 pub mod model;
+pub mod qwen4;
 #[cfg(test)]
 mod route_tests;
 pub mod sampler;

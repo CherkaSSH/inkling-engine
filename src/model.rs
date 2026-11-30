@@ -12,14 +12,15 @@ use std::thread::JoinHandle;
 
 use crate::die;
 use crate::gguf::{
-    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_NVFP4, T_Q2_0, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0,
+    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q4_K, T_Q5_0, T_Q5_K,
+    T_Q6_K, T_Q8_0,
     qtype, row_bytes,
 };
 use crate::iq1s_grid::{K_IQ1S_GRID, repack_iq1s_block};
 use crate::util::{bf16_to_f32, f32_to_fp16, fp16_to_f32, now_s};
 use crate::vk::{VkBuffer, VkContext};
 
-const CHUNK_BYTES: usize = 2 << 30; // 2 GiB buffers (maxBufferSize is 4 GiB)
+pub(crate) const CHUNK_BYTES: usize = 2 << 30; // 2 GiB buffers (maxBufferSize is 4 GiB)
 const GIB: f64 = 1073741824.0;
 
 #[derive(Clone, Debug, Default)]
@@ -202,7 +203,7 @@ fn rd16(b: &[u8], off: usize) -> u16 {
 }
 
 #[inline]
-fn align256(n: usize) -> usize {
+pub(crate) fn align256(n: usize) -> usize {
     (n + 255) & !255usize
 }
 
@@ -224,7 +225,7 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
+pub(crate) fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
     match ty {
         T_F32 => {
             for i in 0..k {
@@ -297,8 +298,73 @@ fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
                 }
             }
         }
-        _ => die!("embedding type {} not supported on CPU", qtype(ty).name),
+        T_Q5_0 => {
+            for b in 0..k / 32 {
+                let blk = &src[b * 22..b * 22 + 22];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                for j in 0..16 {
+                    let h0 = (((qh >> j) << 4) & 0x10) as i32;
+                    let h1 = ((qh >> (j + 12)) & 0x10) as i32;
+                    y[b * 32 + j] = d * (((blk[6 + j] & 0xF) as i32 | h0) - 16) as f32;
+                    y[b * 32 + j + 16] = d * (((blk[6 + j] >> 4) as i32 | h1) - 16) as f32;
+                }
+            }
+        }
+        T_Q5_K => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 176..b * 176 + 176];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let dmin = fp16_to_f32(rd16(blk, 2));
+                let sc = &blk[4..16];
+                let qh = &blk[16..48];
+                let mut ql = &blk[48..];
+                let o = &mut y[b * 256..b * 256 + 256];
+                let (mut is, mut u1, mut u2) = (0, 1u8, 2u8);
+                for j in (0..256).step_by(64) {
+                    let (s0, m0) = get_scale_min_k4(is, sc);
+                    let (s1, m1) = get_scale_min_k4(is + 1, sc);
+                    for l in 0..32 {
+                        let h = if qh[l] & u1 != 0 { 16 } else { 0 };
+                        o[j + l] = d * s0 as f32 * ((ql[l] & 0xF) + h) as f32 - dmin * m0 as f32;
+                    }
+                    for l in 0..32 {
+                        let h = if qh[l] & u2 != 0 { 16 } else { 0 };
+                        o[j + 32 + l] = d * s1 as f32 * ((ql[l] >> 4) + h) as f32 - dmin * m1 as f32;
+                    }
+                    ql = &ql[32..];
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+        }
+        T_IQ4_XS => {
+            const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+            for b in 0..k / 256 {
+                let blk = &src[b * 136..b * 136 + 136];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let sh = rd16(blk, 2) as u32;
+                let sl = &blk[4..8];
+                for ib in 0..8 {
+                    let ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32 | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+                    let dl = d * (ls - 32) as f32;
+                    let qs = &blk[8 + 16 * ib..8 + 16 * ib + 16];
+                    let o = &mut y[b * 256 + 32 * ib..b * 256 + 32 * ib + 32];
+                    for j in 0..16 {
+                        o[j] = dl * KV[(qs[j] & 0xF) as usize] as f32;
+                        o[j + 16] = dl * KV[(qs[j] >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
+        _ => die!("type {} not supported on CPU", qtype(ty).name),
     }
+}
+
+/// Weight types the GPU matvec / matmul kernels read natively; others are upcast to F16 at load.
+pub(crate) fn has_gpu_kernel(ty: u32) -> bool {
+    matches!(ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16)
 }
 
 // ---- parallel helper ----------------------------------------------------------------------------
@@ -464,7 +530,7 @@ fn quantize_row_to_q4_k(ty: u32, src: &[u8], dst: &mut [u8], k: usize) {
 
 /// Compute repacked GPU plane sizes for one expert (or dense matrix) of shape [K, M]:
 /// returns (blk_row, es_q, es_s, es_h).
-fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64, u64, u64) {
+pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64, u64, u64) {
     let (blk_row, bq, bs, bh): (u32, u64, u64, u64);
     if ty == T_BF16 || ty == T_F16 {
         if !k.is_multiple_of(16) {
@@ -1436,22 +1502,22 @@ impl Drop for UringReader {
 
 // ---- GPU allocation -----------------------------------------------------------------------------
 
-struct Chunk {
+pub(crate) struct Chunk {
     buf: VkBuffer,
     used: usize,
 }
 
 /// Bump allocator over a pool of large Vulkan buffers.
-struct Allocator<'a> {
+pub(crate) struct Allocator<'a> {
     vk: &'a Arc<VkContext>,
     pool: &'a mut Vec<Chunk>,
     gpu_bytes: &'a mut usize,
     label: &'static str,
-    min_chunk: usize,
+    pub(crate) min_chunk: usize,
 }
 
 impl Allocator<'_> {
-    fn alloc(&mut self, bytes: usize) -> (u64, *mut u8) {
+    pub(crate) fn alloc(&mut self, bytes: usize) -> (u64, *mut u8) {
         let bytes = align256(bytes);
         if bytes > CHUNK_BYTES {
             die!("tensor of {bytes} bytes exceeds chunk size");
@@ -1467,7 +1533,7 @@ impl Allocator<'_> {
         a
     }
 
-    fn upload_f32(&mut self, file: &GgufFile, t: &GgufTensor) -> u64 {
+    pub(crate) fn upload_f32(&mut self, file: &GgufFile, t: &GgufTensor) -> u64 {
         if t.ty != T_F32 {
             die!("{}: expected f32", t.name);
         }
@@ -1478,7 +1544,7 @@ impl Allocator<'_> {
     }
 }
 
-fn dense_alloc<'a>(vk: &'a Arc<VkContext>, pool: &'a mut Vec<Chunk>, gpu_bytes: &'a mut usize) -> Allocator<'a> {
+pub(crate) fn dense_alloc<'a>(vk: &'a Arc<VkContext>, pool: &'a mut Vec<Chunk>, gpu_bytes: &'a mut usize) -> Allocator<'a> {
     Allocator { vk, pool, gpu_bytes, label: "weights", min_chunk: 256 << 20 }
 }
 
@@ -1488,7 +1554,7 @@ fn moe_alloc<'a>(vk: &'a Arc<VkContext>, pool: &'a mut Vec<Chunk>, gpu_bytes: &'
 
 /// `--requant-attn` sidecar cache: Q4_K planes of requantized matrices, one file per matrix, in a directory
 /// keyed by the model file (size, mtime, first 64 KiB) and the quantizer version.
-struct RequantQ4k {
+pub(crate) struct RequantQ4k {
     dir: Option<PathBuf>,
 }
 
@@ -1533,7 +1599,7 @@ fn write_cached(path: &Path, data: &[u8]) {
     }
 }
 
-fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: Option<&RequantQ4k>, al: &mut Allocator) -> GpuMat {
+pub(crate) fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: Option<&RequantQ4k>, al: &mut Allocator) -> GpuMat {
     let p0 = parts[0];
     let mut m = GpuMat { k: p0.ne[0] as u32, ..Default::default() };
     let e_cnt = p0.ne[2];
@@ -1544,16 +1610,15 @@ fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: 
         }
         mm += p.ne[1];
     }
-    if e_cnt > 1 && parts.len() > 1 {
-        die!("cannot concatenate expert tensors");
-    }
     m.m = mm as u32;
     let ty = p0.ty;
     let kk = m.k as usize;
+    let force_f16 = force_f16 || !has_gpu_kernel(ty);
+    // the f16 and requant paths lay rows out by part only; per-expert concatenation goes through repack_rows
+    if e_cnt > 1 && parts.len() > 1 && (ty == T_F32 || force_f16 || requant.is_some()) {
+        die!("{}: cannot concatenate expert tensors of type {}", p0.name, qtype(ty).name);
+    }
     if ty == T_F32 || force_f16 {
-        if ty != T_F32 && ty != T_F16 && ty != T_BF16 {
-            die!("{}: cannot convert {} to f16", p0.name, qtype(ty).name);
-        }
         m.ty = T_F16;
         m.blk_row = m.k / 16;
         m.es_q = mm as u64 * m.k as u64 * 2;
@@ -1584,10 +1649,18 @@ fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: 
                                 *d = f32_to_fp16(bf16_to_f32(rd16(s, 2 * i)));
                             }
                         }
-                        _ => {
+                        T_F16 => {
                             let s = &data[r * kk * 2..(r + 1) * kk * 2];
                             for (i, d) in dst.iter_mut().enumerate() {
                                 *d = rd16(s, 2 * i);
+                            }
+                        }
+                        _ => {
+                            let rb = row_bytes(pty, kk as i64);
+                            let mut x = vec![0f32; kk];
+                            dequant_row(pty, &data[r * rb..(r + 1) * rb], &mut x, kk);
+                            for (d, &v) in dst.iter_mut().zip(&x) {
+                                *d = f32_to_fp16(v);
                             }
                         }
                     }

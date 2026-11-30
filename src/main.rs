@@ -7,6 +7,7 @@ use std::sync::Arc;
 use inkling::chat::effort_text;
 use inkling::die;
 use inkling::dflash::DFlash;
+use inkling::qwen4::model::Arch;
 use inkling::dspark::Dspark;
 use inkling::engine::{Engine, KvType};
 use inkling::generate::{Drafter, decode_tokens, warmup_engine};
@@ -273,6 +274,16 @@ fn main() {
 
 fn real_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
+    if let Some(i) = argv.iter().position(|a| a == "-m")
+        && let Some(p) = argv.get(i + 1)
+    {
+        let path = expand(p);
+        if std::path::Path::new(&path).exists()
+            && Arch::of(&inkling::gguf::GgufFile::open(&path)) == Arch::Qwen4Exp
+        {
+            return inkling::qwen4::cli::run(&argv, &path);
+        }
+    }
     let argc = argv.len();
     let mut model_path = K_DEFAULT_MODEL.to_string();
     let mut dspark_path = String::new();

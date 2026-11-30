@@ -34,6 +34,13 @@ layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer PCF
 
 float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
 
+// MoE gated unit: SwiGLU silu(g) * u with ACT_SILU (qwen4exp), else inkling's SiTU (push constants beta, lb)
+#ifdef ACT_SILU
+#define GLU(g, u) ((g) / (1.0 + exp(-(g))) * (u))
+#else
+#define GLU(g, u) (pc.beta * tanh_safe((g) / pc.beta) * sigmoidf(g) * (pc.lb * tanh_safe((u) / pc.lb)))
+#endif
+
 // tanh that stays finite for large |x| (GLSL tanh may produce NaN via exp overflow on some drivers)
 float tanh_safe(float x) {
     float e = exp(-2.0 * abs(x));

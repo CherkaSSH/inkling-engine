@@ -1,5 +1,5 @@
 #version 460
-// MoE gate/up for the selected experts (DP4A on the int8 input blob), SiTU, and int8 quantization of
+// MoE gate/up for the selected experts (DP4A on the int8 input blob), GLU (SiTU or SwiGLU), and int8 quantization of
 // the activations for the down projection.
 //   grid: x = 32-row tiles over n_ff, y = expert slot, z = token; workgroup = 16 lane groups of LPR lanes,
 //   each owning 2 gate rows + their 2 up rows, so a workgroup produces exactly one 32-element block.
@@ -58,8 +58,8 @@ void main() {
     ga = subgroupClusteredAdd(ga, LPR) * esc; gb = subgroupClusteredAdd(gb, LPR) * esc;
     ua = subgroupClusteredAdd(ua, LPR) * esc; ub = subgroupClusteredAdd(ub, LPR) * esc;
     if (lane == 0u) {
-        s_act[grp * 2u] = pc.beta * tanh_safe(ga / pc.beta) * sigmoidf(ga) * (pc.lb * tanh_safe(ua / pc.lb));
-        s_act[grp * 2u + 1u] = pc.beta * tanh_safe(gb / pc.beta) * sigmoidf(gb) * (pc.lb * tanh_safe(ub / pc.lb));
+        s_act[grp * 2u] = GLU(ga, ua);
+        s_act[grp * 2u + 1u] = GLU(gb, ub);
     }
     barrier();
     if (tid == 0u) {
