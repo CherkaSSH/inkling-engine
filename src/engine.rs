@@ -142,7 +142,8 @@ pub(crate) struct RouterMmPush {
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)]
 pub(crate) struct TopkPush {
-    pub logits: u64, pub bias: u64, pub ids: u64, pub wts: u64, pub n_expert: u32, pub scale: f32,
+    pub logits: u64, pub bias: u64, pub ids: u64, pub wts: u64, pub n_expert: u32, pub scale: f32, pub n_used: u32,
+    pub pad: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -150,7 +151,7 @@ pub(crate) struct TopkPush {
 pub(crate) struct RouterPush {
     pub w: u64, pub x: u64, pub y: u64, pub bias: u64, pub ids: u64, pub wts: u64, pub counter: u64,
     pub k: u32, pub m: u32, pub blk_row: u32, pub ntok: u32, pub xstride: u32, pub nwg: u32,
-    pub scale: f32, pub pad: f32,
+    pub scale: f32, pub n_used: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -223,7 +224,7 @@ const _: () = {
     assert!(size_of::<AttnPrefillPush>() == 88);
     assert!(size_of::<CombPush>() == 40);
     assert!(size_of::<RouterMmPush>() == 48);
-    assert!(size_of::<TopkPush>() == 40);
+    assert!(size_of::<TopkPush>() == 48);
     assert!(size_of::<RouterPush>() == 88);
     assert!(size_of::<RoutePush>() == 64);
     assert!(size_of::<GuMmPush>() == 152);
@@ -238,6 +239,9 @@ pub(crate) const QKV_STRIDE: u32 = 8664;
 pub(crate) const CONV_CH: u32 = 6656;
 pub(crate) const MV_WG: u32 = 64; // matvec workgroup size
 pub(crate) const R_ROWS: u32 = 2; // rows per lane group
+/// routing limits of the router / topk / moe_route / moe_down_q shaders and the CPU streaming bookkeeping
+pub(crate) const MAX_EXPERT: usize = 512;
+pub(crate) const MAX_USED: usize = 16;
 pub(crate) const MOE_MM_MAX: usize = 64; // max tokens for DP4A moe_gu_mm/moe_down_mm (guarantees <=1 64-entry tile/expert)
 
 /// int8 activation blob bytes for K elements: K quants + K/16 (scale, sum) pairs
@@ -371,6 +375,10 @@ pub struct Engine {
     pub(crate) out_logits: VkBuffer,
     pub(crate) taps_buf: Option<VkBuffer>,
     pub(crate) ids_host: Option<VkBuffer>,
+    pub(crate) ihl: IdsHostLayout,
+    /// byte offsets of the speculative router outputs in b_logit and b_ids / b_wts
+    spec_logit_off: u64,
+    spec_ids_off: u64,
     pub(crate) slot_tbl: Option<VkBuffer>,
     /// prompt-cache checkpoints
     pub(crate) saved: Vec<Option<VkBuffer>>,
@@ -493,6 +501,35 @@ struct ActLayout {
     total: usize,
 }
 
+/// Byte offset of the speculative next-layer router logits within `b_logit` (past one token's logits).
+fn spec_logit_off(hp: &HParams) -> usize {
+    (hp.n_expert * 4).next_multiple_of(256)
+}
+
+/// Byte offset of the speculative router ids / weights within `b_ids` / `b_wts` (past one token's).
+fn spec_ids_off(hp: &HParams) -> usize {
+    (hp.n_expert_used * 4).next_multiple_of(64)
+}
+
+/// Byte layout of the host-visible `ids_host` readback (streamed MoE): routing ids for a full chunk, then the
+/// decode step's weights, the speculative next-layer router logits and the current router logits.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdsHostLayout {
+    pub wts: usize,
+    pub spec: usize,
+    pub cur: usize,
+    pub total: usize,
+}
+
+impl IdsHostLayout {
+    fn new(max_t: usize, n_used: usize, n_expert: usize) -> Self {
+        let wts = (max_t * n_used * 4).next_multiple_of(64);
+        let spec = (wts + n_used * 4).next_multiple_of(64);
+        let cur = (spec + n_expert * 4).next_multiple_of(64);
+        Self { wts, spec, cur, total: cur + n_expert * 4 }
+    }
+}
+
 impl ActLayout {
     fn new(hp: &HParams, t: usize) -> Self {
         let e = hp.n_embd;
@@ -528,24 +565,25 @@ impl ActLayout {
             r: take(t * 384 * 4),
             attn: take(t * 3072 * 4),
             part: take((Engine::NT * Engine::NSPLIT_MAX).max(t) * 24 * 130 * 4),
-            logit: take(t * 128 * 4),
-            ids: take(t * 8 * 4),
-            wts: take(t * 8 * 4),
+            // decode also holds the speculative next-layer router outputs past the current ones
+            logit: take((t * hp.n_expert * 4).max(spec_logit_off(hp) + hp.n_expert * 4)),
+            ids: take((t * hp.n_expert_used * 4).max(spec_ids_off(hp) + hp.n_expert_used * 4)),
+            wts: take((t * hp.n_expert_used * 4).max(spec_ids_off(hp) + hp.n_expert_used * 4)),
             counter: take(64),
             fin: take(v),
             xnq: take(t * 3 * blob(e as u32) as usize),
             moeq: take(t * blob(e as u32) as usize),
             attnq: take(t * blob(3072) as usize),
-            actq: take(t * 8 * blob(hp.n_ff_exp as u32) as usize),
+            actq: take(t * hp.n_expert_used * blob(hp.n_ff_exp as u32) as usize),
             finq: take(t * blob(e as u32) as usize),
             x16: take(t * (3 * e).max(3072) * 2), // f16 activations for the XMX matmuls
-            act16: take(t * 8 * hp.n_ff_exp * 2), // f16 MoE intermediate activations for XMX
+            act16: take(t * hp.n_expert_used * hp.n_ff_exp * 2), // f16 MoE intermediate activations for XMX
             cnt: take(hp.n_expert * 4),
             off: take(hp.n_expert * 4),
-            list: take(t * 8 * 4),
-            tiles: take((t * 8 / 32 + hp.n_expert + 16) * 4),
+            list: take(t * hp.n_expert_used * 4),
+            tiles: take((t * hp.n_expert_used / 32 + hp.n_expert + 16) * 4),
             ind: take(64),
-            mo: take(8 * v),
+            mo: take(hp.n_expert_used * v),
             total: 0,
         };
         l.total = off;
@@ -582,6 +620,9 @@ impl Engine {
             die!("--ubatch must be 1..{}", Self::MAX_T);
         }
         let hp = m.hp.clone();
+        if hp.n_expert > MAX_EXPERT || hp.n_expert_used > MAX_USED || hp.n_expert_used > hp.n_expert {
+            die!("MoE {} experts / {} used exceeds the kernels' {MAX_EXPERT} / {MAX_USED}", hp.n_expert, hp.n_expert_used);
+        }
         let n_slots = hp.n_slots();
         let t = Self::alloc_t(ubatch);
         let swa_cells = hp.n_swa + t;
@@ -633,6 +674,7 @@ impl Engine {
         }
         let out_logits = vk.alloc(Self::NT * hp.n_vocab_padded * 4, "logits", true);
         let has_streamed = m.has_streamed();
+        let ihl = IdsHostLayout::new(t, hp.n_expert_used, hp.n_expert);
         let mut ids_host = None;
         let mut slot_tbl = None;
         let mut prefetch_k = 6;
@@ -640,7 +682,7 @@ impl Engine {
         let mut prefetch_res = true;
         let mut prefetch_mix = false;
         if has_streamed {
-            ids_host = Some(vk.alloc(t * hp.n_expert_used * 4, "moe ids host", true));
+            ids_host = Some(vk.alloc(ihl.total, "moe ids host", true));
             slot_tbl = Some(vk.alloc(2 * hp.n_expert * 8, "moe slot table", false));
             if let Ok(v) = std::env::var("INKLING_PREFETCH_K") {
                 prefetch_k = atoi(&v).clamp(0, 16);
@@ -730,6 +772,9 @@ impl Engine {
             out_logits,
             taps_buf: None,
             ids_host,
+            ihl,
+            spec_logit_off: spec_logit_off(&hp) as u64,
+            spec_ids_off: spec_ids_off(&hp) as u64,
             slot_tbl,
             saved: Vec::new(),
             kv_bufs,
@@ -1137,10 +1182,10 @@ impl Engine {
         let rp = RouterPush {
             w: tl.router.q,
             x: x_addr,
-            y: self.b_logit + 512,
+            y: self.b_logit + self.spec_logit_off,
             bias: tl.probs_b,
-            ids: self.b_ids + 64,
-            wts: self.b_wts + 64,
+            ids: self.b_ids + self.spec_ids_off,
+            wts: self.b_wts + self.spec_ids_off,
             counter: self.b_counter,
             k: tl.router.k,
             m: tl.router.m,
@@ -1149,7 +1194,7 @@ impl Engine {
             xstride: self.hp.n_embd as u32,
             nwg: tl.router.m.div_ceil(2),
             scale: self.hp.expert_scale,
-            pad: 0.0,
+            n_used: self.hp.n_expert_used as u32,
         };
         let p = self.pipe("router_n1", 16, 16, &[]);
         self.dispatch(&p, &rp, rp.nwg, 1, 1, true);
@@ -1158,10 +1203,10 @@ impl Engine {
     fn issue_prefetch(&mut self, m: &mut Model, target_ip: usize) {
         let ne = self.hp.n_expert;
         let host = self.ids_host.as_ref().unwrap().host;
-        // SAFETY: ids_host holds max_t * n_expert_used u32s; the speculative logits sit at byte 64
-        let plg = unsafe { std::slice::from_raw_parts(host.add(64) as *const f32, ne) };
+        // SAFETY: ids_host is sized by ihl; the speculative logits were just copied to ihl.spec
+        let plg = unsafe { std::slice::from_raw_parts(host.add(self.ihl.spec) as *const f32, ne) };
         let pb = &m.layers[target_ip].probs_b_cpu;
-        let mut sc = [(0.0f32, 0u32); 128];
+        let mut sc = [(0.0f32, 0u32); MAX_EXPERT];
         for e in 0..ne {
             let p = 1.0f32 / (1.0 + (-plg[e]).exp());
             sc[e] = (p + pb[e], e as u32);
@@ -1482,7 +1527,7 @@ impl Engine {
                 // one 16-lane group per workgroup (2 rows): 64 workgroups keep the 1.2 MB of router weights streaming
                 nwg: l.router.m.div_ceil(2),
                 scale: self.hp.expert_scale,
-                pad: 0.0,
+                n_used: self.hp.n_expert_used as u32,
             };
             let pp = self.pipe(&format!("router_n{nt}"), if nt == 1 { 16 } else { 32 }, 16, &[]);
             self.dispatch(&pp, &p, p.nwg, 1, 1, true);
@@ -1507,6 +1552,8 @@ impl Engine {
                 wts: self.b_wts,
                 n_expert: self.hp.n_expert as u32,
                 scale: self.hp.expert_scale,
+                n_used: self.hp.n_expert_used as u32,
+                pad: 0,
             };
             let pp = self.pipe("topk", 32, 32, &[]);
             self.dispatch(&pp, &k, ntok32, 1, 1, true);
@@ -1566,6 +1613,7 @@ impl Engine {
             self.vk.barrier_full(self.cb);
             let ih = self.ids_host.as_ref().unwrap();
             let (ih_buf, ih_host) = (ih.buf, ih.host);
+            let ihl = self.ihl;
             let act_addr = self.act.addr;
             let mut rs = [avk::BufferCopy::default(); 4];
             let mut n_rs = 0;
@@ -1575,20 +1623,20 @@ impl Engine {
             };
             region(self.b_ids - act_addr, 0, ntok as u64 * n_used as u64 * 4);
             if do_approx {
-                region(self.b_wts - act_addr, 32, n_used as u64 * 4);
+                region(self.b_wts - act_addr, ihl.wts as u64, n_used as u64 * 4);
             }
             if prefetch_ip.is_some() {
-                region(self.b_logit + 512 - act_addr, 64, n_expert as u64 * 4);
+                region(self.b_logit + self.spec_logit_off - act_addr, ihl.spec as u64, n_expert as u64 * 4);
             }
             if do_approx && self.stream_standin > 0.0 {
-                region(self.b_logit - act_addr, 576, n_expert as u64 * 4);
+                region(self.b_logit - act_addr, ihl.cur as u64, n_expert as u64 * 4);
             }
             // SAFETY: recording command buffer, live buffers, in-bounds regions
             unsafe { self.vk.device().cmd_copy_buffer(self.cb, self.act.buf, ih_buf, &rs[..n_rs]) };
             self.flush_cb(m);
             let ts0 = now_s();
-            let mut cnt = [0u16; 128];
-            let mut uniq = [0u32; 128];
+            let mut cnt = [0u16; MAX_EXPERT];
+            let mut uniq = [0u32; MAX_EXPERT];
             let mut n_uniq = 0usize;
             if do_approx {
                 m.poll_prefetch();
@@ -1596,13 +1644,13 @@ impl Engine {
                 let ne = self.hp.n_expert;
                 let mut ids_loc = [0u32; 16];
                 let mut wts_loc = [0f32; 16];
-                // SAFETY: ids_host holds >= 576 + 4 * n_expert bytes; regions above were just copied
+                // SAFETY: ids_host is sized by ihl; the regions above were just copied
                 unsafe {
                     std::ptr::copy_nonoverlapping(ih_host as *const u32, ids_loc.as_mut_ptr(), nu);
-                    std::ptr::copy_nonoverlapping(ih_host.add(32) as *const f32, wts_loc.as_mut_ptr(), nu);
+                    std::ptr::copy_nonoverlapping(ih_host.add(ihl.wts) as *const f32, wts_loc.as_mut_ptr(), nu);
                 }
                 let mut modified = false;
-                let mut used = [false; 128];
+                let mut used = [false; MAX_EXPERT];
                 for &id in &ids_loc[..nu] {
                     if (id as usize) < ne {
                         used[id as usize] = true;
@@ -1614,10 +1662,10 @@ impl Engine {
                     let gap_mode = *STANDIN_GAP;
                     let rewt_mode = *STANDIN_REWT;
                     // SAFETY: see above
-                    let lg = unsafe { std::slice::from_raw_parts(ih_host.add(576) as *const f32, ne) };
+                    let lg = unsafe { std::slice::from_raw_parts(ih_host.add(ihl.cur) as *const f32, ne) };
                     let pb = &m.layers[ip].probs_b_cpu;
-                    let mut prob = [0f32; 128];
-                    let mut sel = [0f32; 128];
+                    let mut prob = [0f32; MAX_EXPERT];
+                    let mut sel = [0f32; MAX_EXPERT];
                     for e in 0..ne {
                         prob[e] = 1.0f32 / (1.0 + (-lg[e]).exp());
                         sel[e] = prob[e] + pb[e];
@@ -1761,8 +1809,8 @@ impl Engine {
             self.dispatch_spec_router(m, nip, blocks);
             self.vk.barrier_full(self.cb);
             let r1 = [avk::BufferCopy {
-                src_offset: self.b_logit + 512 - self.act.addr,
-                dst_offset: 64,
+                src_offset: self.b_logit + self.spec_logit_off - self.act.addr,
+                dst_offset: self.ihl.spec as u64,
                 size: n_expert as u64 * 4,
             }];
             let ih_buf = self.ids_host.as_ref().unwrap().buf;
@@ -1836,7 +1884,7 @@ impl Engine {
                 pad2: 0,
             };
             let rpw = 16 / lpr_d * R_ROWS;
-            let pp = self.pipe(&format!("moe_down_{}_n{nt}_l{lpr_d}_r{R_ROWS}", moe_tname(&wd)), 128, 16, &[]);
+            let pp = self.pipe(&format!("moe_down_{}_n{nt}_l{lpr_d}_r{R_ROWS}", moe_tname(&wd)), 16 * n_used, 16, &[]);
             self.dispatch(&pp, &d, wd.m.div_ceil(rpw), 1, 1, true);
         } else if ntok > MOE_MM_MAX {
             // XMX MoE grouped by expert: 64-entry tile worklist + indirect dispatch
@@ -2242,7 +2290,7 @@ impl Engine {
                 for r in [1u32, 2] {
                     let rpw = 16 / lpr * r;
                     let name = format!("moe_down_{}_n1_l{lpr}_r{r}", tname(w.ty));
-                    self.kb_run("moe_down", &name, 128, as_bytes(&p), w.m.div_ceil(rpw), 1, bytes);
+                    self.kb_run("moe_down", &name, 16 * self.hp.n_expert_used as u32, as_bytes(&p), w.m.div_ceil(rpw), 1, bytes);
                 }
             }
         }

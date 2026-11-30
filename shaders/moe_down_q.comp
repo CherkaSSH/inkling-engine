@@ -1,13 +1,14 @@
 #version 460
 // MoE down projection (DP4A on int8 activation blobs), router-weighted sum, then the FFN short-conv + residual.
-//   workgroup = 8 subgroups of 16 lanes, subgroup s handles expert slot s; partial sums meet in shared memory.
+//   workgroup = n_used (<= 16) subgroups of 16 lanes, subgroup s handles expert slot s; partial sums meet in
+//   shared memory.
 //   raw[t][c] = sum_slot wt[t][slot] * (W_e[c] . act[t][slot])
 //   y[t][c]   = res[t][c] + (raw[t] + sum_k cw[c][k] * raw(t-3+k)) / sqrt(5)
 // Within a subgroup, groups of LPR lanes own R consecutive rows; rows per workgroup = (16/LPR)*R.
 #include "common.glsl"
 #include "quant.glsl"
 
-layout(local_size_x_id = 0) in;   // must be 128 (8 slots x 16 lanes)
+layout(local_size_x_id = 0) in;   // must be 16 * n_used (one 16-lane subgroup per slot)
 
 layout(push_constant) uniform PC {
     uint64_t Wq, Ws, Wh, Wg;
@@ -26,7 +27,7 @@ uint64_t g_x;   // activation blob of the current (token, slot)
 #include "quantq.glsl"
 
 const uint RPW = (16u / LPR) * R;
-shared float part[8][NT][RPW];
+shared float part[16][NT][RPW];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -81,7 +82,7 @@ void main() {
         float raw[NT];
         [[unroll]] for (uint t = 0; t < NT; ++t) {
             float s = 0.0;
-            [[unroll]] for (uint k = 0; k < 8u; ++k) { precise const float a = s + part[k][t][tid]; s = a; }
+            for (uint k = 0; k < pc.n_used; ++k) { precise const float a = s + part[k][t][tid]; s = a; }
             raw[t] = s;
         }
         const vec4 cw = PF32x4(pc.CW).v[row];

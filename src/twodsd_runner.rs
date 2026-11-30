@@ -9,7 +9,7 @@ use ash::vk as avk;
 use crate::die;
 use crate::engine::{
     CombPush, CtrlPush, DMmPush, DnXmxPush, Engine, GuMmPush, GuPush, GuXmxPush, KvType, MvqEpi, QKV_STRIDE,
-    RoutePush, RouterMmPush, RouterPush, TopkPush, CONV_CH, MV_WG, R_ROWS, blob, lpr_for, moe_tname, states_with,
+    RoutePush, RouterMmPush, RouterPush, TopkPush, CONV_CH, MAX_EXPERT, MV_WG, R_ROWS, blob, lpr_for, moe_tname, states_with,
 };
 use crate::model::{HParams, Model};
 use crate::twodsd_drafter::TwodsdDrafter;
@@ -1294,7 +1294,7 @@ impl TwodsdRunner {
                 xstride: emb,
                 nwg: l.router.m.div_ceil(2),
                 scale: hp.expert_scale,
-                pad: 0.0,
+                n_used: hp.n_expert_used as u32,
             };
             e.push(&format!("router_n{nt}"), if nt == 1 { 16 } else { 32 }, 16, &rp, rp.nwg, 1, 1, true);
         } else {
@@ -1316,6 +1316,8 @@ impl TwodsdRunner {
                 wts: e.b_wts,
                 n_expert: hp.n_expert as u32,
                 scale: hp.expert_scale,
+                n_used: hp.n_expert_used as u32,
+                pad: 0,
             };
             e.push("topk", 32, 32, &kp, nrows32, 1, 1, true);
         }
@@ -1364,8 +1366,8 @@ impl TwodsdRunner {
             unsafe { self.vk.device().cmd_copy_buffer(e.cb, e.act.buf, ih_buf, &rc) };
             e.flush_cb(m);
             let ts0 = now_s();
-            let mut cnt = [0u16; 128];
-            let mut uniq = [0u32; 128];
+            let mut cnt = [0u16; MAX_EXPERT];
+            let mut uniq = [0u32; MAX_EXPERT];
             let mut n_uniq = 0usize;
             let n_entries = n_rows * hp.n_expert_used;
             // SAFETY: ids_host holds MAX_T * n_expert_used u32s, just copied

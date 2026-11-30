@@ -1,7 +1,7 @@
 #version 460
 // MoE router: f16 weights x f32 (normalized) input for ntok tokens in tiles of NT, logits -> Y; the last
-// workgroup to finish selects per token the top-8 experts by sigmoid(logit) + bias and writes ids and
-// weights = sigmoid(logit) / sum * scale.
+// workgroup to finish selects per token the top-n_used experts by sigmoid(logit) + bias and writes ids and
+// weights = sigmoid(logit) / sum * scale. n_expert <= MAX_EXPERT (512) and n_used <= MAX_USED (16), subgroup >= 16.
 #include "common.glsl"
 #include "quant.glsl"
 
@@ -11,11 +11,15 @@ layout(push_constant) uniform PC {
     uint64_t W, X, Y, BIAS, IDS, WTS, COUNTER;
     uint K, M, blk_row, ntok;
     uint xstride, nwg;
-    float scale, pad;
+    float scale; uint n_used;
 } pc;
 
+#define MAX_EXPERT 512u
+#define MAX_USED 16u
+#define MAX_PER (MAX_EXPERT / 16u)
+
 shared bool s_last;
-shared float s_logit[128];
+shared float s_logit[MAX_EXPERT];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -58,20 +62,24 @@ void main() {
     barrier();
     if (!s_last) return;
     memoryBarrierBuffer();
-    const uint sg = gl_SubgroupSize, per = 128u / sg;
+    const uint sg = gl_SubgroupSize, per = (pc.M + sg - 1u) / sg;
     for (uint t = 0; t < pc.ntok; ++t) {
-        for (uint i = tid; i < 128u; i += gl_WorkGroupSize.x) s_logit[i] = PCF32(pc.Y).v[t * pc.M + i];
+        for (uint i = tid; i < pc.M; i += gl_WorkGroupSize.x) s_logit[i] = PCF32(pc.Y).v[t * pc.M + i];
         barrier();
         if (tid < sg) {
-            float sel[128 / 8], prob[128 / 8];
+            float sel[MAX_PER], prob[MAX_PER];
             for (uint j = 0; j < per; ++j) {
                 const uint e = tid + j * sg;
-                prob[j] = sigmoidf(s_logit[e]);
-                sel[j] = prob[j] + PF32(pc.BIAS).v[e];
+                prob[j] = 0.0;
+                sel[j] = -1e30;
+                if (e < pc.M) {
+                    prob[j] = sigmoidf(s_logit[e]);
+                    sel[j] = prob[j] + PF32(pc.BIAS).v[e];
+                }
             }
-            float wsum = 0.0, wsel[8];
-            uint isel[8];
-            for (uint k = 0; k < 8u; ++k) {
+            float wsum = 0.0, wsel[MAX_USED];
+            uint isel[MAX_USED];
+            for (uint k = 0; k < pc.n_used; ++k) {
                 float best = -1e30; uint bj = 0u;
                 for (uint j = 0; j < per; ++j) if (sel[j] > best) { best = sel[j]; bj = j; }
                 const float gmax = subgroupMax(best);
@@ -84,9 +92,9 @@ void main() {
             }
             if (tid == 0u) {
                 const float inv = pc.scale / (wsum + 1e-20);
-                for (uint k = 0; k < 8u; ++k) {
-                    PU32(pc.IDS).v[t * 8u + k] = isel[k];
-                    PF32(pc.WTS).v[t * 8u + k] = wsel[k] * inv;
+                for (uint k = 0; k < pc.n_used; ++k) {
+                    PU32(pc.IDS).v[t * pc.n_used + k] = isel[k];
+                    PF32(pc.WTS).v[t * pc.n_used + k] = wsel[k] * inv;
                 }
             }
         }

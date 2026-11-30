@@ -10,13 +10,14 @@ layout(push_constant) uniform PC {
     uint n_entries, n_expert, n_gu_blk, n_dn_blk;
 } pc;
 
-shared uint s_cnt[128];
-shared uint s_off[128];
-shared uint s_toff[128];
+// n_expert <= 512: 6 KiB of shared memory
+shared uint s_cnt[512];
+shared uint s_off[512];
+shared uint s_toff[512];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    if (tid < pc.n_expert) s_cnt[tid] = 0u;
+    for (uint e = tid; e < pc.n_expert; e += 256u) s_cnt[e] = 0u;
     barrier();
     for (uint i = tid; i < pc.n_entries; i += 256u) atomicAdd(s_cnt[PU32(pc.IDS).v[i]], 1u);
     barrier();
@@ -35,14 +36,14 @@ void main() {
         }
     }
     barrier();
-    if (tid < pc.n_expert) {
-        const uint c = s_cnt[tid];
-        PU32(pc.CNT).v[tid] = c;
-        PU32(pc.OFF).v[tid] = s_off[tid];
+    for (uint e = tid; e < pc.n_expert; e += 256u) {
+        const uint c = s_cnt[e];
+        PU32(pc.CNT).v[e] = c;
+        PU32(pc.OFF).v[e] = s_off[e];
         if (pc.TILES != 0ul) {
-            const uint tb = s_toff[tid];
+            const uint tb = s_toff[e];
             for (uint j0 = 0u, k = 0u; j0 < c; j0 += 64u, ++k)
-                PU32(pc.TILES).v[tb + k] = (tid << 16) | j0;
+                PU32(pc.TILES).v[tb + k] = (e << 16) | j0;
         }
     }
     barrier();

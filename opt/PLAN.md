@@ -305,3 +305,19 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - QSA layers: `attn_q` [768, 2·24·256], with q and gate interleaved per head.
   - GDN layers: `attn_qkv` [768, 2048] + `attn_gate` (z) [768, 1024].
   - HC: `hc_{attn,ffn}_{norm,down,up,inject}` per layer, plus the head mixer `output_hc_{norm,down,up}`; there is no `output_norm`.
+
+### B1: lift the 128-expert / 8-slot limits — DONE
+- Shaders:
+  - `topk`: up to 512 experts per 32-lane subgroup, `n_used` from push constants.
+  - `router` (n1 / n8): 512-entry shared logits, `n_used` replaces the push-constant pad.
+  - `moe_route`: 512-entry shared tables (6 KiB) with stride-256 loops, so experts 256..511 are no longer dropped.
+  - `moe_down_q`: workgroup = 16 · n_used lanes and a 16-slot partial array; the slot sum keeps the same order.
+- Engine:
+  - `MAX_EXPERT = 512`, `MAX_USED = 16`, enforced at `Engine::new`.
+  - Activation layout sizes `logit`, `ids`, `wts`, `actq`, `act16`, `list`, `tiles` and `mo` from `n_expert` / `n_expert_used`.
+  - Speculative router outputs sit at `spec_logit_off` / `spec_ids_off` (512 / 64 bytes at 128 / 8, as before).
+  - `ids_host` uses an explicit `IdsHostLayout` (ids | wts | spec logits | current logits) sized from `max_t`, `n_used` and `n_expert`. The old fixed byte offsets 32 / 64 / 576 are gone.
+  - CPU streaming scratch arrays are `[_; MAX_EXPERT]`, also in `twodsd_runner`.
+- Gate, IQ1_S `--requant-attn`, old binary vs new, `cmp`: prefill logits, `--ubatch 4` logits, greedy decode and `--stream 1024` greedy decode are **byte-identical**.
+  - `--stream-standin` output differs, but it also differs run to run on the old binary (3 runs, 3 hashes), because the stand-in choice depends on which experts' async loads have finished.
+- New GPU unit tests (`src/route_tests.rs`, `cargo test --lib route_tests`) cover `topk` at 512 experts / 10 used / 37 tokens and `moe_route` at 512 experts / 3000 entries (counts, offsets, list membership, 64-entry tiles, indirect args). Both pass.
