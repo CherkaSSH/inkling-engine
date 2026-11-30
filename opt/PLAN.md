@@ -285,3 +285,23 @@
 - Upper bound: the same binary with the gu → down `vkCmdPipelineBarrier` simply removed (racy, output invalid, timing only). IQ1_S `--requant-attn --bench --pp 512 --tg 64`, `balanced`, interleaved: ctl 22.97 / nobar 23.59 / ctl 22.47 / nobar 23.54 / ctl 22.64 tok/s.
 - That is +2.7% over ctl-A and +4.0% over ctl-C; mean +3.9% with zero synchronization cost.
 - A correct handoff adds atomics plus a spin (and, on ANV, the deadlock risk of a two-dispatch spin or the occupancy limit of a persistent kernel). It cannot reach that bound, so it cannot clear the ≥ +3.0% gate over both controls.
+
+## Track B — `qwen4exp` (branch `qwen4exp`)
+
+Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected with logged measurements, and the A2 follow-up `lpr 16` mvq change was accepted.
+
+### B0: reference oracle and fixtures — DONE
+- Upstream llama.cpp `2d48484` (CPU only) is in `/tmp/llama.cpp-qwen4exp/build/bin`. `src/models/qwen4exp.cpp` (1513 lines) is the math spec.
+- `tools/ref_logits.cpp` now sizes `n_ctx` / `n_batch` from the prompt and takes an optional `n_ubatch`. It is built as `/tmp/ref_logits_q4`.
+- Fixtures in `/tmp/mq`: `micro-qwen4exp-realqsa{,-Q4_K_M,-mtp-Q4_K_M}.gguf` from Lynxpda/micro-qwen4exp.
+- Prompts: `p64.ids` (seed 1234) and `p4096.ids` (seed 4321), uniform random ids in [2, 32768).
+- Reference logits `ref_realqsa[-Q4_K_M]_p{64,4096}.f32`; reruns are byte-identical. `/tmp/ref_micro_qwen4.f32` is the Q4_K_M p64 reference.
+- `tools/gguf_dump.py` prints all keys and tensors (`/tmp/mq/dump_{trunk,mtp}.txt`). Micro differences from the plan's real-model constants:
+  - n_layer 12, n_embd 768, 8 experts with 2 used, FF 256.
+  - SSM: d_state 64, 8 groups (K heads), dt_rank 16 (V heads), inner 1024.
+  - HC low rank 96, vocab 32768, `per_layer_token_embd` [48, 768].
+- Quant types used by the Q4_K_M micro file: F32, F16, Q5_0, Q8_0, Q4_K, Q6_K, and **Q5_K** (`attn_output`). The engine has no Q5_K yet (B2).
+- Tensor naming:
+  - QSA layers: `attn_q` [768, 2·24·256], with q and gate interleaved per head.
+  - GDN layers: `attn_qkv` [768, 2048] + `attn_gate` (z) [768, 1024].
+  - HC: `hc_{attn,ffn}_{norm,down,up,inject}` per layer, plus the head mixer `output_hc_{norm,down,up}`; there is no `output_norm`.

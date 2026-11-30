@@ -8,7 +8,7 @@
 #include <vector>
 
 int main(int argc, char ** argv) {
-    if (argc < 4) { fprintf(stderr, "usage: ref_logits model.gguf ngl out.f32 < ids\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: ref_logits model.gguf ngl out.f32 [n_ubatch] < ids\n"); return 1; }
     std::vector<llama_token> ids;
     int x;
     while (scanf("%d", &x) == 1) ids.push_back(x);
@@ -17,8 +17,9 @@ int main(int argc, char ** argv) {
     mp.n_gpu_layers = atoi(argv[2]);
     llama_model * m = llama_model_load_from_file(argv[1], mp);
     auto cp = llama_context_default_params();
-    cp.n_ctx = 4096;
-    cp.n_batch = 512;
+    cp.n_ctx = ids.size() + 64 > 4096 ? (uint32_t) ids.size() + 64 : 4096;
+    cp.n_batch = ids.size() > 512 ? (uint32_t) ids.size() : 512;
+    if (argc > 4) cp.n_ubatch = atoi(argv[4]);
     llama_context * ctx = llama_init_from_model(m, cp);
     llama_batch b = llama_batch_get_one(ids.data(), (int) ids.size());
     if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
