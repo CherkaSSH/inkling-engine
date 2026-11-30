@@ -203,7 +203,7 @@
 - **Defaults:** Q8_0 weights (398 MiB; `--dflash-q4` gives 211 MiB at slightly lower acceptance).
   - Adaptive draft length up to 7: it grows after a fully accepted draft and drops to accepted+2 after a miss.
   - Throughput fallback: when measured speculative tok/s falls below plain tok/s, it runs plain steps, 32 at first and doubling up to 512 while speculation keeps losing.
-- `--serve --dflash` is rejected for now; the server only supports DSpark and suffix.
+- `--serve --dflash`: supported (see A3).
 - **Reference check:** a numpy BF16 implementation of the drafter (from `sglang_inkling_dflash2.py` and SGLang `dflash.py`) was run on dumped engine taps, NVFP4 target, 34-token prompt, 7 draft slots.
   - Hidden-state cosine 0.9994–0.9996.
   - **Logit KL ≤ 0.000817 on every slot** (target ≤ 1e-3); top-1 matches on all 7.
@@ -267,3 +267,9 @@
 - A useful shortlist needs a frequency-ranked id table (e.g. counted from generated or corpus text), then a remap from compact rows to vocab ids.
 - **Committed** (bar lowered to ≥ 0.6 ms by request): Q8_0 `down` with wg 128 / lpr 16 / r 1 and `wo` with wg 64 / lpr 16 / r 1. Interleaved draft GPU ms (A1 vs new): 10.93 / 10.54, 11.31 / 10.37, 11.15 / 10.40, a mean of −0.70 ms. Greedy text identical to plain on all 4 prompts.
 - Hot vocab: the local minseo25 2DSD drafter has no `d2t` map (vocab 200058, no d2t/t2d tensors), so there is nothing to reuse. Skipped.
+
+### A3: `--serve --dflash` — ACCEPTED (already wired; verified)
+- The server already loads DFlash2, routes through `generate.rs` `Drafter::Dflash`, and saves and restores `DFlash::save_state` / `load_state` with the prompt-cache slots. No code change was needed. The note above saying it was rejected was stale.
+- IQ1_S `--requant-attn --dflash --effort 0`, temperature 0:
+  - `/v1/chat/completions` `stream: false` and `stream: true` gave identical text, and that text is an exact prefix of the plain CLI greedy output.
+  - Warm follow-up turn (49 of 76 prompt tokens cached) gave the same output (md5) as a cold `--dflash` server and a cold plain server. Plain served at 24.85 tok/s; DFlash2 at 32.31 tok/s (3.90 tok/step).
