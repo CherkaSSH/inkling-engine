@@ -279,3 +279,9 @@
 - Logits are byte-identical (`cmp`) between the old uncached binary, a cold-cache run and two warm-cache runs.
 - Load time (`loaded in`): old 9.5 / 10.0 s, cold 10.4 s, warm 5.6 / 5.5 s, and no `--requant-attn` 5.8 / 5.6 s.
 - So a warm `--requant-attn` start now costs the same as a plain start. The ≤ 4.0 s gate would need the base loader itself to get faster, which is outside this ticket.
+
+### A5: slot-granular `moe_gu_q` → `moe_down_q` handoff — REJECTED before implementation (upper bound below gate)
+- Structure: every `moe_down_q` workgroup reads the full `n_ff` activation of all 8 slots (one subgroup per slot), so a down workgroup cannot start until every gu workgroup has finished. A per-slot counter therefore reduces to a grid-wide spin barrier, and the only win left is the pipeline-barrier drain and refill.
+- Upper bound: the same binary with the gu → down `vkCmdPipelineBarrier` simply removed (racy, output invalid, timing only). IQ1_S `--requant-attn --bench --pp 512 --tg 64`, `balanced`, interleaved: ctl 22.97 / nobar 23.59 / ctl 22.47 / nobar 23.54 / ctl 22.64 tok/s.
+- That is +2.7% over ctl-A and +4.0% over ctl-C; mean +3.9% with zero synchronization cost.
+- A correct handoff adds atomics plus a spin (and, on ANV, the deadlock risk of a two-dispatch spin or the occupancy limit of a persistent kernel). It cannot reach that bound, so it cannot clear the ≥ +3.0% gate over both controls.
