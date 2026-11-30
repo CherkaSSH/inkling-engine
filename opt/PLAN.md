@@ -265,3 +265,5 @@
 - Greedy text identical to plain on all 4 prompts, but acceptance collapsed (tok/step, full-vocab Q4_K → 32K): math 4.09 → 1.31, code_gen 3.10 → 1.44, code_edit 2.81 → 1.62, prose 3.16 → 1.12. Gate was a drop of at most 0.20.
 - Cause: this tokenizer's ids are not frequency-ordered. Only 38% / 43% / 32% of the plain greedy output tokens (math / code_gen / prose) have id < 32768.
 - A useful shortlist needs a frequency-ranked id table (e.g. counted from generated or corpus text), then a remap from compact rows to vocab ids.
+- **Committed** (bar lowered to ≥ 0.6 ms by request): Q8_0 `down` with wg 128 / lpr 16 / r 1 and `wo` with wg 64 / lpr 16 / r 1. Interleaved draft GPU ms (A1 vs new): 10.93 / 10.54, 11.31 / 10.37, 11.15 / 10.40, a mean of −0.70 ms. Greedy text identical to plain on all 4 prompts.
+- Hot vocab: the local minseo25 2DSD drafter has no `d2t` map (vocab 200058, no d2t/t2d tensors), so there is nothing to reuse. Skipped.

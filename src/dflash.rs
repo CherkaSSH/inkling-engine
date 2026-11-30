@@ -9,7 +9,7 @@ use ash::vk;
 
 use crate::die;
 use crate::engine::{Engine, MV_WG, R_ROWS, lpr_for, mvq_name};
-use crate::gguf::T_Q4_K;
+use crate::gguf::{T_Q4_K, T_Q8_0};
 use crate::model::{GpuMat, Model, requant_rows_q4k};
 use crate::sampler::DsparkDraw;
 use crate::st_weights::{SafetensorsFile, StDtype, StTensor, WAlloc};
@@ -680,10 +680,17 @@ impl DFlash {
         p.b1 = p.m;
         p.b2 = p.m;
         let r = if ntok == 1 { R_ROWS } else { 1 };
-        let lpr = lpr_for(w.ty, w.k);
-        let rows = MV_WG / lpr * r;
+        // Q8_0 down (K = n_ff) and wo (K = n_head * head_dim) over the block: 16 lanes per row, one row per lane
+        // group, measured 0.7-0.8 ms per draft step faster than the engine default (lpr 8; opt/PLAN.md mvq sweep)
+        let wide = ntok > 1 && w.ty == T_Q8_0 && (w.k as usize == self.n_ff || w.k as usize == self.n_head * self.head_dim);
+        let (wg, lpr, r) = if wide {
+            (if w.k as usize == self.n_ff { 128 } else { MV_WG }, 16, 1)
+        } else {
+            (MV_WG, lpr_for(w.ty, w.k), r)
+        };
+        let rows = wg / lpr * r;
         let name = mvq_name(w.ty, if ntok == 1 { 1 } else { Engine::NT }, 0, lpr, r);
-        let pipe = e.pipe(&name, MV_WG, 16, &[]);
+        let pipe = e.pipe(&name, wg, 16, &[]);
         self.dispatch(cb, &pipe, &p, p.m.div_ceil(rows), 1, 1, bar);
     }
 
