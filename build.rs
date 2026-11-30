@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
 
 struct Variant {
     name: String,
@@ -194,98 +195,113 @@ fn collect_variants() -> Vec<Variant> {
     out
 }
 
-fn mtime(p: &Path) -> SystemTime {
-    fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
+/// Persistent SPIR-V cache shared by every profile and check (`target/spv-cache`): a variant is keyed by its
+/// source, every shared include, its defines and the compiler flags, so only changed variants recompile and a
+/// warm cache builds without glslc.
+fn cache_dir(manifest_dir: &Path) -> PathBuf {
+    let target = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| manifest_dir.join("target"));
+    let target = if target.is_absolute() { target } else { manifest_dir.join(target) };
+    target.join("spv-cache")
 }
+
+const GLSLC_ARGS: [&str; 2] = ["--target-env=vulkan1.3", "-O"];
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GLSLC");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let spv_dir = out_dir.join("spv");
-    fs::create_dir_all(&spv_dir).expect("failed to create spv dir");
+    let spv_dir = cache_dir(&manifest_dir);
+    fs::create_dir_all(&spv_dir).expect("failed to create spv cache dir");
 
-    let inc_files = ["common.glsl", "quant.glsl", "quantq.glsl", "attn_layout.glsl", "turboquant.glsl"];
-    let mut max_inc_mtime = mtime(&manifest_dir.join("build.rs"));
-    for f in inc_files {
-        let mt = mtime(&shader_dir.join(f));
-        if mt > max_inc_mtime {
-            max_inc_mtime = mt;
-        }
+    // every .glsl include feeds every key: shaders include them freely
+    let mut inc: Vec<PathBuf> = fs::read_dir(&shader_dir)
+        .expect("read shaders dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "glsl"))
+        .collect();
+    inc.sort();
+    let mut base = DefaultHasher::new();
+    GLSLC_ARGS.hash(&mut base);
+    for p in &inc {
+        p.file_name().hash(&mut base);
+        fs::read(p).expect("read include").hash(&mut base);
     }
 
     let variants = collect_variants();
+    let mut src_text = std::collections::HashMap::new();
+    for v in &variants {
+        src_text.entry(v.src).or_insert_with(|| fs::read(shader_dir.join(v.src)).expect("read shader source"));
+    }
+    let files: Vec<String> = variants
+        .iter()
+        .map(|v| {
+            let mut h = base.clone();
+            src_text[v.src].hash(&mut h);
+            v.defines.hash(&mut h);
+            format!("{}-{:016x}.spv", v.name, h.finish())
+        })
+        .collect();
+
     let glslc = env::var("GLSLC").unwrap_or_else(|_| "glslc".into());
     let next = AtomicUsize::new(0);
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
     std::thread::scope(|s| {
-        let handles: Vec<_> = (0..n_threads)
-            .map(|_| {
-                let variants = &variants;
-                let next = &next;
-                let shader_dir = &shader_dir;
-                let spv_dir = &spv_dir;
-                let glslc = &glslc;
-                s.spawn(move || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= variants.len() {
-                            break;
-                        }
-                        let v = &variants[i];
-                        let src_path = shader_dir.join(v.src);
-                        let out_path = spv_dir.join(format!("{}.spv", v.name));
-                        let need_build = if out_path.exists() {
-                            let out_mt = mtime(&out_path);
-                            let src_mt = mtime(&src_path);
-                            out_mt < src_mt || out_mt < max_inc_mtime
-                        } else {
-                            true
-                        };
-                        if !need_build {
-                            continue;
-                        }
-                        let output = Command::new(glslc)
-                            .arg("--target-env=vulkan1.3")
-                            .arg("-O")
-                            .args(&v.defines)
-                            .arg("-o")
-                            .arg(&out_path)
-                            .arg(&src_path)
-                            .output()
-                            .unwrap_or_else(|e| panic!("failed to run `{glslc}` for {}: {e}", v.name));
-                        if !output.status.success() {
-                            panic!(
-                                "glslc failed for {} ({}):\n{}",
-                                v.name,
-                                v.src,
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                        }
+        for _ in 0..n_threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= variants.len() {
+                        break;
                     }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("shader compiler worker panicked");
+                    let v = &variants[i];
+                    let out_path = spv_dir.join(&files[i]);
+                    if out_path.exists() {
+                        continue;
+                    }
+                    // compile to a temp name, then rename: an interrupted build never leaves a truncated hit
+                    let tmp = spv_dir.join(format!("{}.tmp{}", files[i], std::process::id()));
+                    let output = Command::new(&glslc)
+                        .args(GLSLC_ARGS)
+                        .args(&v.defines)
+                        .arg("-o")
+                        .arg(&tmp)
+                        .arg(shader_dir.join(v.src))
+                        .output()
+                        .unwrap_or_else(|e| panic!("failed to run `{glslc}` for {}: {e}", v.name));
+                    if !output.status.success() {
+                        panic!("glslc failed for {} ({}):\n{}", v.name, v.src, String::from_utf8_lossy(&output.stderr));
+                    }
+                    fs::rename(&tmp, &out_path).expect("failed to move compiled spv into cache");
+                }
+            });
         }
     });
+
+    // drop cache entries no current variant uses (old sources, renamed variants)
+    let live: HashSet<&str> = files.iter().map(String::as_str).collect();
+    for e in fs::read_dir(&spv_dir).expect("read spv cache").flatten() {
+        let name = e.file_name();
+        if name.to_str().is_none_or(|n| n.ends_with(".spv") && !live.contains(n)) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 
     let mut reg = String::with_capacity(variants.len() * 128);
     reg.push_str("#[repr(C, align(4))]\nstruct AlignedBytes<const N: usize>([u8; N]);\n\n");
     reg.push_str("pub const SHADER_BLOBS: &[(&str, &[u8])] = &[\n");
-    for v in &variants {
-        let p = spv_dir.join(format!("{}.spv", v.name));
+    for (v, file) in variants.iter().zip(&files) {
+        let p = spv_dir.join(file);
         let len = fs::metadata(&p).expect("missing compiled spv").len();
-        assert!(len % 4 == 0, "SPIR-V {} size {} not a multiple of 4", v.name, len);
+        assert!(len.is_multiple_of(4), "SPIR-V {} size {} not a multiple of 4", v.name, len);
         reg.push_str(&format!(
-            "    (\"{name}\", &AlignedBytes::<{len}>(*include_bytes!(concat!(env!(\"OUT_DIR\"), \"/spv/{name}.spv\"))).0),\n",
+            "    (\"{name}\", &AlignedBytes::<{len}>(*include_bytes!({path:?})).0),\n",
             name = v.name,
-            len = len,
+            path = p,
         ));
     }
     reg.push_str("];\n");
