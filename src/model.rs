@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::ptr;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1484,7 +1486,54 @@ fn moe_alloc<'a>(vk: &'a Arc<VkContext>, pool: &'a mut Vec<Chunk>, gpu_bytes: &'
     Allocator { vk, pool, gpu_bytes, label: "moe weights", min_chunk: CHUNK_BYTES }
 }
 
-fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, force_q4k: bool, al: &mut Allocator) -> GpuMat {
+/// `--requant-attn` sidecar cache: Q4_K planes of requantized matrices, one file per matrix, in a directory
+/// keyed by the model file (size, mtime, first 64 KiB) and the quantizer version.
+struct RequantQ4k {
+    dir: Option<PathBuf>,
+}
+
+impl RequantQ4k {
+    const VERSION: &'static str = "q4k_attn_v1";
+
+    fn new(file: &GgufFile) -> Self {
+        let root = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+        let mtime = std::fs::metadata(&file.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (file.map_size, mtime, Self::VERSION).hash(&mut h);
+        file.as_slice()[..file.map_size.min(65536)].hash(&mut h);
+        let dir = root.map(|r| r.join("inkling").join(format!("{:016x}.q4k", h.finish())));
+        let dir = dir.filter(|d| std::fs::create_dir_all(d).is_ok());
+        Self { dir }
+    }
+
+    fn path(&self, parts: &[&GgufTensor]) -> Option<PathBuf> {
+        let name: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        self.dir.as_ref().map(|d| d.join(name.join("+")))
+    }
+}
+
+/// Fill `dst` from a cache file of exactly `dst.len()` bytes; false on a miss or size mismatch.
+fn read_cached(path: &Path, dst: &mut [u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    f.metadata().is_ok_and(|m| m.len() == dst.len() as u64) && f.read_exact(dst).is_ok()
+}
+
+/// Atomically write a cache file (temp file, then rename); failures only cost the next startup a requant.
+fn write_cached(path: &Path, data: &[u8]) {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: Option<&RequantQ4k>, al: &mut Allocator) -> GpuMat {
     let p0 = parts[0];
     let mut m = GpuMat { k: p0.ne[0] as u32, ..Default::default() };
     let e_cnt = p0.ne[2];
@@ -1549,14 +1598,26 @@ fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, force_q4k
         return m;
     }
 
-    if force_q4k && (ty == T_Q8_0 || ty == T_Q6_K) && m.k.is_multiple_of(256) {
+    if let Some(rq) = requant
+        && (ty == T_Q8_0 || ty == T_Q6_K)
+        && m.k.is_multiple_of(256)
+    {
         m.ty = T_Q4_K;
         m.blk_row = m.k / 256;
         let nb = m.blk_row as usize;
         m.es_q = mm as u64 * nb as u64 * 144;
-        let (addr, host) = al.alloc((m.es_q * e_cnt as u64) as usize);
+        let bytes = (m.es_q * e_cnt as u64) as usize;
+        let (addr, host) = al.alloc(bytes);
         m.q = addr;
-        let host = SendPtr(host);
+        // SAFETY: host-mapped allocation of `bytes`; only written here (never read back: WC memory)
+        let dst = unsafe { std::slice::from_raw_parts_mut(host, bytes) };
+        let cache = rq.path(parts);
+        if cache.as_deref().is_some_and(|p| read_cached(p, dst)) {
+            return m;
+        }
+        // quantize into cached RAM, then one copy each to the GPU and the cache file
+        let mut stage = vec![0u8; bytes];
+        let sp = SendPtr(stage.as_mut_ptr());
         let mut row0: i64 = 0;
         for p in parts {
             let rows = p.ne[1];
@@ -1567,11 +1628,16 @@ fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, force_q4k
                     let (e, r) = (rr / rows, rr % rows);
                     let src = &data[rr as usize * src_row..(rr as usize + 1) * src_row];
                     let off = (e * mm + row0 + r) as usize * nb * 144;
-                    let dst = unsafe { std::slice::from_raw_parts_mut(host.get().add(off), nb * 144) };
-                    quantize_row_to_q4_k(ty, src, dst, kk);
+                    // SAFETY: disjoint rows of `stage` per thread
+                    let out = unsafe { std::slice::from_raw_parts_mut(sp.get().add(off), nb * 144) };
+                    quantize_row_to_q4_k(ty, src, out, kk);
                 }
             });
             row0 += rows;
+        }
+        dst.copy_from_slice(&stage);
+        if let Some(p) = cache {
+            write_cached(&p, &stage);
         }
         return m;
     }
@@ -1739,6 +1805,7 @@ impl Model {
         let t0 = now_s();
         let file = GgufFile::open(path);
         let f = &file;
+        let requant = opts.requant_attn.then(|| RequantQ4k::new(f));
         let arch = f.get_str("general.architecture").to_string();
         if arch != "inkling2_loop" && arch != "inkling2" {
             die!("unsupported architecture {arch}");
@@ -1839,7 +1906,7 @@ impl Model {
             let tn = f.tensor("token_embd_norm.weight");
             f32_vec(f.tensor_data(tn), hp.n_embd)
         };
-        let output = upload_mat(f, &[f.tensor("output.weight")], false, false, &mut al);
+        let output = upload_mat(f, &[f.tensor("output.weight")], false, None, &mut al);
         let output_norm = al.upload_f32(f, f.tensor("output_norm.weight"));
         let output_res_query = al.upload_f32(f, f.tensor("output_res_query.weight"));
 
@@ -1907,11 +1974,11 @@ impl Model {
                     g.b1 = g.b2;
                 }
                 g.yoff = ps[i].off;
-                g.w = upload_mat(f, &ts, false, opts.requant_attn, &mut al);
+                g.w = upload_mat(f, &ts, false, requant.as_ref(), &mut al);
                 l.attn_in.push(g);
                 i = j;
             }
-            l.wo = upload_mat(f, &[tn("attn_output.weight")], false, opts.requant_attn, &mut al);
+            l.wo = upload_mat(f, &[tn("attn_output.weight")], false, requant.as_ref(), &mut al);
             l.q_clip = al.upload_f32(f, tn("attn_q_clip.weight"));
             l.rel_clip = al.upload_f32(f, tn("attn_rel_clip.weight"));
             l.rel_bias = al.upload_f32(f, tn("attn_rel_bias.weight"));
@@ -2517,8 +2584,8 @@ impl Model {
                 let l = &mut self.layers[il];
                 let esc_gu = l.gate_up.exp_scale;
                 let esc_dn = l.down.exp_scale;
-                l.gate_up = upload_mat(&self.file, &[&self.moe_src_gu[il]], false, false, &mut al);
-                l.down = upload_mat(&self.file, &[&self.moe_src_dn[il]], false, false, &mut al);
+                l.gate_up = upload_mat(&self.file, &[&self.moe_src_gu[il]], false, None, &mut al);
+                l.down = upload_mat(&self.file, &[&self.moe_src_dn[il]], false, None, &mut al);
                 l.gate_up.exp_scale = esc_gu;
                 l.down.exp_scale = esc_dn;
             }

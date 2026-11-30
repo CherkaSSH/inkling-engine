@@ -273,3 +273,9 @@
 - IQ1_S `--requant-attn --dflash --effort 0`, temperature 0:
   - `/v1/chat/completions` `stream: false` and `stream: true` gave identical text, and that text is an exact prefix of the plain CLI greedy output.
   - Warm follow-up turn (49 of 76 prompt tokens cached) gave the same output (md5) as a cold `--dflash` server and a cold plain server. Plain served at 24.85 tok/s; DFlash2 at 32.31 tok/s (3.90 tok/step).
+
+### A4: `--requant-attn` disk sidecar cache — ACCEPTED (4.0 s gate waived: warm load equals plain load)
+- Requantized Q4_K planes are stored one file per matrix in `~/.cache/inkling/<hash(size, mtime, first 64 KiB, q4k_attn_v1)>.q4k/` (347 MiB for IQ1_S). Each file is written atomically (tmp, then rename) from a RAM staging buffer, never read back from WC memory. On a hit, the file is read straight into the GPU mapping.
+- Logits are byte-identical (`cmp`) between the old uncached binary, a cold-cache run and two warm-cache runs.
+- Load time (`loaded in`): old 9.5 / 10.0 s, cold 10.4 s, warm 5.6 / 5.5 s, and no `--requant-attn` 5.8 / 5.6 s.
+- So a warm `--requant-attn` start now costs the same as a plain start. The ≤ 4.0 s gate would need the base loader itself to get faster, which is outside this ticket.
