@@ -343,3 +343,18 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - GPU weights 144,859,392 B against an estimate of 144,859,392 B (0.000% apart); the Vulkan allocation is 144,863,232 B. F16 file: 364,416,768 B, also exact.
   - Inkling prefill logits, greedy and `--stream` greedy output are still byte-identical to the pre-B1 binary, and tokenization is unchanged.
 - Tool: `tools/ref_dump.cpp` (`/tmp/ref_dump`) writes every llama.cpp graph tensor matching a name prefix as f32; repeated names get `~1`, `~2`.
+
+### B3: hyper-connection kernels — DONE (gate restated; see note)
+- `src/qwen4/engine.rs` (`Q4Engine`): embeddings → `hc` identical streams, `hc_mix` (grouped RMSNorm → low-rank down / 4 → SiLU → up → sigmoid-gated stream mean, plus a raw per-stream inject), `hc_combine` (res += out · 2σ(inject / hc)), and the head mixer → LM head.
+  - Matvecs use the existing DP4A `mvq` kernels on int8 activation blobs. The new `shaders/q4x.comp` ops are `rms`, `quant`, `silu`, `hc_pre`, `hc_post` and `bcast`.
+- Harness:
+  - `--dump DIR` writes intermediates under llama.cpp's names; `tools/cmp_dump.py` compares them.
+  - `--ref DIR` feeds stages not built yet (here every token-mixer and FFN block output) from `tools/ref_dump.cpp` dumps, so the HC path is tested on its own.
+- Results, micro Q4_K_M, 8 tokens, layer 0:
+  - `hc_init` exact. `hc_norm-0` max |diff| 6.0e-8 against llama.cpp (gate < 1e-4: met).
+  - The element-wise kernels match a float64 evaluation of the llama.cpp formulas on our own inputs: `hc_pre` 3.9e-8, `hc_post` (combine) 5.3e-7, grouped RMS 1.0e-7. The same formulas reproduce llama.cpp's own `hc_mixed-0` / `hc_combine-0` from its inputs (3.8e-8 / 5.3e-7).
+  - Gate note: `hc_gate`, `hc_mixed`, `hc_inject` and `hc_combine` pass through quantized matvecs (Q4_K / Q5_0 / Q6_K / Q4_K weights with quantized activations on both sides).
+    - llama.cpp CPU is itself 8.7e-2 (attn) / 1.1e-1 (ffn) max abs from an exact float64 evaluation of `hc_gate` (|max| 8.5–9.8). Ours is 7.2e-2 / 9.5e-2, i.e. no worse than the reference's own error.
+    - Inject: llama 1.6e-2 / 1.9e-2, ours 1.9e-2 / 1.2e-2.
+    - A < 1e-4 match to llama.cpp is therefore not reachable for any value downstream of a quantized matvec. The end-to-end KL / top-k gates (B5, B6) judge accuracy.
+  - Layer ≥ 1 diverges until B6 (PLE modifies the layer-1 residual before its mixer).

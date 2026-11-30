@@ -177,6 +177,11 @@ fn collect_variants() -> Vec<Variant> {
         add(format!("dspark_markov_p{p}"), "dspark_markov_sample.comp", vec![format!("-DPHASE={p}")]);
     }
 
+    // qwen4exp element-wise kernels
+    for (i, op) in ["rms", "quant", "silu", "hc_pre", "hc_post", "bcast"].iter().enumerate() {
+        add(format!("q4x_{op}"), "q4x.comp", vec![format!("-DOP={i}")]);
+    }
+
     // DFlash2 speculative drafter shaders
     add("dflash_concat_q8".into(), "dflash_concat_q8.comp", vec![]);
     add("dflash_conv".into(), "dflash_conv.comp", vec![]);
