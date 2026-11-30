@@ -260,3 +260,8 @@
 - Single sweep (down and gate_up set together): the default is wg 64 / lpr 8 / r 1 (down 1.99, gate_up 2.69). Best down: lpr 16, r 1 (wg 64 / 128 / 256: 1.44 / 1.30 / 1.42). Best gate_up: still the default (64,16,1: 2.66). Every r = 2 and lpr = 4 config was slower. wg 256 did not help on these NT = 8 shapes (THEORY.md's wg 256 result was for n = 1).
 - 3× interleaved totals (ms): default 12.16 / 13.08 / 12.45; down 128,16,1 + gate_up 64,16,1: 11.84 / 12.73 / 11.10 (−0.67 mean); all four at 128,16,1: 12.02 / 11.93 / 11.27 (−0.82 mean).
 - Best gain is about −0.8 ms/step (down lpr 16 −0.5, wo lpr 16 −0.3), below the 1.0 ms commit gate.
+
+### `--dflash-vocab 32768` (draft head over BPE ids 0..32767) — REJECTED, reverted (patch: /tmp/a2/dflash_vocab.patch)
+- Greedy text identical to plain on all 4 prompts, but acceptance collapsed (tok/step, full-vocab Q4_K → 32K): math 4.09 → 1.31, code_gen 3.10 → 1.44, code_edit 2.81 → 1.62, prose 3.16 → 1.12. Gate was a drop of at most 0.20.
+- Cause: this tokenizer's ids are not frequency-ordered. Only 38% / 43% / 32% of the plain greedy output tokens (math / code_gen / prose) have id < 32768.
+- A useful shortlist needs a frequency-ranked id table (e.g. counted from generated or corpus text), then a remap from compact rows to vocab ids.
