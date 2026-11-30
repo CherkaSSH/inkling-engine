@@ -241,3 +241,16 @@
   - attempt 1 (BM=64, BK=128, 4 K slices): 11.02 / 12.84, 11.30 / 13.06, 11.23 / 11.31 (XMX slower).
   - attempt 2 (BM=32, BK=128, 8 K slices, 2x workgroups): 13.46 / 12.66, 13.34 / 13.97, 13.50 / 13.24 (parity).
 - Gate (block ≤ 3.0 ms, total ≤ 5.0 ms) not reached. With 8 tokens the four big matvecs are not the draft bottleneck on this path; next suspect is the ~75 barrier-separated small dispatches per draft (5 layers × ~15), i.e. per-dispatch latency, which XMX does not address.
+- **Draft profile** (GPU timestamps per dispatch, summed over 5 layers, `--draft-n 1`, IQ1_S requant-attn, Q8_0 drafter, A1 head; patch at /tmp/a2/draft_prof.patch): total 11.50 ms.
+
+| part | ms | Q8_0 bytes read | floor @ 85 GB/s |
+|---|---:|---:|---:|
+| gate_up | 2.55 | 169 MB | 2.0 ms |
+| down | 2.18 | 85 MB | 1.0 ms |
+| qkv | 1.20 | 75 MB | 0.9 ms |
+| wo | 1.07 | 50 MB | 0.6 ms |
+| LM head (Q4_K) | 3.10 | 260 MB | 3.1 ms |
+| 12 small kernels (attn, convs, norms, rope, swiglu, kp) | 1.40 | — | — |
+
+  - The four block matmuls take 7.0 ms against a 4.5 ms Q8_0 floor; `down` (K = 6912) is furthest off at 2.2×. A ≤ 3.0 ms block is below the Q8_0 floor and only reachable with `--dflash-q4` (≈ 2.4 ms floor).
+  - The LM head is at its bandwidth floor; only a smaller vocab (hot-vocab shortlist) cuts it further.
