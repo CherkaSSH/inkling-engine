@@ -254,3 +254,9 @@
 
   - The four block matmuls take 7.0 ms against a 4.5 ms Q8_0 floor; `down` (K = 6912) is furthest off at 2.2×. A ≤ 3.0 ms block is below the Q8_0 floor and only reachable with `--dflash-q4` (≈ 2.4 ms floor).
   - The LM head is at its bandwidth floor; only a smaller vocab (hot-vocab shortlist) cuts it further.
+
+### DFlash2 block mvq launch sweep (wg × lpr × r) — not committed (< 1.0 ms gate)
+- Per-kernel GPU ms summed over 5 layers, `--draft-n 1`, IQ1_S requant-attn. lpr = 32 is not buildable: the reduction is `subgroupClusteredAdd(.., LPR)` on 16-wide subgroups.
+- Single sweep (down and gate_up set together): the default is wg 64 / lpr 8 / r 1 (down 1.99, gate_up 2.69). Best down: lpr 16, r 1 (wg 64 / 128 / 256: 1.44 / 1.30 / 1.42). Best gate_up: still the default (64,16,1: 2.66). Every r = 2 and lpr = 4 config was slower. wg 256 did not help on these NT = 8 shapes (THEORY.md's wg 256 result was for n = 1).
+- 3× interleaved totals (ms): default 12.16 / 13.08 / 12.45; down 128,16,1 + gate_up 64,16,1: 11.84 / 12.73 / 11.10 (−0.67 mean); all four at 128,16,1: 12.02 / 11.93 / 11.27 (−0.82 mean).
+- Best gain is about −0.8 ms/step (down lpr 16 −0.5, wo lpr 16 −0.3), below the 1.0 ms commit gate.
