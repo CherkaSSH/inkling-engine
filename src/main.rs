@@ -62,6 +62,7 @@ fn usage() {
   --dspark [PATH] enable DSpark speculative decoding (default {K_DEFAULT_DSPARK})\n\
   --dflash [DIR]  enable DFlash2 speculative decoding (default {K_DEFAULT_DFLASH_HUB})\n\
   --dflash-q4     pack the DFlash2 backbone as Q4_K instead of Q8_0 (half the weights, lower acceptance)\n\
+  --dflash-full-head  draft with the target LM head instead of the drafter-only Q4_K copy (slower drafting)\n\
   --draft-n N     draft tokens per step (1..7, default 3; DFlash2 default 7; with --suffix/--dflash the adaptive upper bound)\n\
   --suffix        CPU suffix speculative decoding: draft the continuation of the latest earlier match of the\n\
                   context suffix (prompt + output); no drafter weights, greedy output unchanged\n\
@@ -283,6 +284,7 @@ fn real_main() -> i32 {
     let mut use_suffix = false;
     let mut dflash_dir = String::new();
     let mut dflash_q4 = false;
+    let mut dflash_full_head = false;
     let mut twodsd_k_set = false;
     let (mut twodsd_stage_set, mut twodsd_conf_set) = (false, false);
     let mut twodsd_q4 = true;
@@ -347,6 +349,7 @@ fn real_main() -> i32 {
                 }
             }
             "--dflash-q4" => dflash_q4 = true,
+            "--dflash-full-head" => dflash_full_head = true,
             "--draft-n" => {
                 draft_n = stoi(&next());
                 draft_n_set = true;
@@ -577,7 +580,7 @@ fn real_main() -> i32 {
     let mut df: Option<DFlash> = if dflash_dir.is_empty() {
         None
     } else {
-        let mut dfl = DFlash::new(&dflash_dir, &m, &mut e, vk.clone(), dflash_q4, true);
+        let mut dfl = DFlash::new(&dflash_dir, &m, &mut e, vk.clone(), dflash_q4, dflash_full_head, true);
         dfl.set_max_draft(draft_n);
         Some(dfl)
     };

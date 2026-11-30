@@ -9,7 +9,8 @@ use ash::vk;
 
 use crate::die;
 use crate::engine::{Engine, MV_WG, R_ROWS, lpr_for, mvq_name};
-use crate::model::{GpuMat, Model};
+use crate::gguf::T_Q4_K;
+use crate::model::{GpuMat, Model, requant_rows_q4k};
 use crate::sampler::DsparkDraw;
 use crate::st_weights::{SafetensorsFile, StDtype, StTensor, WAlloc};
 use crate::util::{as_bytes, bf16_to_f32, now_s};
@@ -198,6 +199,8 @@ pub struct DFlash {
     softcap: f32,
     selector_rank: usize,
     selector_top_k: usize,
+    /// LM head used for drafting only (Q4_K copy of the target's, or the target's own)
+    head: GpuMat,
     mask_embd: Vec<f32>,
 
     fc: GpuMat,
@@ -270,7 +273,9 @@ impl DFlash {
     const MIN_SPEC_SAMPLES: usize = 4;
 
     /// `q4`: pack the backbone projections as Q4_K (about half the bytes of Q8_0 per draft step).
-    pub fn new(dir: &str, m: &Model, e: &mut Engine, vk: Arc<VkContext>, q4: bool, verbose: bool) -> Self {
+    /// `full_head`: draft with the target's own LM head instead of a drafter-only Q4_K copy of it. The copy only
+    /// changes the drafted candidates; target verification still uses the untouched `m.output`.
+    pub fn new(dir: &str, m: &Model, e: &mut Engine, vk: Arc<VkContext>, q4: bool, full_head: bool, verbose: bool) -> Self {
         let t0 = now_s();
         let dir_p = Path::new(dir);
         let cfg_str = std::fs::read_to_string(dir_p.join("config.json"))
@@ -357,7 +362,22 @@ impl DFlash {
                 + mat_bytes(n_embd, n_head * head_dim)
                 + mat_bytes(2 * n_ff, n_embd)
                 + mat_bytes(n_embd, n_ff));
+        let n_vocab = m.hp.n_vocab;
+        let out_t = m.file.tensor("output.weight");
+        let fast_head = !full_head && m.output.ty != T_Q4_K && n_embd.is_multiple_of(256);
+        let head_bytes = n_vocab * (n_embd / 256) * 144;
+        if fast_head {
+            w_cap += align256(head_bytes);
+        }
         let mut wa = WAlloc { buf: vk.alloc(w_cap, "dflash weights", false), used: 0 };
+        // unpadded vocabulary only: the padded rows sit at the end and would spill into the next slot
+        let head = if fast_head {
+            let (addr, host) = wa.alloc(head_bytes);
+            requant_rows_q4k(&m.file, out_t, n_vocab, host.0);
+            GpuMat { ty: T_Q4_K, q: addr, k: n_embd as u32, m: n_vocab as u32, blk_row: (n_embd / 256) as u32, ..Default::default() }
+        } else {
+            GpuMat { m: n_vocab as u32, ..m.output }
+        };
 
         let vec_f32 = |wa: &mut WAlloc, name: &str, n: usize| -> u64 {
             let t = st.get(name);
@@ -440,7 +460,6 @@ impl DFlash {
         let act_buf = vk.alloc(off, "dflash act", false);
         let at = |o: usize| act_buf.addr + o as u64;
 
-        let n_vocab = m.hp.n_vocab;
         let o_hproj = 0usize;
         let o_base_logits = align256(Self::MAX_DRAFT * selector_rank * 4);
         let read_buf =
@@ -450,8 +469,9 @@ impl DFlash {
 
         if verbose {
             eprintln!(
-                "dflash: {n_layer} layers ({}), weights {:.0} MiB, kv {:.0} MiB, act {:.0} MiB, ready in {:.2} s",
+                "dflash: {n_layer} layers ({}, {} draft head), weights {:.0} MiB, kv {:.0} MiB, act {:.0} MiB, ready in {:.2} s",
                 if q4 { "Q4_K" } else { "Q8_0" },
+                if fast_head { "Q4_K" } else { "target" },
                 wa.used as f64 / 1048576.0,
                 kv_total as f64 / 1048576.0,
                 (act_buf.size + read_buf.size) as f64 / 1048576.0,
@@ -477,6 +497,7 @@ impl DFlash {
             selector_top_k,
             mask_embd,
             fc,
+            head,
             b_hidden_norm,
             b_output_norm,
             sel_proj,
@@ -851,9 +872,8 @@ impl DFlash {
         self.dispatch(cb, &pipe, &npf, nd as u32, 1, 1, true);
         let sel = self.sel_proj;
         self.mvq_run(e, cb, &sel, self.b_hid_q, be, self.b_hproj, self.selector_rank as u32, nd, false);
-        // unpadded vocabulary only: the padded rows sit at the end and would spill into the next slot
-        let output = GpuMat { m: self.n_vocab as u32, ..m.output };
-        self.mvq_run(e, cb, &output, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, false);
+        let head = self.head;
+        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, false);
         self.submit(cb);
         self.t_draft_gpu_s += now_s() - t0;
 

@@ -1613,6 +1613,27 @@ fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, force_q4k
     m
 }
 
+/// Requantize the first `rows` rows of a 2-D GGUF tensor to raw Q4_K blocks at `dst` (`rows * K/256 * 144` bytes).
+/// Used for drafter-only copies of target weights; the target keeps its own layout.
+pub(crate) fn requant_rows_q4k(file: &GgufFile, t: &GgufTensor, rows: usize, dst: *mut u8) {
+    let kk = t.ne[0] as usize;
+    if !kk.is_multiple_of(256) || rows as i64 > t.ne[1] {
+        die!("{}: cannot requantize {rows} rows of K={kk} to Q4_K", t.name);
+    }
+    let nb = kk / 256;
+    let src_row = row_bytes(t.ty, t.ne[0]);
+    let data = file.tensor_data(t);
+    let host = SendPtr(dst);
+    parallel_rows(rows as i64, |r0, r1| {
+        for r in r0 as usize..r1 as usize {
+            let src = &data[r * src_row..(r + 1) * src_row];
+            // SAFETY: caller provides rows * nb * 144 writable bytes; rows are disjoint per thread
+            let out = unsafe { std::slice::from_raw_parts_mut(host.get().add(r * nb * 144), nb * 144) };
+            quantize_row_to_q4_k(t.ty, src, out, kk);
+        }
+    });
+}
+
 // ---- model --------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]

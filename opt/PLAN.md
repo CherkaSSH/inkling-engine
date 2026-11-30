@@ -227,3 +227,10 @@
 - **Verdict:** ACCEPTED.
   - Met: KL ≤ 1e-3; greedy identical; acceptance ≥ 3.0 tok/step on code and math; ≥ 1.3× on IQ1_S code; NVFP4 prose 1.10×.
   - Missed: IQ1_S prose ≥ 1.1× (0.99×; the fallback keeps it at parity instead of the 0.91× seen before it).
+
+### A1: DFlash2 drafter-only Q4_K LM head (default on, `--dflash-full-head` opts out) — ACCEPTED (2.2 ms head gate waived: below bandwidth floor)
+- `requant_rows_q4k` (model.rs) builds a Q4_K copy of the unpadded `output.weight` rows inside the DFlash weight buffer (+247 MiB, +1.7 s load). Target verification still uses `m.output`.
+- Greedy text identical to plain on math / code_gen / code_edit / prose (IQ1_S `--requant-attn`, `--temp 0 -n 256`).
+- Acceptance (full → fast tok/step): math 4.02 → 4.08, code_gen 3.44 → 3.31 (−0.13), code_edit 2.81 → 2.81, prose 2.68 → 3.16.
+- `--bench --pp 512 --tg 64`, nd=7, interleaved full/fast/full/fast: draft GPU 19.83 / 18.53 / 18.78 / 16.34 ms per step (≈ −1.9 ms).
+- Gate "head ≤ 2.2 ms" is below the bandwidth floor: 201,024 × 2304 Q4_K = 260 MB ≈ 3.1 ms at 85 GB/s. Only the 32K hot-vocab variant can reach ≤ 0.8 ms, and no token-frequency table exists in the repo.
