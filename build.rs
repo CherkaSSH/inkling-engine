@@ -178,8 +178,16 @@ fn collect_variants() -> Vec<Variant> {
     }
 
     // qwen4exp element-wise kernels
-    for (i, op) in ["rms", "quant", "silu", "hc_pre", "hc_post", "bcast"].iter().enumerate() {
-        add(format!("q4x_{op}"), "q4x.comp", vec![format!("-DOP={i}")]);
+    for (i, op) in ["rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm"]
+        .iter()
+        .enumerate()
+    {
+        if !op.is_empty() {
+            add(format!("q4x_{op}"), "q4x.comp", vec![format!("-DOP={i}")]);
+        }
+    }
+    for s in [64u32, 128] {
+        add(format!("gdn_recur_s{s}"), "gdn_recur.comp", vec![format!("-DS={s}u")]);
     }
 
     // DFlash2 speculative drafter shaders

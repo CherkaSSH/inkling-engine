@@ -358,3 +358,17 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
     - Inject: llama 1.6e-2 / 1.9e-2, ours 1.9e-2 / 1.2e-2.
     - A < 1e-4 match to llama.cpp is therefore not reachable for any value downstream of a quantized matvec. The end-to-end KL / top-k gates (B5, B6) judge accuracy.
   - Layer ≥ 1 diverges until B6 (PLE modifies the layer-1 residual before its mixer).
+
+### B4: Gated DeltaNet + MoE FFN — DONE (gate restated as in B3)
+- GDN: `qkv` / `z` / `[beta|alpha]` matvecs → `q4x_gdn_conv` (causal width-4 conv + SiLU, conv history per layer) → in-place L2 norm of the q/k heads (`q4x_rms` with a constant weight) → `gdn_recur_s{64,128}` → `q4x_gnorm` (RMSNorm · w · σ(z)) → `ssm_out`.
+  - `gdn_recur` keeps each state column in registers across the tokens: S/8 lanes per column, 8 rows per lane, 512 lanes per workgroup, grid (heads, column groups).
+  - The K head for V head h is h mod H_k, as in ggml.
+- MoE FFN: exact f32 router (`q4x_mv_f32`), `q4x_route` (softmax, top-k, weights / max(sum, 6.1e-5), `expert_weights_scale`), `moe_gu_silu_*`, `moe_down_plain_*` in chunks of ≤ 8 tokens, and the shared expert (SwiGLU) scaled by σ(w·x).
+- `Q4Engine::save_state` / `load_state` snapshot the recurrent state (prompt cache, MTP rollback).
+- Results, micro Q4_K_M, 64 tokens; QSA outputs fed from llama.cpp, PLE not yet built:
+  - GDN recurrence + gated norm vs a float64 evaluation of ggml's `gated_delta_net` on our inputs: worst 1.6e-6 over all 9 GDN layers. Conv + SiLU: ≤ 3.3e-7.
+  - The same float64 code reproduces llama.cpp's `final_output-0` from its own inputs to 2.0e-7, so the formula matches.
+  - ntok = 1 (decode, 64 steps) vs ntok = 64 (prefill) final logits: max |d| = 0 (bit-identical).
+  - `INTEL_DEBUG=cs`: `gdn_recur_s64`, `gdn_recur_s128`, `q4x_gnorm` and all new `q4x_*` ops have 0:0 spills.
+  - Pre-existing `mvq_Q4_K_n8_*` and `moe_down*_n8` variants spill (6:17 to 18:35); this is unchanged from the inkling build.
+- Not done: `gdn_chunk_xmx` (chunked WY prefill). The register-resident recurrence is exact and runs prefill sequentially per head. Chunked XMX is a prefill speed item for the real model.

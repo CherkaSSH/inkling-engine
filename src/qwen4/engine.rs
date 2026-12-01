@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::die;
-use crate::engine::{MV_WG, lpr_for, mvq_name};
+use crate::engine::{DownPush, GuPush, MV_WG, lpr_for, mvq_name, tname};
 use crate::model::GpuMat;
 use crate::qwen4::model::{HcMix, Q4Model};
 use crate::shaders::find_shader;
@@ -105,6 +105,24 @@ struct Layout {
     mix: usize,
     mixq: usize,
     out: usize,
+    // GDN
+    qkv: usize,
+    conv: usize,
+    z: usize,
+    ba: usize,
+    gout: usize,
+    goutq: usize,
+    // MoE + shared expert
+    rlog: usize,
+    ids: usize,
+    wts: usize,
+    eact: usize,
+    moe: usize,
+    sgu: usize,
+    sact: usize,
+    sactq: usize,
+    sh: usize,
+    sg: usize,
     logits: usize,
     total: usize,
 }
@@ -130,6 +148,22 @@ impl Layout {
             mix: take(t * e * 4),
             mixq: take(t * blob(e)),
             out: take(t * e * 4),
+            qkv: take(t * hp.conv_dim() * 4),
+            conv: take(t * hp.conv_dim() * 4),
+            z: take(t * hp.v_dim() * 4),
+            ba: take(t * 2 * hp.ssm_v_heads * 4),
+            gout: take(t * hp.v_dim() * 4),
+            goutq: take(t * blob(hp.v_dim())),
+            rlog: take(t * hp.n_expert * 4),
+            ids: take(t * hp.n_used * 4),
+            wts: take(t * hp.n_used * 4),
+            eact: take(t * hp.n_used * blob(hp.n_ff_exp)),
+            moe: take(t * e * 4),
+            sgu: take(t * 2 * hp.n_ff_shexp.max(1) * 4),
+            sact: take(t * hp.n_ff_shexp.max(32) * 4),
+            sactq: take(t * blob(hp.n_ff_shexp.max(32))),
+            sh: take(t * e * 4),
+            sg: take(t * 4),
             logits: take(hp.n_vocab * 4),
             total: 0,
         };
@@ -138,8 +172,18 @@ impl Layout {
     }
 }
 
+/// Per-layer recurrent state (GDN conv history + delta-rule state), in one device buffer.
+struct GdnState {
+    conv: u64,
+    ssm: u64,
+}
+
 pub struct Q4Engine {
     vk: Arc<VkContext>,
+    /// owns the recurrent state that `gdn_state` addresses
+    _state: VkBuffer,
+    gdn_state: Vec<Option<GdnState>>,
+    saved: Vec<Option<VkBuffer>>,
     pipes: HashMap<String, Arc<VkPipeline>>,
     cb: vk::CommandBuffer,
     pub max_t: usize,
@@ -155,9 +199,29 @@ impl Q4Engine {
     pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize) -> Self {
         let lay = Layout::new(m, max_t);
         let act = vk.alloc(lay.total, "qwen4 act", true);
+        let hp = &m.hp;
+        let conv_b = (hp.conv_dim() * (hp.ssm_conv - 1) * 4).next_multiple_of(256);
+        let ssm_b = (hp.ssm_v_heads * hp.ssm_state * hp.ssm_state * 4).next_multiple_of(256);
+        let n_gdn = hp.is_recurrent.iter().filter(|&&r| r).count();
+        let state = vk.alloc((n_gdn * (conv_b + ssm_b)).max(256), "qwen4 state", true);
+        let mut off = 0u64;
+        let gdn_state = (0..hp.n_layer)
+            .map(|il| {
+                hp.is_recurrent[il].then(|| {
+                    let s = GdnState { conv: state.addr + off, ssm: state.addr + off + conv_b as u64 };
+                    off += (conv_b + ssm_b) as u64;
+                    s
+                })
+            })
+            .collect();
+        // SAFETY: fresh host-visible buffer; recurrent state starts at zero
+        unsafe { std::ptr::write_bytes(state.host, 0, state.size) };
         let cb = vk.begin(true);
         Self {
             vk,
+            _state: state,
+            gdn_state,
+            saved: Vec::new(),
             pipes: HashMap::new(),
             cb,
             max_t,
@@ -203,7 +267,7 @@ impl Q4Engine {
 
     fn op(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], f: [f32; 2], g: [u32; 3]) {
         let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f };
-        self.dispatch(&format!("q4x_{op}"), 0, 32, &p, g);
+        self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
     }
 
     /// submit everything recorded so far and wait (start of a fresh command buffer)
@@ -345,6 +409,176 @@ impl Q4Engine {
         self.dump(&format!("hc_combine-{il}"), self.lay.res, hc * e);
     }
 
+    /// Gated DeltaNet token mixer on `mix` -> `out`
+    fn gdn(&mut self, m: &Q4Model, il: usize) {
+        let hp = &m.hp;
+        let g = m.layers[il].gdn.unwrap();
+        let (e, c, vd, sd) = (hp.n_embd, hp.conv_dim(), hp.v_dim(), hp.ssm_state);
+        let (hk, hv) = (hp.ssm_k_heads, hp.ssm_v_heads);
+        let st = self.gdn_state[il].as_ref().map(|s| (s.conv, s.ssm)).unwrap();
+        let (mixq, qkv, conv, z, ba, gout, goutq, out) = (
+            self.at(self.lay.mixq),
+            self.at(self.lay.qkv),
+            self.at(self.lay.conv),
+            self.at(self.lay.z),
+            self.at(self.lay.ba),
+            self.at(self.lay.gout),
+            self.at(self.lay.goutq),
+            self.at(self.lay.out),
+        );
+        let n = self.ntok as u32;
+        self.mv(&g.qkv, mixq, e, qkv, c);
+        self.dump(&format!("linear_attn_qkv_mixed-{il}"), self.lay.qkv, c);
+        self.mv(&g.z, mixq, e, z, vd);
+        self.mv(&g.ba, mixq, e, ba, 2 * hv);
+        self.dump(&format!("z-{il}"), self.lay.z, vd);
+        self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
+        self.op("gdn_conv", [qkv, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, 0], [0.0; 2], [c.div_ceil(256) as u32, 1, 1]);
+        self.dump(&format!("conv_output_silu-{il}"), self.lay.conv, c);
+        // L2-normalize the q and k heads in place: x / sqrt(sum x^2 + eps) == rms_norm(x, eps / S) / sqrt(S)
+        let n4 = [sd as u32, c as u32, c as u32, 1];
+        self.op("rms", [conv, 0, conv, 0], n4, [hp.eps / sd as f32, 1.0 / (sd as f32).sqrt()], [(2 * hk) as u32, n, 1]);
+        self.dump(&format!("q_conv_predelta-{il}"), self.lay.conv, c);
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RecPush {
+            qkv: u64,
+            ba: u64,
+            state: u64,
+            out: u64,
+            dt: u64,
+            a: u64,
+            ntok: u32,
+            hk: u32,
+            hv: u32,
+            stride: u32,
+        }
+        let rp = RecPush { qkv: conv, ba, state: st.1, out: gout, dt: g.dt_bias, a: g.a, ntok: n, hk: hk as u32, hv: hv as u32, stride: c as u32 };
+        // columns per workgroup: 512 lanes / (sd / 8 lanes per column)
+        let cols = 512 / (sd / 8);
+        self.dispatch(&format!("gdn_recur_s{sd}"), 0, 16, &rp, [hv as u32, sd.div_ceil(cols) as u32, 1]);
+        self.op("gnorm", [gout, g.norm, gout, z], [sd as u32, hv as u32, 0, 0], [hp.eps, 0.0], [hv as u32, n, 1]);
+        self.dump(&format!("final_output-{il}"), self.lay.gout, vd);
+        self.quant(gout, vd, vd, goutq);
+        self.mv(&g.out, goutq, vd, out, e);
+        self.dump(&format!("linear_attn_out-{il}"), self.lay.out, e);
+    }
+
+    /// routed MoE + gated shared expert on `mix` -> `out`
+    fn ffn(&mut self, m: &Q4Model, il: usize) {
+        let hp = &m.hp;
+        let l = m.layers[il];
+        let (e, ne, nu, ff) = (hp.n_embd, hp.n_expert, hp.n_used, hp.n_ff_exp);
+        let n = self.ntok as u32;
+        let (mix, mixq, rlog, ids, wts, eact, moe, out) = (
+            self.at(self.lay.mix),
+            self.at(self.lay.mixq),
+            self.at(self.lay.rlog),
+            self.at(self.lay.ids),
+            self.at(self.lay.wts),
+            self.at(self.lay.eact),
+            self.at(self.lay.moe),
+            self.at(self.lay.out),
+        );
+        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, n, 1]);
+        self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
+        self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n.div_ceil(256), 1, 1]);
+        self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
+        let (wg, wd) = (l.exp_gu, l.exp_down);
+        let gp = GuPush {
+            wq: wg.q,
+            ws: wg.s,
+            wh: wg.h,
+            x: mixq,
+            act: eact,
+            ids,
+            es_q: wg.es_q,
+            es_s: wg.es_s,
+            es_h: wg.es_h,
+            k: wg.k,
+            n_ff: ff as u32,
+            blk_row: wg.blk_row,
+            n_used: nu as u32,
+            xstride: blob(e) as u32,
+            astride: blob(ff) as u32,
+            ..Default::default()
+        };
+        let lpr_g = lpr_for(wg.ty, wg.k);
+        self.dispatch(&format!("moe_gu_silu_{}_l{lpr_g}", tname(wg.ty)), 16 * lpr_g, 16, &gp, [(ff / 32) as u32, nu as u32, n]);
+        let lpr_d = lpr_for(wd.ty, wd.k);
+        let rpw = 16 / lpr_d;
+        let nt = if n == 1 { 1 } else { 8 };
+        let mut t0 = 0usize;
+        while t0 < self.ntok {
+            let c = (self.ntok - t0).min(nt);
+            let dp = DownPush {
+                wq: wd.q,
+                ws: wd.s,
+                wh: wd.h,
+                act: eact + (t0 * nu * blob(ff)) as u64,
+                ids: ids + (t0 * nu * 4) as u64,
+                wts: wts + (t0 * nu * 4) as u64,
+                y: moe + (t0 * e * 4) as u64,
+                es_q: wd.es_q,
+                es_s: wd.es_s,
+                es_h: wd.es_h,
+                k: wd.k,
+                m: wd.m,
+                blk_row: wd.blk_row,
+                n_used: nu as u32,
+                ntok: c as u32,
+                astride: blob(ff) as u32,
+                ..Default::default()
+            };
+            let name = format!("moe_down_plain_{}_n{nt}_l{lpr_d}_r1", tname(wd.ty));
+            self.dispatch(&name, 16 * nu as u32, 16, &dp, [wd.m.div_ceil(rpw), 1, 1]);
+            t0 += c;
+        }
+        self.dump(&format!("ffn_moe_out-{il}"), self.lay.moe, e);
+        if l.sh_gu.m == 0 {
+            let g = [e.div_ceil(256) as u32, n, 1];
+            self.op("bcast", [moe, 0, out, 0], [e as u32, 1, 0, 0], [0.0; 2], [g[0], 1, n]);
+            return;
+        }
+        let sf = hp.n_ff_shexp;
+        let (sgu, sact, sactq, sh, sg) =
+            (self.at(self.lay.sgu), self.at(self.lay.sact), self.at(self.lay.sactq), self.at(self.lay.sh), self.at(self.lay.sg));
+        self.mv(&l.sh_gu, mixq, e, sgu, 2 * sf);
+        self.op("swiglu", [sgu, 0, sact, 0], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
+        self.quant(sact, sf, sf, sactq);
+        self.mv(&l.sh_down, sactq, sf, sh, e);
+        self.dump(&format!("ffn_shexp-{il}"), self.lay.sh, e);
+        self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, 0], [0.0; 2], [1, n, 1]);
+        self.op("shexp_add", [moe, sh, out, sg], [e as u32, 0, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
+        self.dump(&format!("ffn_out-{il}"), self.lay.out, e);
+    }
+
+    /// Snapshot the recurrent state (GDN conv + delta-rule) into checkpoint `slot` (prompt cache, draft rollback).
+    pub fn save_state(&mut self, slot: usize) {
+        self.copy_state(slot, true);
+    }
+
+    /// Restore checkpoint `slot` written by `save_state`.
+    pub fn load_state(&mut self, slot: usize) {
+        self.copy_state(slot, false);
+    }
+
+    fn copy_state(&mut self, slot: usize, save: bool) {
+        if slot >= self.saved.len() {
+            self.saved.resize_with(slot + 1, || None);
+        }
+        if save && self.saved[slot].is_none() {
+            self.saved[slot] = Some(self.vk.alloc(self._state.size, "qwen4 checkpoint", false));
+        }
+        let Some(sb) = self.saved[slot].as_ref() else { die!("qwen4exp: load_state: empty slot {slot}") };
+        let (src, dst) = if save { (self._state.buf, sb.buf) } else { (sb.buf, self._state.buf) };
+        let r = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: self._state.size as u64 };
+        self.sync();
+        // SAFETY: recording command buffer, live buffers of equal size
+        unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, dst, &[r]) };
+        self.sync();
+    }
+
     /// Feed a block output from the reference dump (stages not implemented yet). The reference holds all tokens
     /// of one ubatch; at the last layer llama.cpp keeps only the output row, so take the last `ntok` rows.
     fn feed_ref(&mut self, name: &str, e: usize, pos0: usize) {
@@ -379,11 +613,14 @@ impl Q4Engine {
             for il in 0..hp.n_layer {
                 let l = m.layers[il];
                 self.hc_mix(m, &l.attn_mix, il as i32);
-                let name = if l.gdn.is_some() { format!("linear_attn_out-{il}") } else { format!("attn_output-{il}") };
-                self.feed_ref(&name, e, p0);
+                if l.gdn.is_some() {
+                    self.gdn(m, il);
+                } else {
+                    self.feed_ref(&format!("attn_output-{il}"), e, p0);
+                }
                 self.hc_combine(m, il as i32);
                 self.hc_mix(m, &l.ffn_mix, il as i32);
-                self.feed_ref(&format!("ffn_out-{il}"), e, p0);
+                self.ffn(m, il);
                 self.hc_combine(m, il as i32);
             }
             // head mixer on the last token only (llama.cpp keeps the output row) -> LM head

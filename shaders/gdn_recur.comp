@@ -1,0 +1,52 @@
+#version 460
+// Gated DeltaNet recurrence for the current tokens (llama.cpp ggml_gated_delta_net, scalar gate).
+// Workgroup (h, c): value head h, state columns [COLS c, COLS c + COLS). Column j of the head state (S[.][j],
+// stored s[j*S + i] as llama.cpp does) is split over P = S/8 consecutive lanes (8 rows each); the state stays in registers
+// across the tokens. Columns are independent, so a head may span workgroups; the gated RMSNorm over the head
+// runs afterwards (q4x_gnorm).
+//   per token: S *= exp(g); delta_j = (v_j - S[.][j].k) * beta; S[.][j] += k * delta_j; o_j = S[.][j].q / sqrt(S)
+#include "common.glsl"
+
+#ifndef S
+#define S 128u
+#endif
+#define RPL 8u          // state rows per lane: more spills at S = 128
+#define P (S / RPL)     // lanes per column (<= subgroup size 16)
+#define COLS (512u / P)
+
+layout(local_size_x = 512) in;   // COLS * P
+layout(push_constant) uniform PC {
+    uint64_t QKV, BA, STATE, OUT, DT, A;
+    uint ntok, hk, hv, qkv_stride;
+} pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint j = gl_WorkGroupID.y * COLS + tid / P, part = tid % P, i0 = part * RPL;
+    const uint kh = h % pc.hk;
+    const uint64_t st = pc.STATE + uint64_t(h) * S * S * 4u;
+    float s[RPL];
+    [[unroll]] for (uint r = 0; r < RPL; ++r) s[r] = PF32(st).v[j * S + i0 + r];
+    const float scale = 1.0 / sqrt(float(S));
+    const float a = PF32(pc.A).v[h], dt = PF32(pc.DT).v[h];
+    for (uint t = 0; t < pc.ntok; ++t) {
+        const uint row = t * pc.qkv_stride;
+        const uint qo = row + kh * S, ko = row + pc.hk * S + kh * S, vo = row + 2u * pc.hk * S + h * S;
+        const float beta = 1.0 / (1.0 + exp(-PF32(pc.BA).v[t * 2u * pc.hv + h]));
+        const float al = PF32(pc.BA).v[t * 2u * pc.hv + pc.hv + h] + dt;
+        const float sp = al > 20.0 ? al : log(1.0 + exp(al));   // softplus
+        const float decay = exp(sp * a);
+        float kd = 0.0;
+        [[unroll]] for (uint r = 0; r < RPL; ++r) { s[r] *= decay; kd += s[r] * PF32(pc.QKV).v[ko + i0 + r]; }
+        kd = subgroupClusteredAdd(kd, P);
+        const float delta = (PF32(pc.QKV).v[vo + j] - kd) * beta;
+        float qd = 0.0;
+        [[unroll]] for (uint r = 0; r < RPL; ++r) {
+            s[r] += PF32(pc.QKV).v[ko + i0 + r] * delta;
+            qd += s[r] * PF32(pc.QKV).v[qo + i0 + r];
+        }
+        const float o = subgroupClusteredAdd(qd, P) * scale;
+        if (part == 0u) PF32(pc.OUT).v[t * pc.hv * S + h * S + j] = o;
+    }
+    [[unroll]] for (uint r = 0; r < RPL; ++r) PF32(st).v[j * S + i0 + r] = s[r];
+}
