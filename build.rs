@@ -178,10 +178,11 @@ fn collect_variants() -> Vec<Variant> {
     }
 
     // qwen4exp element-wise kernels
-    for (i, op) in ["rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm"]
-        .iter()
-        .enumerate()
-    {
+    let q4x_ops = [
+        "rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm",
+        "ple_gate", "ple_gated", "ple_conv", "add2",
+    ];
+    for (i, op) in q4x_ops.iter().enumerate() {
         if !op.is_empty() {
             add(format!("q4x_{op}"), "q4x.comp", vec![format!("-DOP={i}")]);
         }

@@ -451,4 +451,44 @@ impl Q4Model {
         }
         dequant_row(t.ty, &data[id as usize * rb..(id as usize + 1) * rb], out, self.hp.n_embd);
     }
+
+    /// PLE n-gram embeddings of `toks` (preceded by `prev`, oldest first), read from the mmap:
+    /// `out[t]` = the `n_heads` table rows of token t, head-major. No part of the table lives on the GPU.
+    pub fn ple_embed(&self, prev: &[i32], toks: &[i32], out: &mut [f32]) {
+        let (Some(p), Some(t)) = (self.hp.ple.as_ref(), self.ple_table.as_ref()) else { die!("qwen4exp: no PLE table") };
+        let (hd, nh) = (p.head_dim, p.n_heads);
+        let rb = row_bytes(t.ty, hd as i64);
+        let data = self.file.tensor_data(t);
+        let n_rows = t.ne[1] as u64;
+        let at = |i: usize, s: usize| -> Option<i32> {
+            // token s positions before toks[i]
+            if s <= i { Some(toks[i - s]) } else { prev.len().checked_sub(s - i).map(|j| prev[j]) }
+        };
+        let mut ctx = vec![0u64; p.ngram];
+        for (i, &tok) in toks.iter().enumerate() {
+            ctx[0] = tok as u64;
+            let mut cut = false;
+            for (s, c) in ctx.iter_mut().enumerate().skip(1) {
+                let tk = if cut { None } else { at(i, s) };
+                cut = cut || tk.is_none_or(|v| v < 0 || v == p.eos);
+                *c = if cut { p.eos as u64 } else { tk.unwrap() as u64 };
+            }
+            for n in 2..=p.ngram {
+                let mut mixed = ctx[0].wrapping_mul(p.multipliers[0]);
+                for j in 1..n {
+                    mixed ^= ctx[j].wrapping_mul(p.multipliers[j]);
+                }
+                for g in 0..p.heads_per_ngram {
+                    let h = (n - 2) * p.heads_per_ngram + g;
+                    let row = mixed % p.head_vocab[h] + p.head_offsets[h];
+                    if row >= n_rows {
+                        die!("qwen4exp: PLE row {row} out of range");
+                    }
+                    let r = row as usize;
+                    let o = (i * nh + h) * hd;
+                    dequant_row(t.ty, &data[r * rb..(r + 1) * rb], &mut out[o..o + hd], hd);
+                }
+            }
+        }
+    }
 }

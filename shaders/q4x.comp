@@ -210,6 +210,61 @@ void main() {
     }
 }
 
+#elif OP == 13
+// PLE gate per (token, stream): s = sum_i K[t][s][i] Q[t][s][i] / sqrt(N0); g = sigmoid(sgn(s) sqrt(max(|s|, 1e-6)))
+//   A = K, B = Q (both [t][N1][N0]), C = G [t][N1]; grid (N1 streams, tokens)
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint o = (t * pc.N1 + s) * pc.N0;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.N0; i += 256u) acc += PF32(pc.A).v[o + i] * PF32(pc.B).v[o + i];
+    const float v = wg_sum(acc) * (1.0 / sqrt(float(pc.N0)));
+    if (tid == 0u) PF32(pc.C).v[t * pc.N1 + s] = 1.0 / (1.0 + exp(-(sign(v) * sqrt(max(abs(v), 1e-6)))));
+}
+
+#elif OP == 14
+// PLE gated value: Y[t][s][i] = V[t][i] * G[t][s]; A = V [t][N0], B = G [t][N1], C = Y; grid (ceil(N0/256), N1, tokens)
+void main() {
+    const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    if (i >= pc.N0) return;
+    PF32(pc.C).v[(t * pc.N1 + s) * pc.N0 + i] = PF32(pc.A).v[t * pc.N0 + i] * PF32(pc.B).v[t * pc.N1 + s];
+}
+
+#elif OP == 15
+// PLE dilated causal depthwise conv + SiLU, in place over the tokens:
+//   X[t][c] <- silu(sum_{k<K} W[c][k] * X[t - (K-1-k)*dil][c]), K = N1 (<= 8), dilation N2, history (K-1)*N2 <= 32
+//   A = X [t][N0], B = W [N0][K], D = STATE [N0][(K-1)*dil] (oldest first); N3 = tokens; grid (ceil(N0/256))
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.N0) return;
+    const uint K = pc.N1, dil = pc.N2, H = (K - 1u) * dil;
+    float hist[32];   // hist[H - m] is the input m steps back
+    for (uint j = 0; j < H; ++j) hist[j] = PF32(pc.D).v[c * H + j];
+    float w[8];
+    for (uint k = 0; k < K; ++k) w[k] = PF32(pc.B).v[c * K + k];
+    for (uint t = 0; t < pc.N3; ++t) {
+        const uint o = t * pc.N0 + c;
+        const float x = PF32(pc.A).v[o];
+        float s = 0.0;
+        for (uint k = 0; k + 1u < K; ++k) s += w[k] * hist[H - (K - 1u - k) * dil];
+        s += w[K - 1u] * x;
+        for (uint j = 0; j + 1u < H; ++j) hist[j] = hist[j + 1u];
+        hist[H - 1u] = x;
+        PF32(pc.A).v[o] = s / (1.0 + exp(-s));
+    }
+    for (uint j = 0; j < H; ++j) PF32(pc.D).v[c * H + j] = hist[j];
+}
+
+#elif OP == 16
+// RES[t][i] += A[t][i] + B[t][i] for i < N0 (PLE: gated value + conv); C = RES; grid (ceil(N0/256), tokens)
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (i >= pc.N0) return;
+    const uint o = t * pc.N0 + i;
+    precise const float r = PF32(pc.C).v[o] + (PF32(pc.A).v[o] + PF32(pc.B).v[o]);
+    PF32(pc.C).v[o] = r;
+}
+
 #else
 #error "unknown OP"
 #endif

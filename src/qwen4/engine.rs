@@ -114,6 +114,14 @@ struct Layout {
     thr: usize,
     aout: usize,
     aoutq: usize,
+    // PLE (layer-1 n-gram embedding)
+    ple_emb: usize,
+    ple_embq: usize,
+    ple_key: usize,
+    ple_val: usize,
+    ple_g: usize,
+    ple_gated: usize,
+    ple_norm: usize,
     logits: usize,
     total: usize,
     /// row stride of `scores`: QSA blocks in the context
@@ -122,6 +130,7 @@ struct Layout {
 
 impl Layout {
     fn new(m: &Q4Model, t: usize, n_ctx: usize) -> Self {
+        let ple_in = m.hp.ple.as_ref().map_or(32, |p| p.n_heads * p.head_dim);
         let hp = &m.hp;
         let (e, hc) = (hp.n_embd, hp.hc);
         let mut off = 0usize;
@@ -167,6 +176,13 @@ impl Layout {
             thr: take(t * 4),
             aout: take(t * hp.n_head * hp.head_dim * 4),
             aoutq: take(t * blob(hp.n_head * hp.head_dim)),
+            ple_emb: take(t * ple_in * 4),
+            ple_embq: take(t * blob(ple_in)),
+            ple_key: take(t * hc * e * 4),
+            ple_val: take(t * e * 4),
+            ple_g: take(t * hc * 4),
+            ple_gated: take(t * hc * e * 4),
+            ple_norm: take(t * hc * e * 4),
             logits: take(hp.n_vocab * 4),
             total: 0,
             n_blocks: (n_ctx / hp.kpool.max(1)).max(1),
@@ -196,10 +212,16 @@ pub struct Q4Engine {
     /// owns the recurrent state that `gdn_state` addresses
     _state: VkBuffer,
     gdn_state: Vec<Option<GdnState>>,
+    /// PLE conv history, f32 [hc * n_embd][(kernel - 1) * ngram], oldest first
+    ple_state: u64,
+    /// the tokens before the current chunk (the PLE n-gram predecessors), at most ngram - 1
+    history: Vec<i32>,
     _kv: VkBuffer,
     qsa_cache: Vec<Option<QsaCache>>,
     pub n_ctx: usize,
     saved: Vec<Option<VkBuffer>>,
+    /// PLE token history of each checkpoint
+    saved_hist: Vec<Vec<i32>>,
     pipes: HashMap<String, Arc<VkPipeline>>,
     cb: vk::CommandBuffer,
     pub max_t: usize,
@@ -240,7 +262,14 @@ impl Q4Engine {
         let conv_b = (hp.conv_dim() * (hp.ssm_conv - 1) * 4).next_multiple_of(256);
         let ssm_b = (hp.ssm_v_heads * hp.ssm_state * hp.ssm_state * 4).next_multiple_of(256);
         let n_gdn = hp.is_recurrent.iter().filter(|&&r| r).count();
-        let state = vk.alloc((n_gdn * (conv_b + ssm_b)).max(256), "qwen4 state", true);
+        // PLE conv history: (kernel - 1) * ngram inputs per residual channel
+        let ple_hist = hp.ple.as_ref().map_or(0, |p| (p.conv_kernel - 1) * p.ngram);
+        if ple_hist > 32 || hp.ple.as_ref().is_some_and(|p| p.conv_kernel > 8) {
+            die!("qwen4exp: PLE conv kernel/history too long for q4x_ple_conv");
+        }
+        let ple_b = (hp.hc * hp.n_embd * ple_hist * 4).next_multiple_of(256);
+        let state = vk.alloc((n_gdn * (conv_b + ssm_b) + ple_b).max(256), "qwen4 state", true);
+        let ple_state = state.addr + (n_gdn * (conv_b + ssm_b)) as u64;
         let mut off = 0u64;
         let gdn_state = (0..hp.n_layer)
             .map(|il| {
@@ -258,10 +287,13 @@ impl Q4Engine {
             vk,
             _state: state,
             gdn_state,
+            ple_state,
+            history: Vec::new(),
             _kv: kv,
             qsa_cache,
             n_ctx,
             saved: Vec::new(),
+            saved_hist: Vec::new(),
             pipes: HashMap::new(),
             cb,
             max_t,
@@ -598,7 +630,8 @@ impl Q4Engine {
         self.dump(&format!("ffn_out-{il}"), self.lay.out, e);
     }
 
-    /// Snapshot the recurrent state (GDN conv + delta-rule) into checkpoint `slot` (prompt cache, draft rollback).
+    /// Snapshot the recurrent state (GDN conv + delta-rule, PLE conv, PLE token history) into checkpoint `slot`
+    /// (prompt cache, draft rollback).
     pub fn save_state(&mut self, slot: usize) {
         self.copy_state(slot, true);
     }
@@ -611,6 +644,7 @@ impl Q4Engine {
     fn copy_state(&mut self, slot: usize, save: bool) {
         if slot >= self.saved.len() {
             self.saved.resize_with(slot + 1, || None);
+            self.saved_hist.resize_with(slot + 1, Vec::new);
         }
         if save && self.saved[slot].is_none() {
             self.saved[slot] = Some(self.vk.alloc(self._state.size, "qwen4 checkpoint", false));
@@ -622,6 +656,19 @@ impl Q4Engine {
         // SAFETY: recording command buffer, live buffers of equal size
         unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, dst, &[r]) };
         self.sync();
+        if save {
+            self.saved_hist[slot].clone_from(&self.history);
+        } else {
+            self.history.clone_from(&self.saved_hist[slot]);
+        }
+    }
+
+    /// start a new sequence: zero the recurrent state and the PLE token history
+    fn reset(&mut self) {
+        self.sync();
+        // SAFETY: host-visible state buffer, GPU idle after sync
+        unsafe { std::ptr::write_bytes(self._state.host, 0, self._state.size) };
+        self.history.clear();
     }
 
     /// QSA full-attention token mixer on `mix` -> `out`, tokens at [pos0, pos0 + ntok)
@@ -686,6 +733,51 @@ impl Q4Engine {
         self.dump(&format!("attn_output-{il}"), self.lay.out, e);
     }
 
+    /// PLE n-gram embedding module on `res` (before the layer's token-mixer HC mix)
+    fn ple(&mut self, m: &Q4Model, il: usize, toks: &[i32]) {
+        let (hp, Some(w)) = (&m.hp, m.layers[il].ple) else { return };
+        let p = hp.ple.as_ref().unwrap();
+        let (e, hc) = (hp.n_embd, hp.hc);
+        let he = hc * e;
+        let nin = p.n_heads * p.head_dim;
+        let mut emb = vec![0f32; toks.len() * nin];
+        m.ple_embed(&self.history, toks, &mut emb);
+        self.sync();
+        self.write(self.lay.ple_emb, &emb);
+        self.dump("ple_embd", self.lay.ple_emb, nin);
+        let (pe, peq, key, val, pg, gated, norm, res, xn) = (
+            self.at(self.lay.ple_emb),
+            self.at(self.lay.ple_embq),
+            self.at(self.lay.ple_key),
+            self.at(self.lay.ple_val),
+            self.at(self.lay.ple_g),
+            self.at(self.lay.ple_gated),
+            self.at(self.lay.ple_norm),
+            self.at(self.lay.res),
+            self.at(self.lay.xn),
+        );
+        let nt = self.ntok as u32;
+        self.dump(&format!("q4_ple_in-{il}"), self.lay.res, he);
+        self.quant(pe, nin, nin, peq);
+        self.mv(&w.key, peq, nin, key, he);
+        self.mv(&w.value, peq, nin, val, e);
+        self.rms(key, he, w.norm_key, he, key, he, e, hc, hp.eps);
+        self.rms(res, he, w.norm_query, he, xn, he, e, hc, hp.eps);
+        self.dump(&format!("q4_ple_key-{il}"), self.lay.ple_key, he);
+        self.dump(&format!("q4_ple_val-{il}"), self.lay.ple_val, e);
+        self.dump(&format!("q4_ple_query-{il}"), self.lay.xn, he);
+        self.op("ple_gate", [key, xn, pg, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [hc as u32, nt, 1]);
+        self.dump(&format!("ple_gate-{il}"), self.lay.ple_g, hc);
+        let ge = e.div_ceil(256) as u32;
+        self.op("ple_gated", [val, pg, gated, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [ge, hc as u32, nt]);
+        self.dump(&format!("ple_gated_value-{il}"), self.lay.ple_gated, he);
+        self.rms(gated, he, w.norm_conv, he, norm, he, e, hc, hp.eps);
+        let n = [he as u32, p.conv_kernel as u32, p.ngram as u32, nt];
+        self.op("ple_conv", [norm, w.conv, 0, self.ple_state], n, [0.0; 2], [he.div_ceil(256) as u32, 1, 1]);
+        self.dump(&format!("ple_conv_out-{il}"), self.lay.ple_norm, he);
+        self.op("add2", [gated, norm, res, 0], [he as u32, 0, 0, 0], [0.0; 2], [he.div_ceil(256) as u32, nt, 1]);
+    }
+
     /// Run `toks` at positions [pos0, pos0 + n); returns the last token's logits.
     pub fn forward(&mut self, m: &Q4Model, toks: &[i32], pos0: usize) -> Vec<f32> {
         let hp = &m.hp;
@@ -694,6 +786,9 @@ impl Q4Engine {
         for (c, chunk) in toks.chunks(self.max_t).enumerate() {
             self.ntok = chunk.len();
             let p0 = pos0 + c * self.max_t;
+            if p0 == 0 {
+                self.reset();
+            }
             // embeddings -> hc identical streams
             let mut emb = vec![0f32; self.ntok * e];
             for (t, &id) in chunk.iter().enumerate() {
@@ -707,6 +802,7 @@ impl Q4Engine {
             self.dump("hc_init", self.lay.res, hc * e);
             for il in 0..hp.n_layer {
                 let l = m.layers[il];
+                self.ple(m, il, chunk);
                 self.hc_mix(m, &l.attn_mix, il as i32);
                 if l.gdn.is_some() {
                     self.gdn(m, il);
@@ -730,6 +826,11 @@ impl Q4Engine {
             self.ntok = n;
             self.sync();
             logits = self.read(self.lay.logits, hp.n_vocab);
+            if let Some(p) = hp.ple.as_ref() {
+                self.history.extend_from_slice(chunk);
+                let keep = self.history.len().saturating_sub(p.ngram - 1);
+                self.history.drain(..keep);
+            }
         }
         logits
     }

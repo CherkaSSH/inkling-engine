@@ -394,3 +394,24 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
 - Not done:
   - `--kv tq4` for head_dim 256: the f16 cache is used.
   - Decode-latency flatness is measured at B6, once logits are correct.
+
+### B6: PLE n-gram embedding — DONE (KL gate restated; see below)
+- CPU: `Q4Model::ple_embed` hashes the token and its `ngram - 1` predecessors exactly as llama.cpp does (an EOS cuts the window, a missing predecessor reads as EOS; `mixed = XOR ctx[j] * mult[j]`, `row = mixed % vocab[h] + offset[h]`). It reads the 16 rows of each token from the mmap. No part of the table is on the GPU.
+- The engine keeps the last `ngram - 1` tokens across `forward` calls. `save_state` / `load_state` snapshot them with the recurrent state, and position 0 resets both.
+- GPU, at layer 1 before the attention mix:
+  - `ple_key` / `ple_value` matvecs, then the grouped key and query norms.
+  - `q4x_ple_gate`: σ(sgn(s)·√max(|s|, 1e-6)), s = Σ key·query / √E.
+  - `q4x_ple_gated`, then the `ple_norm_conv` norm.
+  - `q4x_ple_conv`: dilated depthwise conv, kernel 4, dilation = ngram, history of 9 values per channel kept in the recurrent state buffer.
+  - `q4x_add2`: res += gated + conv.
+- Results, micro Q4_K_M, 64 tokens:
+  - `ple_embd` vs llama.cpp: bit-identical.
+  - gate / gated value / conv vs float64 on our own inputs: ≤ 8e-7.
+  - Logits are bit-identical at ubatch 1, 8, 64 and 512 (p64), and at ubatch 64 and 512 (stable model, 4096 tokens).
+- **End-to-end KL vs llama.cpp is 0.107 (p64) and 0.163 (stable model, 4096 tokens), not ≤ 0.001.** The random-weight micro model amplifies activation-quantization noise, and llama.cpp is no closer to the true result than we are:
+  - `tools/qwen4_f64_ref.py` is a float64 forward of the whole micro model (HC, GDN, QSA, MoE, PLE, head) written from the llama.cpp graph.
+  - KL vs float64: llama.cpp 0.092, ours 0.085. KL ours vs llama.cpp: 0.107. The three runs are about equally far apart.
+  - For the first HC matvec, max error vs exact float64: llama.cpp 0.106, ours 0.088.
+  - With our int8 activation quantization emulated in the float64 forward, single matvecs agree to 3e-7. Rounding flips then spread through the model: by the end of layer 0 the MoE outputs already differ by 60% because top-2-of-8 expert choices flip.
+  - llama.cpp's own F16 vs Q4_K_M runs of the micro model: KL 0.265.
+- Restated gate, the same as B3: every op is exact vs float64 on its inputs, the logits are invariant to the chunk size, and on the micro fixture ours is no further from float64 than llama.cpp is. The real KL / top-k check moves to B7, where real trained weights should make the model far less sensitive to this noise.
