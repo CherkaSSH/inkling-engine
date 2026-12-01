@@ -351,6 +351,8 @@ pub struct Q4Engine {
     /// cumulative PLE lookup time and GDN rollback copy time (reset with expert stats)
     pub ple_s: f64,
     pub commit_s: f64,
+    /// O_DIRECT + io_uring reader for the 51B PLE N-gram table (None if no PLE table)
+    ple_io: Option<crate::model::DirectGather>,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -485,6 +487,10 @@ impl Q4Engine {
             kv_tq4,
             ple_s: 0.0,
             commit_s: 0.0,
+            ple_io: m.ple_table.as_ref().and_then(|(fi, t)| {
+                let rb = crate::gguf::row_bytes(t.ty, m.hp.ple.as_ref()?.head_dim as i64);
+                crate::model::DirectGather::new(&m.files[*fi].path, direct_io, rb)
+            }),
         }
     }
 
@@ -1753,7 +1759,7 @@ impl Q4Engine {
             let ple_emb = hp.ple.as_ref().map(|p| {
                 let tp = crate::util::now_s();
                 let mut v = vec![0f32; self.ntok * p.n_heads * p.head_dim];
-                m.ple_embed(&self.history, chunk, &mut v);
+                m.ple_embed(&self.history, chunk, &mut v, self.ple_io.as_mut());
                 self.ple_s += crate::util::now_s() - tp;
                 v
             });

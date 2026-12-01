@@ -904,6 +904,237 @@ unsafe fn uring_enter(rfd: i32, to_submit: u32, min_complete: u32, flags: u32) -
     }
 }
 
+/// Lightweight synchronous-batch Direct I/O row gatherer over Linux `io_uring` (with `pread` fallback).
+/// Used by `qwen4exp` to read 16..128 random 4 KiB PLE N-gram rows per step in parallel without touching OS page cache.
+pub(crate) struct DirectGather {
+    fd: i32,
+    direct: bool,
+    rfd: i32,
+    use_uring: bool,
+    single_mmap: bool,
+    sq_ptr: *mut u8,
+    cq_ptr: *mut u8,
+    sqes: *mut IoUringSqe,
+    sq_sz: usize,
+    cq_sz: usize,
+    sqes_sz: usize,
+    sq_tail: *const AtomicU32,
+    sq_mask: u32,
+    sq_arr: *mut u32,
+    cq_head: *const AtomicU32,
+    cq_tail: *const AtomicU32,
+    cq_mask: u32,
+    cqes: *const IoUringCqe,
+    sq_tail_local: u32,
+    buf: *mut u8,
+    buf_bytes: usize,
+    slot_bytes: usize,
+    max_batch: usize,
+}
+
+// SAFETY: owned exclusively by Q4Engine on the inference thread.
+unsafe impl Send for DirectGather {}
+
+impl DirectGather {
+    pub(crate) fn new(path: &str, direct_io: bool, max_row_bytes: usize) -> Option<Self> {
+        let cpath = std::ffi::CString::new(path).ok()?;
+        let flags = libc::O_RDONLY | if direct_io { libc::O_DIRECT } else { 0 };
+        // SAFETY: NUL-terminated path
+        let mut fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+        let mut direct = direct_io && fd >= 0;
+        if fd < 0 && direct_io {
+            // SAFETY: retry without O_DIRECT
+            fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+            direct = false;
+        }
+        if fd < 0 {
+            return None;
+        }
+        let slot_bytes = (max_row_bytes + 4096).next_multiple_of(4096);
+        let max_batch = 128usize;
+        let buf_bytes = max_batch * slot_bytes;
+        let mut raw: *mut libc::c_void = ptr::null_mut();
+        // SAFETY: 4096-byte aligned buffer for O_DIRECT
+        if unsafe { libc::posix_memalign(&mut raw, 4096, buf_bytes) } != 0 || raw.is_null() {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let mut g = Self {
+            fd,
+            direct,
+            rfd: -1,
+            use_uring: false,
+            single_mmap: false,
+            sq_ptr: ptr::null_mut(),
+            cq_ptr: ptr::null_mut(),
+            sqes: ptr::null_mut(),
+            sq_sz: 0,
+            cq_sz: 0,
+            sqes_sz: 0,
+            sq_tail: ptr::null(),
+            sq_mask: 0,
+            sq_arr: ptr::null_mut(),
+            cq_head: ptr::null(),
+            cq_tail: ptr::null(),
+            cq_mask: 0,
+            cqes: ptr::null(),
+            sq_tail_local: 0,
+            buf: raw as *mut u8,
+            buf_bytes,
+            slot_bytes,
+            max_batch,
+        };
+        let mut p = IoUringParams::default();
+        g.rfd = unsafe { libc::syscall(libc::SYS_io_uring_setup, max_batch as u32, &mut p as *mut IoUringParams) } as i32;
+        if g.rfd >= 0 {
+            unsafe {
+                let rfd = g.rfd;
+                let map = |sz: usize, off: libc::off_t| {
+                    libc::mmap(
+                        ptr::null_mut(),
+                        sz,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_POPULATE,
+                        rfd,
+                        off,
+                    ) as *mut u8
+                };
+                g.single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+                g.sq_sz = p.sq_off.array as usize + p.sq_entries as usize * 4;
+                g.cq_sz = p.cq_off.cqes as usize + p.cq_entries as usize * size_of::<IoUringCqe>();
+                if g.single_mmap {
+                    let m = g.sq_sz.max(g.cq_sz);
+                    g.sq_sz = m;
+                    g.cq_sz = m;
+                }
+                g.sq_ptr = map(g.sq_sz, IORING_OFF_SQ_RING);
+                g.cq_ptr = if g.single_mmap { g.sq_ptr } else { map(g.cq_sz, IORING_OFF_CQ_RING) };
+                g.sqes_sz = p.sq_entries as usize * size_of::<IoUringSqe>();
+                g.sqes = map(g.sqes_sz, IORING_OFF_SQES) as *mut IoUringSqe;
+                let failed = libc::MAP_FAILED as *mut u8;
+                if g.sq_ptr != failed && g.cq_ptr != failed && g.sqes as *mut u8 != failed {
+                    g.sq_tail = g.sq_ptr.add(p.sq_off.tail as usize) as *const AtomicU32;
+                    g.sq_mask = *(g.sq_ptr.add(p.sq_off.ring_mask as usize) as *const u32);
+                    g.sq_arr = g.sq_ptr.add(p.sq_off.array as usize) as *mut u32;
+                    g.cq_head = g.cq_ptr.add(p.cq_off.head as usize) as *const AtomicU32;
+                    g.cq_tail = g.cq_ptr.add(p.cq_off.tail as usize) as *const AtomicU32;
+                    g.cq_mask = *(g.cq_ptr.add(p.cq_off.ring_mask as usize) as *const u32);
+                    g.cqes = g.cq_ptr.add(p.cq_off.cqes as usize) as *const IoUringCqe;
+                    g.sq_tail_local = (*g.sq_tail).load(Ordering::Relaxed);
+                    g.use_uring = true;
+                }
+            }
+        }
+        Some(g)
+    }
+
+    /// Read `offsets.len()` rows of `row_len` bytes in parallel batches and invoke `on_row(idx, slice)`.
+    pub(crate) fn read_rows(&mut self, offsets: &[u64], row_len: usize, mut on_row: impl FnMut(usize, &[u8])) {
+        let mut base = 0usize;
+        while base < offsets.len() {
+            let n = (offsets.len() - base).min(self.max_batch);
+            if self.use_uring {
+                let mut heads = [0usize; 128];
+                for i in 0..n {
+                    let off = offsets[base + i];
+                    let aoff = if self.direct { off & !4095 } else { off };
+                    let head = (off - aoff) as usize;
+                    let alen = if self.direct { (head + row_len).next_multiple_of(4096) } else { row_len };
+                    heads[i] = head;
+                    let idx = (self.sq_tail_local & self.sq_mask) as usize;
+                    // SAFETY: valid sqe slot and aligned scratch buffer
+                    unsafe {
+                        let sqe = &mut *self.sqes.add(idx);
+                        ptr::write_bytes(sqe, 0, 1);
+                        sqe.opcode = IORING_OP_READ;
+                        sqe.fd = self.fd;
+                        sqe.off = aoff;
+                        sqe.addr = self.buf.add(i * self.slot_bytes) as u64;
+                        sqe.len = alen as u32;
+                        sqe.user_data = i as u64;
+                        *self.sq_arr.add(idx) = idx as u32;
+                    }
+                    self.sq_tail_local = self.sq_tail_local.wrapping_add(1);
+                }
+                unsafe {
+                    (*self.sq_tail).store(self.sq_tail_local, Ordering::Release);
+                    let mut done = 0usize;
+                    let mut to_sub = n as u32;
+                    while done < n {
+                        let ret = uring_enter(self.rfd, to_sub, (n - done) as u32, IORING_ENTER_GETEVENTS);
+                        if ret < 0 {
+                            let e = errno();
+                            if e == libc::EINTR {
+                                to_sub = 0;
+                                continue;
+                            }
+                            die!("ple: io_uring_enter failed: {}", errstr(e));
+                        }
+                        to_sub = 0;
+                        let mut head = (*self.cq_head).load(Ordering::Relaxed);
+                        let tail = (*self.cq_tail).load(Ordering::Acquire);
+                        while head != tail {
+                            let cqe = &*self.cqes.add((head & self.cq_mask) as usize);
+                            if cqe.res < 0 {
+                                die!("ple: io_uring read failed: {}", errstr(-cqe.res));
+                            }
+                            head = head.wrapping_add(1);
+                            done += 1;
+                        }
+                        (*self.cq_head).store(head, Ordering::Release);
+                    }
+                }
+                for (i, &head) in heads.iter().enumerate().take(n) {
+                    // SAFETY: completed read in aligned scratch buffer
+                    let slice = unsafe { std::slice::from_raw_parts(self.buf.add(i * self.slot_bytes + head), row_len) };
+                    on_row(base + i, slice);
+                }
+            } else {
+                for i in 0..n {
+                    let off = offsets[base + i];
+                    let aoff = if self.direct { off & !4095 } else { off };
+                    let head = (off - aoff) as usize;
+                    let alen = if self.direct { (head + row_len).next_multiple_of(4096) } else { row_len };
+                    let dst = unsafe { self.buf.add(i * self.slot_bytes) };
+                    let r = unsafe { libc::pread(self.fd, dst as *mut libc::c_void, alen, aoff as libc::off_t) };
+                    if r < (head + row_len) as isize {
+                        die!("ple: pread failed at offset {off}");
+                    }
+                    let slice = unsafe { std::slice::from_raw_parts(dst.add(head), row_len) };
+                    on_row(base + i, slice);
+                }
+            }
+            base += n;
+        }
+    }
+}
+
+impl Drop for DirectGather {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sqes.is_null() && self.sqes as *mut u8 != libc::MAP_FAILED as *mut u8 {
+                libc::munmap(self.sqes as *mut libc::c_void, self.sqes_sz);
+            }
+            if !self.cq_ptr.is_null() && self.cq_ptr != self.sq_ptr && self.cq_ptr != libc::MAP_FAILED as *mut u8 {
+                libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_sz);
+            }
+            if !self.sq_ptr.is_null() && self.sq_ptr != libc::MAP_FAILED as *mut u8 {
+                libc::munmap(self.sq_ptr as *mut libc::c_void, self.sq_sz);
+            }
+            if self.rfd >= 0 {
+                libc::close(self.rfd);
+            }
+            if self.fd >= 0 {
+                libc::close(self.fd);
+            }
+            if !self.buf.is_null() {
+                let _ = self.buf_bytes;
+                libc::free(self.buf as *mut libc::c_void);
+            }
+        }
+    }
+}
+
 // ---- async SSD reader ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]

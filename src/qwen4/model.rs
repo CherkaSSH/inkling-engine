@@ -722,19 +722,20 @@ impl Q4Model {
         dequant_row(t.ty, &data[id as usize * rb..(id as usize + 1) * rb], out, self.hp.n_embd);
     }
 
-    /// PLE n-gram embeddings of `toks` (preceded by `prev`, oldest first), read from the mmap:
-    /// `out[t]` = the `n_heads` table rows of token t, head-major. No part of the table lives on the GPU.
-    pub fn ple_embed(&self, prev: &[i32], toks: &[i32], out: &mut [f32]) {
+    /// PLE n-gram embeddings of `toks` (preceded by `prev`, oldest first):
+    /// `out[t]` = the `n_heads` table rows of token t, head-major. When `gather` is Some, reads rows via
+    /// O_DIRECT + io_uring (zero OS page-cache bloat, parallel NVMe QD); otherwise falls back to mmap.
+    pub(crate) fn ple_embed(&self, prev: &[i32], toks: &[i32], out: &mut [f32], gather: Option<&mut crate::model::DirectGather>) {
         let (Some(p), Some((fi, t))) = (self.hp.ple.as_ref(), self.ple_table.as_ref()) else { die!("qwen4exp: no PLE table") };
         let (hd, nh) = (p.head_dim, p.n_heads);
         let rb = row_bytes(t.ty, hd as i64);
-        let data = self.files[*fi].tensor_data(t);
         let n_rows = t.ne[1] as u64;
         let at = |i: usize, s: usize| -> Option<i32> {
             // token s positions before toks[i]
             if s <= i { Some(toks[i - s]) } else { prev.len().checked_sub(s - i).map(|j| prev[j]) }
         };
         let mut ctx = vec![0u64; p.ngram];
+        let mut rows = Vec::with_capacity(toks.len() * nh);
         for (i, &tok) in toks.iter().enumerate() {
             ctx[0] = tok as u64;
             let mut cut = false;
@@ -754,10 +755,22 @@ impl Q4Model {
                     if row >= n_rows {
                         die!("qwen4exp: PLE row {row} out of range");
                     }
-                    let r = row as usize;
-                    let o = (i * nh + h) * hd;
-                    dequant_row(t.ty, &data[r * rb..(r + 1) * rb], &mut out[o..o + hd], hd);
+                    rows.push(row as usize);
                 }
+            }
+        }
+        if let Some(g) = gather {
+            let base = t.file_offset as u64;
+            let offsets: Vec<u64> = rows.iter().map(|&r| base + (r * rb) as u64).collect();
+            g.read_rows(&offsets, rb, |idx, bytes| {
+                let o = idx * hd;
+                dequant_row(t.ty, bytes, &mut out[o..o + hd], hd);
+            });
+        } else {
+            let data = self.files[*fi].tensor_data(t);
+            for (idx, &r) in rows.iter().enumerate() {
+                let o = idx * hd;
+                dequant_row(t.ty, &data[r * rb..(r + 1) * rb], &mut out[o..o + hd], hd);
             }
         }
     }
