@@ -12,6 +12,7 @@
 //!   --chat FILE      multi-turn ChatML chat: one user message per line (`\n` escapes), `-` reads stdin
 //!   --think          let the model think (default: empty <think></think> block)
 //!   --mtp PATH       native MTP sidecar GGUF (blk.{n_layer}.*): speculative decoding with MTP drafts
+//!   --draft-conf P   MTP confidence-gated early exit: stop chaining drafts when top-1 prob < P (default 0 = off)
 //!   --draft N        most MTP drafts per step (default 6; adapts per step to the accepted length; 0 = plain decoding)
 //!   --draft-full-head  MTP drafts read the target LM head (default: a Q4_K copy, half the bytes)
 //!   --ubatch N       prompt tokens per forward pass (default 512)
@@ -52,6 +53,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut chat = String::new();
     let mut think = false;
     let mut spec_k = 0usize;
+    let mut draft_conf: f32 = 0.0;
     let mut draft_k = 6usize;
     let mut i = 1;
     while i < argv.len() {
@@ -102,6 +104,10 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "--spec-selftest" => spec_k = num(next()),
             "--mtp" => opts.mtp = Some(next()),
             "--draft" => draft_k = num(next()),
+            "--draft-conf" => {
+                let s = next();
+                draft_conf = s.parse().unwrap_or_else(|_| die!("--draft-conf: bad float {s}"));
+            }
             "--draft-full-head" => opts.draft_full_head = true,
             _ => die!("qwen4exp: unknown option {a}"),
         }
@@ -136,7 +142,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             e.set_trace(&trace_path);
         }
         eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
-        return run_chat(&m, &mut e, &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k);
+        return run_chat(&m, &mut e, &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k, draft_conf);
     }
     let tok = (!prompt.is_empty() || n_gen > 0).then(|| Tokenizer::load(&m.files[0]));
     let ids: Vec<i32> = if !ids_path.is_empty() {
@@ -182,7 +188,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         e.enable_profile();
     }
     let mut pos = ids.len();
-    let st = decode(&m, &mut e, logits, &mut pos, n_gen, draft_k, &|_| false, &mut |t| {
+    let st = decode(&m, &mut e, logits, &mut pos, n_gen, draft_k, draft_conf, &|_| false, &mut |t| {
         out.push(t);
         if let Some(tk) = tok.as_ref() {
             use std::io::Write;
@@ -228,7 +234,7 @@ fn parse_mem_size(s: &str) -> usize {
     (val * mult) as usize
 }
 
-/// "VmHWM (peak RSS) MiB, MemAvailable MiB" from /proc
+/// "RSS MiB (peak MiB), MemAvailable MiB" from /proc
 fn mem_report() -> String {
     let kib = |file: &str, key: &str| -> u64 {
         std::fs::read_to_string(file)
@@ -237,7 +243,8 @@ fn mem_report() -> String {
             .unwrap_or(0)
     };
     format!(
-        "peak RSS {} MiB, MemAvailable {} MiB",
+        "RSS {} MiB (peak {} MiB), MemAvailable {} MiB",
+        kib("/proc/self/status", "VmRSS:") / 1024,
         kib("/proc/self/status", "VmHWM:") / 1024,
         kib("/proc/meminfo", "MemAvailable:") / 1024
     )
@@ -245,7 +252,7 @@ fn mem_report() -> String {
 
 /// Multi-turn greedy chat (ChatML). `path`: one user message per line (`\n` escapes a newline), `-` = stdin.
 /// Each reply runs until `<|im_end|>` or `max_new` tokens; the KV cache and recurrent state carry across turns.
-fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bool, draft_k: usize) -> i32 {
+fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bool, draft_k: usize, draft_conf: f32) -> i32 {
     use std::io::{BufRead, Write};
     let tok = Tokenizer::load(&m.files[0]);
     let im_end = tok.find("<|im_end|>");
@@ -278,7 +285,7 @@ fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bo
         e.reset_expert_stats();
         let t0 = now_s();
         println!("### user\n{}\n### assistant", if msg.len() > 400 { format!("{}... [{} chars]", &msg[..msg.floor_char_boundary(300)], msg.len()) } else { msg.clone() });
-        let st = decode(m, e, logits, &mut pos, max_new, draft_k, &|t| t == im_end || t == eos, &mut |t| {
+        let st = decode(m, e, logits, &mut pos, max_new, draft_k, draft_conf, &|t| t == im_end || t == eos, &mut |t| {
             print!("{}", tok.decode(t));
             let _ = std::io::stdout().flush();
         });
@@ -307,6 +314,8 @@ struct DecodeStats {
     steps: usize,
     drafted: usize,
     accepted: usize,
+    draft_s: f64,
+    verify_s: f64,
 }
 
 impl DecodeStats {
@@ -315,11 +324,13 @@ impl DecodeStats {
             return String::new();
         }
         format!(
-            ", MTP {:.2} tok/step, {}/{} drafts accepted ({:.0}%)",
+            ", MTP {:.2} tok/step, {}/{} drafts accepted ({:.0}%), draft {:.2} s, verify {:.2} s",
             self.tokens as f64 / self.steps as f64,
             self.accepted,
             self.drafted,
-            100.0 * self.accepted as f64 / self.drafted.max(1) as f64
+            100.0 * self.accepted as f64 / self.drafted.max(1) as f64,
+            self.draft_s,
+            self.verify_s
         )
     }
 }
@@ -336,6 +347,7 @@ fn decode(
     pos: &mut usize,
     max_new: usize,
     draft_k: usize,
+    draft_conf: f32,
     stop: &dyn Fn(i32) -> bool,
     emit: &mut dyn FnMut(i32),
 ) -> DecodeStats {
@@ -368,13 +380,18 @@ fn decode(
     }
     // draft length adapts per step: one more after a fully accepted step, else one past the accepted prefix
     let mut kc = k;
-    let mut drafts = e.draft(m, &[x], *pos, kc, false);
+    let td = now_s();
+    let mut drafts = e.draft(m, &[x], *pos, kc, false, draft_conf);
+    st.draft_s += now_s() - td;
     loop {
+        let kd = drafts.len();
         let mut batch = vec![x];
         batch.extend_from_slice(&drafts);
+        let tv = now_s();
         let lg = e.verify(m, &batch, *pos);
+        st.verify_s += now_s() - tv;
         let mut a = 0;
-        while a < kc && argmax(&lg[a * nv..(a + 1) * nv]) == drafts[a] {
+        while a < kd && argmax(&lg[a * nv..(a + 1) * nv]) == drafts[a] {
             a += 1;
         }
         let bonus = argmax(&lg[a * nv..(a + 1) * nv]);
@@ -383,7 +400,7 @@ fn decode(
         // emit up to the first stop token and within the budget
         let s = cand.iter().position(|&t| stop(t)).unwrap_or(cand.len()).min(max_new - st.tokens);
         st.steps += 1;
-        st.drafted += kc;
+        st.drafted += kd;
         st.accepted += a.min(s);
         // keep x and the emitted drafts; an emitted bonus stays pending (not yet run)
         let keep = 1 + s.min(a);
@@ -403,8 +420,10 @@ fn decode(
             return st;
         }
         x = bonus;
-        kc = if a == kc { (kc + 1).min(k) } else { (a + 1).min(k) };
-        drafts = e.draft(m, &cand, p0 + 1, kc, true);
+        kc = if a == kd { (kd + 1).min(k) } else { (a + 1).min(k) };
+        let td = now_s();
+        drafts = e.draft(m, &cand, p0 + 1, kc, true, draft_conf);
+        st.draft_s += now_s() - td;
     }
 }
 

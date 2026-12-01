@@ -25,6 +25,8 @@ pub struct ExpertStats {
     pub released: u64,
     /// lossy stand-in substitutions (--stream-standin)
     pub standins: u64,
+    /// streamed MoE layer invocations (for mean unique experts/layer)
+    pub layers: u64,
 }
 
 /// Cache segment size: the pool is several buffers so cold segments can be released under memory pressure.
@@ -263,6 +265,7 @@ impl ExpertCache {
 
     /// Record LRU/stats for an optimistic layer whose routed experts all hit in the GPU slot table.
     pub fn touch_hits(&mut self, il: usize, ids: &[u32]) {
+        self.stats.layers += 1;
         self.tick += 1;
         if self.tick.is_multiple_of(64) {
             self.trim();
@@ -285,6 +288,7 @@ impl ExpertCache {
     /// The GPU must not be reading the table or any slot of an earlier call (the caller syncs per layer).
     pub fn ensure(&mut self, m: &Q4Model, il: usize, ids: &[u32]) {
         let t0 = now_s();
+        self.stats.layers += 1;
         self.tick += 1;
         if self.tick.is_multiple_of(64) {
             self.trim();

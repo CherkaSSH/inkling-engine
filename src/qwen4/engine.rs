@@ -348,6 +348,9 @@ pub struct Q4Engine {
     trace: Option<std::io::BufWriter<std::fs::File>>,
     /// TurboQuant 4-bit KV cache for QSA layers (--kv tq4)
     kv_tq4: bool,
+    /// cumulative PLE lookup time and GDN rollback copy time (reset with expert stats)
+    pub ple_s: f64,
+    pub commit_s: f64,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -480,6 +483,8 @@ impl Q4Engine {
             prev_ids: Vec::new(),
             trace: None,
             kv_tq4,
+            ple_s: 0.0,
+            commit_s: 0.0,
         }
     }
 
@@ -489,13 +494,16 @@ impl Q4Engine {
         self.trace = Some(std::io::BufWriter::new(f));
     }
 
-    /// ", experts: hit% (hits/total), prefetch useful/issued, MiB read, stream time" or "" when resident
+    /// ", experts: hit% (hits/total), uniq/L, prefetch useful/issued, MiB read, stream/ple/commit time"
     pub fn expert_report(&self) -> String {
         let Some(c) = self.experts.as_ref() else { return String::new() };
         let s = c.stats;
         let tot = (s.hits + s.misses).max(1);
+        let uniq_l = if s.layers > 0 { format!(", {:.1} uniq/L", tot as f64 / s.layers as f64) } else { String::new() };
+        let ple = if self.ple_s > 0.001 { format!(", ple {:.2} s", self.ple_s) } else { String::new() };
+        let com = if self.commit_s > 0.001 { format!(", gdn_rb {:.2} s", self.commit_s) } else { String::new() };
         format!(
-            ", experts {:.1}% hit ({}/{}), prefetch {}/{} used, {:.0} MiB read, stream wait {:.2} s{}{}",
+            ", experts {:.1}% hit ({}/{}){uniq_l}, prefetch {}/{} used, {:.0} MiB read, stream wait {:.2} s{ple}{com}{}{}",
             100.0 * s.hits as f64 / tot as f64,
             s.hits,
             tot,
@@ -512,6 +520,8 @@ impl Q4Engine {
         if let Some(c) = self.experts.as_mut() {
             c.stats = Default::default();
         }
+        self.ple_s = 0.0;
+        self.commit_s = 0.0;
     }
 
     /// `only`: comma-separated name substrings to dump (empty: everything)
@@ -1612,11 +1622,9 @@ impl Q4Engine {
         self.read(self.lay.logits, hp.n_vocab)
     }
 
-    /// Greedy MTP drafts. `toks` are the rows at positions [pos0, pos0 + n) not yet run through the MTP block:
-    /// one pending token right after a prompt (`from_res` false: its h is `mtp_hprev`), or the accepted drafts plus
-    /// the bonus token after `verify` + `commit` (`from_res` true: h = the verified trunk residual rows 0..n).
-    /// The last row predicts the first draft; each further draft chains on the MTP residual. Returns `k` drafts.
-    pub fn draft(&mut self, m: &Q4Model, toks: &[i32], pos0: usize, k: usize, from_res: bool) -> Vec<i32> {
+    /// Greedy MTP drafts with optional confidence-gated early exit (`conf_thresh` > 0 stops chaining when
+    /// top-1 softmax probability drops below `conf_thresh`). Returns 1..=`k` drafts.
+    pub fn draft(&mut self, m: &Q4Model, toks: &[i32], pos0: usize, k: usize, from_res: bool, conf_thresh: f32) -> Vec<i32> {
         let he = m.hp.hc * m.hp.n_embd;
         let (n, row) = (toks.len(), he * 4);
         let (h, hprev, res) = (self.lay.mtp_h, self.lay.mtp_hprev, self.lay.res);
@@ -1626,15 +1634,36 @@ impl Q4Engine {
         } else {
             self.copy_act(hprev, h, row);
         }
-        let argmax = |v: &[f32]| v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32;
+        let argmax_prob = |v: &[f32]| -> (i32, f32) {
+            let (mut bi, mut bm) = (0usize, f32::NEG_INFINITY);
+            for (i, &x) in v.iter().enumerate() {
+                if x > bm {
+                    bm = x;
+                    bi = i;
+                }
+            }
+            let prob = if conf_thresh > 0.0 {
+                let sum: f32 = v.iter().map(|&x| (x - bm).exp()).sum();
+                1.0 / sum.max(1.0)
+            } else {
+                1.0
+            };
+            (bi as i32, prob)
+        };
         let mut out = Vec::with_capacity(k);
         let lg = self.mtp_pass(m, toks, self.at(h), pos0, true);
-        out.push(argmax(&lg));
+        let (t0, mut prob) = argmax_prob(&lg);
+        out.push(t0);
         for j in 1..k {
+            if conf_thresh > 0.0 && prob < conf_thresh {
+                break;
+            }
             // chain: the next row reads this row's MTP residual
             self.copy_act(res + (self.ntok - 1) * row, h, row);
             let lg = self.mtp_pass(m, &[out[j - 1]], self.at(h), pos0 + n - 1 + j, true);
-            out.push(argmax(&lg));
+            let (tj, pj) = argmax_prob(&lg);
+            out.push(tj);
+            prob = pj;
         }
         out
     }
@@ -1672,12 +1701,14 @@ impl Q4Engine {
             die!("qwen4exp: commit {k} of {n} verified tokens");
         }
         if k < n {
+            let t0 = crate::util::now_s();
             let src = self.snap.as_ref().unwrap().buf;
             let r = vk::BufferCopy { src_offset: ((k - 1) * self._state.size) as u64, dst_offset: 0, size: self._state.size as u64 };
             self.sync();
             // SAFETY: recording command buffer, live buffers, in-bounds regions
             unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, self._state.buf, &[r]) };
             self.sync();
+            self.commit_s += crate::util::now_s() - t0;
             if let Some(p) = m.hp.ple.as_ref() {
                 let mut h = std::mem::take(&mut self.verify_hist);
                 h.extend_from_slice(&self.verify_toks[..k]);
@@ -1706,8 +1737,10 @@ impl Q4Engine {
                 m.embed(id, &mut emb[t * e..(t + 1) * e]);
             }
             let ple_emb = hp.ple.as_ref().map(|p| {
+                let tp = crate::util::now_s();
                 let mut v = vec![0f32; self.ntok * p.n_heads * p.head_dim];
                 m.ple_embed(&self.history, chunk, &mut v);
+                self.ple_s += crate::util::now_s() - tp;
                 v
             });
             self.sync();
