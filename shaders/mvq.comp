@@ -31,6 +31,7 @@ uint g_t0;      // first token of the current tile
 #include "quantq.glsl"
 
 void main() {
+    if (pc.E3 != 0ul && PU32(pc.E3).v[0] != 0xffffffffu) return;
     const uint tid = gl_LocalInvocationID.x;
     const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
     const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;

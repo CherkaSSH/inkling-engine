@@ -23,6 +23,8 @@ pub struct ExpertStats {
     pub prefetch_hits: u64,
     /// cache segments released under memory pressure
     pub released: u64,
+    /// lossy stand-in substitutions (--stream-standin)
+    pub standins: u64,
 }
 
 /// Cache segment size: the pool is several buffers so cold segments can be released under memory pressure.
@@ -43,15 +45,24 @@ pub struct ExpertCache {
     last_use: Vec<u64>,
     /// filled by a prefetch and not demanded yet
     prefetched: Vec<bool>,
+    /// slot's GPU address is published in `table` (pending == 0)
+    published: Vec<bool>,
+    /// prefetched slots not yet published to `table`
+    unpublished: Vec<usize>,
     /// per layer: expert -> slot, -1 if not cached
     slot_of: Vec<Vec<i32>>,
     /// gate|up plane bytes of a slot (down planes follow)
     gu_bytes: usize,
     slot_bytes: usize,
     tick: u64,
-    /// host-visible [gate|up bases][down bases], n_expert u64 each
+    /// host-visible per-layer table: [layer][gate|up bases (n_expert u64)][down bases (n_expert u64)]
+    /// 0 means uncached or still loading; non-zero is a ready slot GPU address.
     table: VkBuffer,
     n_expert: usize,
+    vk: Arc<VkContext>,
+    mem_cap_bytes: Option<usize>,
+    /// online transition table: [il][e] -> top-8 (next_expert, count) in layer il + 1
+    trans: Vec<Vec<[(u16, u16); 8]>>,
     pub stats: ExpertStats,
 }
 
@@ -70,7 +81,7 @@ fn expert_bytes(t: &GgufTensor) -> usize {
 
 impl ExpertCache {
     /// Cache of `mib` MiB (at least one full layer of experts) over the model's streamed experts.
-    pub fn new(m: &Q4Model, vk: &Arc<VkContext>, mib: usize, direct_io: bool) -> Self {
+    pub fn new(m: &Q4Model, vk: &Arc<VkContext>, mib: usize, direct_io: bool, mem_cap_bytes: Option<usize>) -> Self {
         let hp = &m.hp;
         let streamed = &m.layers[..m.expert_src.len()];
         let gu_bytes = streamed.iter().map(|l| (l.exp_gu.es_q + l.exp_gu.es_s + l.exp_gu.es_h) as usize).max().unwrap();
@@ -107,7 +118,9 @@ impl ExpertCache {
         }
         let max_src = m.expert_src.iter().flat_map(|s| [&s.gate, &s.up, &s.down]).map(expert_bytes).max().unwrap();
         let reader = UringReader::new(fd, direct, max_src);
-        let table = vk.alloc(2 * hp.n_expert * 8, "qwen4 expert table", false);
+        let table = vk.alloc(hp.n_layer * 2 * hp.n_expert * 8, "qwen4 expert table", false);
+        // SAFETY: fresh host-visible buffer; 0 marks uncached experts
+        unsafe { std::ptr::write_bytes(table.host, 0, table.size) };
         Self {
             reader: Some(reader),
             fd,
@@ -116,6 +129,8 @@ impl ExpertCache {
             owner: vec![(-1, -1); n_slots],
             last_use: vec![0; n_slots],
             prefetched: vec![false; n_slots],
+            published: vec![false; n_slots],
+            unpublished: Vec::new(),
             slots,
             slot_of: vec![vec![-1; hp.n_expert]; hp.n_layer],
             gu_bytes,
@@ -123,6 +138,9 @@ impl ExpertCache {
             tick: 0,
             table,
             n_expert: hp.n_expert,
+            vk: Arc::clone(vk),
+            mem_cap_bytes,
+            trans: vec![vec![[(u16::MAX, 0); 8]; hp.n_expert]; hp.n_layer.saturating_sub(1)],
             stats: ExpertStats::default(),
         }
     }
@@ -135,15 +153,34 @@ impl ExpertCache {
         self.slot_bytes
     }
 
-    /// GPU address of the slot table: [gate|up bases (n_expert u64)][down bases (n_expert u64)]
-    pub fn table_gu(&self) -> u64 {
-        self.table.addr
+    #[inline]
+    pub fn is_cached(&self, il: usize, e: usize) -> bool {
+        self.slot_of[il][e] >= 0
     }
 
-    pub fn table_dn(&self) -> u64 {
-        self.table.addr + self.n_expert as u64 * 8
+    #[inline]
+    pub fn is_ready(&self, il: usize, e: usize) -> bool {
+        let s = self.slot_of[il][e];
+        s >= 0 && self.pending[s as usize].load(Ordering::Acquire) == 0
+    }
+    /// GPU address of layer `il`'s slot table: [gate|up bases (n_expert u64)][down bases (n_expert u64)]
+    pub fn table_gu(&self, il: usize) -> u64 {
+        self.table.addr + (il * 2 * self.n_expert * 8) as u64
     }
 
+    pub fn table_dn(&self, il: usize) -> u64 {
+        self.table.addr + ((il * 2 + 1) * self.n_expert * 8) as u64
+    }
+
+    #[inline]
+    fn set_table(&mut self, il: usize, e: usize, base: u64) {
+        // SAFETY: host-mapped table of n_layer * 2 * n_expert u64; il < n_layer, e < n_expert
+        unsafe {
+            let t = (self.table.host as *mut u64).add(il * 2 * self.n_expert);
+            *t.add(e) = base;
+            *t.add(self.n_expert + e) = if base != 0 { base + self.gu_bytes as u64 } else { 0 };
+        }
+    }
     /// The three read jobs (gate rows, up rows, down) of expert `e` of layer `il` into slot `s`.
     fn jobs(&self, m: &Q4Model, il: usize, e: usize, s: usize, out: &mut Vec<IoJob>) {
         let src = &m.expert_src[il];
@@ -185,13 +222,63 @@ impl ExpertCache {
         let (ol, oe) = self.owner[s];
         if ol >= 0 {
             self.slot_of[ol as usize][oe as usize] = -1;
+            self.set_table(ol as usize, oe as usize, 0);
         }
+        self.published[s] = false;
         self.owner[s] = (il as i32, e as i32);
         self.last_use[s] = last_use;
         self.slot_of[il][e] = s as i32;
         self.pending[s].store(3, Ordering::Relaxed);
         self.jobs(m, il, e, s, jobs);
         self.stats.bytes_io += jobs[jobs.len() - 3..].iter().map(|j| j.nbytes as u64).sum::<u64>();
+    }
+
+    /// Poll io_uring completions and publish any finished prefetches into the GPU slot table.
+    pub fn publish_ready(&mut self) {
+        if let Some(r) = self.reader.as_mut()
+            && r.use_uring
+        {
+            r.poll();
+        }
+        let mut i = 0;
+        while i < self.unpublished.len() {
+            let s = self.unpublished[i];
+            if s >= self.slots.len() || self.published[s] {
+                self.unpublished.swap_remove(i);
+                continue;
+            }
+            if self.pending[s].load(Ordering::Acquire) == 0 {
+                let (ol, oe) = self.owner[s];
+                if ol >= 0 {
+                    let base = self.slots[s].0;
+                    self.set_table(ol as usize, oe as usize, base);
+                    self.published[s] = true;
+                }
+                self.unpublished.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Record LRU/stats for an optimistic layer whose routed experts all hit in the GPU slot table.
+    pub fn touch_hits(&mut self, il: usize, ids: &[u32]) {
+        self.tick += 1;
+        if self.tick.is_multiple_of(64) {
+            self.trim();
+        }
+        let tick = self.tick;
+        for &e in ids {
+            let s = self.slot_of[il][e as usize];
+            if s >= 0 {
+                let s = s as usize;
+                self.last_use[s] = tick;
+                self.stats.hits += 1;
+                if std::mem::take(&mut self.prefetched[s]) {
+                    self.stats.prefetch_hits += 1;
+                }
+            }
+        }
     }
 
     /// Make the distinct experts `ids` of layer `il` resident and write their slot bases into the table.
@@ -235,13 +322,6 @@ impl ExpertCache {
             if self.pending[s as usize].load(Ordering::Acquire) > 0 {
                 wait.push(&self.pending[s as usize]);
             }
-            let base = self.slots[s as usize].0;
-            // SAFETY: host-mapped table of 2 * n_expert u64; e < n_expert
-            unsafe {
-                let t = self.table.host as *mut u64;
-                *t.add(e) = base;
-                *t.add(self.n_expert + e) = base + self.gu_bytes as u64;
-            }
         }
         let r = self.reader.as_mut().unwrap();
         let (mut io, mut rep) = (0.0, 0.0);
@@ -250,6 +330,15 @@ impl ExpertCache {
             r.wait_for(&wait, &mut io, &mut rep);
         } else {
             r.run_batch_fallback(&jobs, &mut io, &mut rep);
+        }
+        for &e in ids {
+            let e = e as usize;
+            let s = self.slot_of[il][e] as usize;
+            if !self.published[s] {
+                let base = self.slots[s].0;
+                self.set_table(il, e, base);
+                self.published[s] = true;
+            }
         }
         self.stats.stream_s += now_s() - t0;
     }
@@ -264,7 +353,11 @@ impl ExpertCache {
         r.poll();
         let tick = self.tick;
         let mut jobs = Vec::new();
-        for &e in ids.iter().take(max) {
+        let mut issued = 0usize;
+        for &e in ids {
+            if issued >= max {
+                break;
+            }
             let e = e as usize;
             if self.slot_of[il][e] >= 0 {
                 continue;
@@ -273,15 +366,84 @@ impl ExpertCache {
             // older than this call's pins, newer than anything evictable before it
             self.assign(m, il, e, v, tick - 1, &mut jobs);
             self.prefetched[v] = true;
+            self.unpublished.push(v);
             self.stats.prefetch_issued += 1;
+            issued += 1;
         }
         self.reader.as_mut().unwrap().enqueue(&jobs, true);
     }
 
-    /// Release the last pool segment while MemAvailable is under `MEM_FLOOR` (keeping one layer's worth).
+    /// Update online (il -> il+1) expert transition counts from observed routed sets.
+    pub fn observe_transition(&mut self, il: usize, prev: &[u32], cur: &[u32]) {
+        if il >= self.trans.len() {
+            return;
+        }
+        let row = &mut self.trans[il];
+        for &pe in prev {
+            let slots = &mut row[pe as usize];
+            for &ce in cur {
+                let ce = ce as u16;
+                if let Some(idx) = slots.iter().position(|x| x.0 == ce) {
+                    if slots[idx].1 == u16::MAX {
+                        for x in slots.iter_mut() {
+                            x.1 >>= 1;
+                        }
+                    }
+                    slots[idx].1 = slots[idx].1.saturating_add(1);
+                } else if let Some(min_slot) = slots.iter_mut().min_by_key(|x| x.1) {
+                    if min_slot.1 <= 1 {
+                        *min_slot = (ce, 1);
+                    } else {
+                        min_slot.1 -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Combine spec-router guesses with learned (il -> il+1) transitions and prefetch the highest-confidence misses.
+    pub fn prefetch_ranked(&mut self, m: &Q4Model, il: usize, prev: &[u32], spec_guess: &[u32], max: usize) {
+        if il == 0 || il > self.trans.len() {
+            self.prefetch(m, il, spec_guess, max);
+            return;
+        }
+        // Score candidates: spec_router rank + learned transition counts from `prev`
+        let mut scores: Vec<(u32, u32)> = Vec::with_capacity(spec_guess.len() + 16);
+        let row = &self.trans[il - 1];
+        for (rank, &e) in spec_guess.iter().enumerate() {
+            let mut sc = (spec_guess.len().saturating_sub(rank) as u32) * 2;
+            for &pe in prev {
+                if let Some(entry) = row[pe as usize].iter().find(|x| x.0 == e as u16) {
+                    sc += entry.1 as u32;
+                }
+            }
+            scores.push((e, sc));
+        }
+        // Also include high-confidence transition targets not in spec_guess
+        for &pe in prev {
+            for &(ne, cnt) in &row[pe as usize] {
+                if ne == u16::MAX || cnt < 3 {
+                    continue;
+                }
+                let e = ne as u32;
+                if let Some(s) = scores.iter_mut().find(|x| x.0 == e) {
+                    s.1 += cnt as u32;
+                } else {
+                    scores.push((e, cnt as u32));
+                }
+            }
+        }
+        scores.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        let ranked: Vec<u32> = scores.into_iter().map(|(e, _)| e).collect();
+        self.prefetch(m, il, &ranked, max);
+    }
+
+    /// Release the last pool segment while MemAvailable is under `MEM_FLOOR` or GPU+RSS exceeds `mem_cap_bytes`.
     fn trim(&mut self) {
         let avail = crate::qwen4::engine::mem_available().unwrap_or(usize::MAX);
-        if avail >= MEM_FLOOR || self.segs.len() < 2 {
+        let used = self.vk.allocated() + crate::qwen4::engine::process_rss().unwrap_or(0);
+        let over_cap = self.mem_cap_bytes.is_some_and(|cap| used > cap);
+        if (avail >= MEM_FLOOR && !over_cap) || self.segs.len() < 2 {
             return;
         }
         let first = self.segs.last().unwrap().1;
@@ -294,20 +456,32 @@ impl ExpertCache {
             let (ol, oe) = self.owner[s];
             if ol >= 0 {
                 self.slot_of[ol as usize][oe as usize] = -1;
+                self.set_table(ol as usize, oe as usize, 0);
             }
         }
         self.slots.truncate(first);
         self.owner.truncate(first);
         self.last_use.truncate(first);
         self.prefetched.truncate(first);
+        self.published.truncate(first);
+        self.unpublished.retain(|&s| s < first);
         self.segs.pop();
         self.stats.released += 1;
-        eprintln!(
-            "\nqwen4exp: MemAvailable {} MiB < {} MiB: released an expert cache segment ({} slots left)",
-            avail >> 20,
-            MEM_FLOOR >> 20,
-            self.slots.len()
-        );
+        if over_cap {
+            eprintln!(
+                "\nqwen4exp: GPU+RSS {} MiB > --mem {} MiB: released an expert cache segment ({} slots left)",
+                used >> 20,
+                self.mem_cap_bytes.unwrap() >> 20,
+                self.slots.len()
+            );
+        } else {
+            eprintln!(
+                "\nqwen4exp: MemAvailable {} MiB < {} MiB: released an expert cache segment ({} slots left)",
+                avail >> 20,
+                MEM_FLOOR >> 20,
+                self.slots.len()
+            );
+        }
     }
 }
 

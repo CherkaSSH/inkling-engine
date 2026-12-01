@@ -11,8 +11,27 @@ layout(push_constant) uniform PC {
     // speculative verification (conv ops): the history after token t < nsnap also goes to SNAP + t * snap_stride
     uint64_t SNAP;
     uint snap_stride, nsnap;
+    // optimistic multi-layer decode guard: skip when GUARD != 0 && *GUARD != 0xffffffff
+    uint64_t GUARD;
 } pc;
 
+shared float s_v[256];
+
+// Quantize one 32-element block starting at s_v[s0] into int8 activation blob at `ob` (row K, block index `blk`).
+void quant_blk_shared(uint64_t ob, uint K, uint blk, uint s0) {
+    float amax = 0.0;
+    [[unroll]] for (uint i = 0; i < 32u; ++i) amax = max(amax, abs(s_v[s0 + i]));
+    const float d = amax / 127.0;
+    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    int s16[2] = int[2](0, 0);
+    [[unroll]] for (uint w = 0; w < 8u; ++w) {
+        int q[4];
+        [[unroll]] for (uint k = 0; k < 4u; ++k) { q[k] = int(round(s_v[s0 + 4u * w + k] * id)); s16[w / 4u] += q[k]; }
+        PU32(ob).v[blk * 8u + w] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
+    }
+    PF32x2(ob + K).v[blk * 2u] = vec2(d, d * float(s16[0]));
+    PF32x2(ob + K).v[blk * 2u + 1u] = vec2(d, d * float(s16[1]));
+}
 shared float s_red[32];
 
 // sum over the workgroup (256 threads, any subgroup size)
@@ -28,15 +47,36 @@ float wg_sum(float v) {
 
 #if OP == 0
 // grouped RMSNorm: Y[t][g*N0 + i] = X[t][g*N0 + i] / sqrt(mean_i X^2 + F0) * W[(g*N0 + i) % N3]
-//   A = X (row stride N1), B = W (0: the constant F1), C = Y (row stride N2); grid (groups, tokens)
+//   A = X (row stride N1), B = W (0: the constant F1), C = Y (row stride N2), D = optional int8 blob (0: none);
+//   grid (groups, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint x0 = t * pc.N1 + g * pc.N0, y0 = t * pc.N2 + g * pc.N0;
     float ss = 0.0;
     for (uint i = tid; i < pc.N0; i += 256u) { const float v = PF32(pc.A).v[x0 + i]; ss += v * v; }
     const float inv = 1.0 / sqrt(wg_sum(ss) / float(pc.N0) + pc.F0);
-    for (uint i = tid; i < pc.N0; i += 256u)
-        PF32(pc.C).v[y0 + i] = PF32(pc.A).v[x0 + i] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
+    if (pc.D == 0ul) {
+        for (uint i = tid; i < pc.N0; i += 256u)
+            PF32(pc.C).v[y0 + i] = PF32(pc.A).v[x0 + i] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
+    } else {
+        const uint K = gl_NumWorkGroups.x * pc.N0;
+        const uint64_t ob = pc.D + uint64_t(t) * (K + (K >> 1));
+        for (uint base = 0u; base < pc.N0; base += 256u) {
+            const uint i = base + tid;
+            float y = 0.0;
+            if (i < pc.N0) {
+                y = PF32(pc.A).v[x0 + i] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
+                PF32(pc.C).v[y0 + i] = y;
+            }
+            s_v[tid] = y;
+            barrier();
+            if (tid < 8u && base + tid * 32u < pc.N0) {
+                quant_blk_shared(ob, K, (g * pc.N0 + base) / 32u + tid, tid * 32u);
+            }
+            barrier();
+        }
+    }
 }
 
 #elif OP == 1
@@ -44,6 +84,7 @@ void main() {
 //   A = X (row stride N1 floats), B = blob base (row stride N2 bytes); grid (N0 / 256 rounded up, tokens)
 //   each thread owns one 32-block: 8 per 256-thread workgroup row slice
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.y;
     const uint blk = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
     if (blk * 32u >= pc.N0) return;
@@ -65,36 +106,64 @@ void main() {
 }
 
 #elif OP == 2
-// Y[t][i] = silu(X[t][i] * F0) for i < N0; A = X (row stride N1), C = Y (row stride N2); grid (ceil(N0/256), tokens)
+// Y[t][i] = silu(X[t][i] * F0) for i < N0; A = X (row stride N1), C = Y (row stride N2, 0 to skip f32 store),
+// D = optional int8 blob; grid (ceil(N0/256), tokens)
 void main() {
-    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (i >= pc.N0) return;
-    const float x = PF32(pc.A).v[t * pc.N1 + i] * pc.F0;
-    PF32(pc.C).v[t * pc.N2 + i] = x / (1.0 + exp(-x));
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint tid = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    float y = 0.0;
+    if (i < pc.N0) {
+        const float x = PF32(pc.A).v[t * pc.N1 + i] * pc.F0;
+        y = x / (1.0 + exp(-x));
+        if (pc.C != 0ul) PF32(pc.C).v[t * pc.N2 + i] = y;
+    }
+    if (pc.D != 0ul) {
+        s_v[tid] = y;
+        barrier();
+        const uint blk = gl_WorkGroupID.x * 8u + tid;
+        if (tid < 8u && blk * 32u < pc.N0) {
+            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
+        }
+    }
 }
 
 #elif OP == 3
 // hyper-connection read: Y[t][i] = (sum_s XN[t][s*N0 + i] * sigmoid(G[t][s*N0 + i])) / N1
-//   A = XN, B = gate G (both [t][N1 * N0]), C = Y [t][N0]; grid (ceil(N0/256), tokens)
+//   A = XN, B = gate G (both [t][N1 * N0]), C = Y [t][N0], D = optional int8 blob; grid (ceil(N0/256), tokens)
 void main() {
-    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (i >= pc.N0) return;
-    const uint row = t * pc.N1 * pc.N0;
-    float acc = 0.0;
-    for (uint s = 0; s < pc.N1; ++s) {
-        const uint o = row + s * pc.N0 + i;
-        const float g = PF32(pc.B).v[o];
-        precise const float term = PF32(pc.A).v[o] * (1.0 / (1.0 + exp(-g)));
-        precise const float a = acc + term;
-        acc = a;
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint tid = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    float y = 0.0;
+    if (i < pc.N0) {
+        const uint row = t * pc.N1 * pc.N0;
+        float acc = 0.0;
+        for (uint s = 0; s < pc.N1; ++s) {
+            const uint o = row + s * pc.N0 + i;
+            const float g = PF32(pc.B).v[o];
+            precise const float term = PF32(pc.A).v[o] * (1.0 / (1.0 + exp(-g)));
+            precise const float a = acc + term;
+            acc = a;
+        }
+        y = acc * (1.0 / float(pc.N1));
+        PF32(pc.C).v[t * pc.N0 + i] = y;
     }
-    PF32(pc.C).v[t * pc.N0 + i] = acc * (1.0 / float(pc.N1));
+    if (pc.D != 0ul) {
+        s_v[tid] = y;
+        barrier();
+        const uint blk = gl_WorkGroupID.x * 8u + tid;
+        if (tid < 8u && blk * 32u < pc.N0) {
+            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
+        }
+    }
 }
 
 #elif OP == 4
 // hyper-connection write: RES[t][s][i] += OUT[t][i] * 2 * sigmoid(INJ[t][s] * F0)
 //   A = RES [t][N1][N0], B = OUT [t][N0], C = raw inject [t][N2 stride], scale F0 = 1/hc; grid (ceil(N0/256), N1, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
     if (i >= pc.N0) return;
     const float inj = PF32(pc.C).v[t * pc.N2 + s] * pc.F0;
@@ -107,6 +176,7 @@ void main() {
 #elif OP == 5
 // broadcast: Y[t][s][i] = X[t][i] for s < N1; A = X, C = Y; grid (ceil(N0/256), N1, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
     if (i >= pc.N0) return;
     PF32(pc.C).v[(t * pc.N1 + s) * pc.N0 + i] = PF32(pc.A).v[t * pc.N0 + i];
@@ -114,18 +184,20 @@ void main() {
 
 #elif OP == 6
 // GDN causal depthwise conv + SiLU over the token rows, carrying the last N1-1 inputs per channel in STATE.
-//   A = X [t][N0], B = W [N0][N1] (file layout), C = Y [t][N0], D = STATE [N0][N1-1] (oldest first);
-//   N2 = tokens; grid (ceil(N0/256))
+//   A = X [t][N3 stride], B = W [N0][N1] (file layout), C = Y [t][N0], D = STATE [N0][N1-1] (oldest first);
+//   N2 = tokens, N3 = input row stride (0 -> N0); grid (ceil(N0/256))
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint c = gl_GlobalInvocationID.x;
     if (c >= pc.N0) return;
     const uint K = pc.N1;
+    const uint xstride = pc.N3 != 0u ? pc.N3 : pc.N0;
     float hist[7];   // conv kernel <= 8
     for (uint k = 0; k + 1u < K; ++k) hist[k] = PF32(pc.D).v[c * (K - 1u) + k];
     float w[8];
     for (uint k = 0; k < K; ++k) w[k] = PF32(pc.B).v[c * K + k];
     for (uint t = 0; t < pc.N2; ++t) {
-        const float x = PF32(pc.A).v[t * pc.N0 + c];
+        const float x = PF32(pc.A).v[t * xstride + c];
         float s = 0.0;
         for (uint k = 0; k + 1u < K; ++k) s += w[k] * hist[k];
         s += w[K - 1u] * x;
@@ -141,13 +213,26 @@ void main() {
 }
 
 #elif OP == 8
-// exact f32 matvec: Y[t][r] = W[r] . X[t]; A = W [N1 rows][N0], B = X [t][N2 stride], C = Y [t][N1]; grid (N1, tokens)
+// exact f32 matvec (16 rows per 256-thread workgroup, 16-lane subgroup per row, vec4 loads):
+//   Y[z*N3 + t][r] = W_z[r] . X[t]; A = W_0 [N1][N0], B = X [t][N2 stride], C = Y [(z*N3+t)][N1], D = optional W_1;
+//   grid (ceil(N1/16), tokens, D != 0 ? 2 : 1)
 void main() {
-    const uint r = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint r = gl_WorkGroupID.x * 16u + gl_SubgroupID;
+    if (r >= pc.N1) return;
+    const uint t = gl_WorkGroupID.y, z = gl_WorkGroupID.z, lane = gl_SubgroupInvocationID;
+    const uint64_t W = (z == 0u) ? pc.A : pc.D;
     float s = 0.0;
-    for (uint k = tid; k < pc.N0; k += 256u) s += PF32(pc.A).v[r * pc.N0 + k] * PF32(pc.B).v[t * pc.N2 + k];
-    s = wg_sum(s);
-    if (tid == 0u) PF32(pc.C).v[t * pc.N1 + r] = s;
+    if ((pc.N0 & 3u) == 0u) {
+        const uint k4 = pc.N0 >> 2, w0 = (r * pc.N0) >> 2, x0 = (t * pc.N2) >> 2;
+        vec4 acc = vec4(0.0);
+        for (uint k = lane; k < k4; k += 16u) acc += PF32x4(W).v[w0 + k] * PF32x4(pc.B).v[x0 + k];
+        s = acc.x + acc.y + acc.z + acc.w;
+    } else {
+        for (uint k = lane; k < pc.N0; k += 16u) s += PF32(W).v[r * pc.N0 + k] * PF32(pc.B).v[t * pc.N2 + k];
+    }
+    s = subgroupAdd(s);
+    if (lane == 0u) PF32(pc.C).v[(z * pc.N3 + t) * pc.N1 + r] = s;
 }
 
 #elif OP == 9
@@ -173,53 +258,70 @@ uint wg_argmax(float v, uint i, out float best) {
 }
 
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     const uint ne = pc.N0, nu = pc.N1;
-    float lm = -1e30;
-    for (uint e = tid; e < ne; e += 256u) lm = max(lm, PF32(pc.A).v[t * ne + e]);
+    // ne <= 512: hold the entire logit row in 2 registers per thread (zero global re-reads)
+    float rv0 = tid < ne ? PF32(pc.A).v[t * ne + tid] : -1e30;
+    float rv1 = (tid + 256u) < ne ? PF32(pc.A).v[t * ne + tid + 256u] : -1e30;
     float mx;
-    wg_argmax(lm, 0u, mx);
-    float ls = 0.0;
-    for (uint e = tid; e < ne; e += 256u) ls += exp(PF32(pc.A).v[t * ne + e] - mx);
+    wg_argmax(max(rv0, rv1), 0u, mx);
+    float ls = (tid < ne ? exp(rv0 - mx) : 0.0) + ((tid + 256u) < ne ? exp(rv1 - mx) : 0.0);
     const float sum = wg_sum(ls);
     uint ids[16];
     float wsel[16];
     float wsum = 0.0;
     for (uint k = 0; k < nu; ++k) {
-        float lb = -1e30;
-        uint li = 0xffffffffu;
-        for (uint e = tid; e < ne; e += 256u) {
-            bool taken = false;
-            for (uint j = 0; j < k; ++j) taken = taken || ids[j] == e;
-            const float v = PF32(pc.A).v[t * ne + e];
-            if (!taken && v > lb) { lb = v; li = e; }
-        }
+        float lb = rv0;
+        uint li = tid;
+        if (rv1 > lb) { lb = rv1; li = tid + 256u; }
         float best;
-        ids[k] = wg_argmax(lb, li, best);
+        const uint chosen = wg_argmax(lb, li, best);
+        ids[k] = chosen;
         wsel[k] = exp(best - mx) / sum;
         wsum += wsel[k];
+        if (chosen == tid) rv0 = -1e30;
+        else if (chosen == tid + 256u) rv1 = -1e30;
     }
     if (tid == 0u) {
         const float scale = (pc.F0 != 0.0 && pc.F0 != 1.0) ? pc.F0 : 1.0;
+        bool miss = false;
         for (uint k = 0; k < nu; ++k) {
             PU32(pc.B).v[t * nu + k] = ids[k];
             PF32(pc.C).v[t * nu + k] = wsel[k] / max(wsum, 6.103515625e-5) * scale;
+            if (pc.D != 0ul && PU64(pc.D).v[ids[k]] == 0ul) miss = true;
         }
+        if (miss && pc.GUARD != 0ul) atomicMin(PCU32(pc.GUARD).v[0], pc.N3);
     }
 }
 
 #elif OP == 10
-// SwiGLU over [gate | up] rows: Y[t][i] = silu(X[t][i]) * X[t][N0 + i]; A = X [t][2 N0], C = Y [t][N0]
+// SwiGLU over [gate | up] rows: Y[t][i] = silu(X[t][i]) * X[t][N0 + i];
+// A = X [t][2 N0], C = Y [t][N0] (0 to skip f32 store), D = optional int8 blob
 void main() {
-    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (i >= pc.N0) return;
-    const float g = PF32(pc.A).v[t * 2u * pc.N0 + i], u = PF32(pc.A).v[t * 2u * pc.N0 + pc.N0 + i];
-    PF32(pc.C).v[t * pc.N0 + i] = g / (1.0 + exp(-g)) * u;
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint tid = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    float y = 0.0;
+    if (i < pc.N0) {
+        const float g = PF32(pc.A).v[t * 2u * pc.N0 + i], u = PF32(pc.A).v[t * 2u * pc.N0 + pc.N0 + i];
+        y = g / (1.0 + exp(-g)) * u;
+        if (pc.C != 0ul) PF32(pc.C).v[t * pc.N0 + i] = y;
+    }
+    if (pc.D != 0ul) {
+        s_v[tid] = y;
+        barrier();
+        const uint blk = gl_WorkGroupID.x * 8u + tid;
+        if (tid < 8u && blk * 32u < pc.N0) {
+            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
+        }
+    }
 }
 
 #elif OP == 11
 // MoE + gated shared expert: Y[t][i] = MOE[t][i] + SH[t][i] * sigmoid(G[t]); A = MOE, B = SH, C = Y, D = G [t]
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (i >= pc.N0) return;
     const float g = 1.0 / (1.0 + exp(-PF32(pc.D).v[t]));
@@ -227,17 +329,37 @@ void main() {
 }
 
 #elif OP == 12
-// gated RMSNorm per group of N0: Y[t][g][i] = X[t][g][i] / sqrt(mean X^2 + F0) * W[i] * sigmoid(Z[t][g][i])
-//   A = X, B = W [N0], C = Y, D = Z (all [t][groups * N0]); grid (groups, tokens), N1 = groups
+// gated RMSNorm per group of N0 (N0 <= 256, multiple of 32): Y[t][g][i] = X[t][g][i] / sqrt(mean X^2 + F0) * W[i] * sigmoid(Z[t][g][i])
+//   A = X [t][N1*N0], B = W [N0], C = Y (f32 if N3==0, else int8 blob with row byte stride N3), D = Z [t][N2 stride];
+//   grid (groups, tokens), N1 = groups, N2 = Z row stride (0 -> N1*N0), N3 = 0 or blob byte stride
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint o = (t * pc.N1 + g) * pc.N0;
+    const uint zstride = pc.N2 != 0u ? pc.N2 : pc.N1 * pc.N0;
+    const uint zo = t * zstride + g * pc.N0;
     float ss = 0.0;
     for (uint i = tid; i < pc.N0; i += 256u) { const float v = PF32(pc.A).v[o + i]; ss += v * v; }
     const float inv = 1.0 / sqrt(wg_sum(ss) / float(pc.N0) + pc.F0);
-    for (uint i = tid; i < pc.N0; i += 256u) {
-        const float z = PF32(pc.D).v[o + i];
-        PF32(pc.C).v[o + i] = PF32(pc.A).v[o + i] * inv * PF32(pc.B).v[i] * (1.0 / (1.0 + exp(-z)));
+    if (pc.N3 == 0u) {
+        for (uint i = tid; i < pc.N0; i += 256u) {
+            const float z = PF32(pc.D).v[zo + i];
+            PF32(pc.C).v[o + i] = PF32(pc.A).v[o + i] * inv * PF32(pc.B).v[i] * (1.0 / (1.0 + exp(-z)));
+        }
+    } else {
+        float y = 0.0;
+        if (tid < pc.N0) {
+            const float z = PF32(pc.D).v[zo + tid];
+            y = PF32(pc.A).v[o + tid] * inv * PF32(pc.B).v[tid] * (1.0 / (1.0 + exp(-z)));
+        }
+        s_v[tid] = y;
+        barrier();
+        const uint nblk = pc.N0 >> 5;
+        if (tid < nblk) {
+            const uint K = pc.N1 * pc.N0;
+            const uint64_t ob = pc.C + uint64_t(t) * pc.N3;
+            quant_blk_shared(ob, K, g * nblk + tid, tid * 32u);
+        }
     }
 }
 
@@ -245,6 +367,7 @@ void main() {
 // PLE gate per (token, stream): s = sum_i K[t][s][i] Q[t][s][i] / sqrt(N0); g = sigmoid(sgn(s) sqrt(max(|s|, 1e-6)))
 //   A = K, B = Q (both [t][N1][N0]), C = G [t][N1]; grid (N1 streams, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint o = (t * pc.N1 + s) * pc.N0;
     float acc = 0.0;
@@ -256,6 +379,7 @@ void main() {
 #elif OP == 14
 // PLE gated value: Y[t][s][i] = V[t][i] * G[t][s]; A = V [t][N0], B = G [t][N1], C = Y; grid (ceil(N0/256), N1, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
     if (i >= pc.N0) return;
     PF32(pc.C).v[(t * pc.N1 + s) * pc.N0 + i] = PF32(pc.A).v[t * pc.N0 + i] * PF32(pc.B).v[t * pc.N1 + s];
@@ -266,6 +390,7 @@ void main() {
 //   X[t][c] <- silu(sum_{k<K} W[c][k] * X[t - (K-1-k)*dil][c]), K = N1 (<= 8), dilation N2, history (K-1)*N2 <= 32
 //   A = X [t][N0], B = W [N0][K], D = STATE [N0][(K-1)*dil] (oldest first); N3 = tokens; grid (ceil(N0/256))
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint c = gl_GlobalInvocationID.x;
     if (c >= pc.N0) return;
     const uint K = pc.N1, dil = pc.N2, H = (K - 1u) * dil;
@@ -293,6 +418,7 @@ void main() {
 #elif OP == 16
 // RES[t][i] += A[t][i] + B[t][i] for i < N0 (PLE: gated value + conv); C = RES; grid (ceil(N0/256), tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (i >= pc.N0) return;
     const uint o = t * pc.N0 + i;
@@ -304,6 +430,7 @@ void main() {
 // routed MoE sum over the expert-grouped outputs: Y[t][c] = sum_k W[t][k] * MO[t * N1 + k][c] (slot order)
 //   A = MO [t * N1][N0], B = W [t][N1], C = Y [t][N0]; grid (ceil(N0/256), tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (c >= pc.N0) return;
     float s = 0.0;
@@ -318,6 +445,7 @@ void main() {
 #elif OP == 18
 // MTP input rows: Y[t][s] = [ A[t][0..N0) ; B[t][s][0..N0) ] (2 * N0 wide), s < N1; grid (ceil(2 N0/256), N1, tokens)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
     if (i >= 2u * pc.N0) return;
     const float v = i < pc.N0 ? PF32(pc.A).v[t * pc.N0 + i] : PF32(pc.B).v[(t * pc.N1 + s) * pc.N0 + i - pc.N0];

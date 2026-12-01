@@ -21,9 +21,11 @@ layout(push_constant) uniform PC {
     // speculative verification: the state after token t < nsnap also goes to SNAP + t * snap_stride
     uint64_t SNAP;
     uint snap_stride, nsnap;
+    uint64_t GUARD;
 } pc;
 
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     const uint j = gl_WorkGroupID.y * COLS + tid / P, part = tid % P, i0 = part * RPL;
     const uint kh = h % pc.hk;

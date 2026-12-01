@@ -17,6 +17,9 @@ layout(push_constant) uniform PC {
     uint K, n_ff, blk_row, n_used;
     float beta, lb;
     uint xstride, astride;        // bytes per token input blob / per (token, slot) activation blob
+#ifdef ACT_SILU
+    uint64_t GUARD;
+#endif
 } pc;
 
 uint64_t g_x;   // input blob of the current token
@@ -28,6 +31,9 @@ shared float s_act[32];
 shared float s_d;
 
 void main() {
+#ifdef ACT_SILU
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+#endif
     const uint tid = gl_LocalInvocationID.x;
     const uint grp = tid / LPR, lane = tid % LPR;
     const uint blk = gl_WorkGroupID.x, slot = gl_WorkGroupID.y, t = gl_WorkGroupID.z;

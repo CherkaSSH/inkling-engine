@@ -491,3 +491,32 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - Output is byte-identical to plain decoding in every run.
 - Memory: the 22 GiB default cache shrinks automatically for the MTP block and draft head (14.6 GiB cache). Total is still about 22 GiB GPU + 3.3 GiB RSS, above the plan's 23.5 GiB unified cap; use `--moe-cache` to cap it.
 - Not done: the learned look-ahead expert predictor (optional item 3). The router-on-current-input guess is used instead, with about 55–60% of prefetches used.
+
+### Post-B8 follow-ups (syncs, dispatch cuts, prefetcher, `--mem`, `--stream-standin`, `--kv tq4`, prefill) — DONE
+- **Audit of Opus's B0–B8 work:** clean baseline; micro streaming vs resident byte-identical, `--spec-selftest 3` max `|logit diff| 0`, real `p1` KL `0.000108` (`10/10` top-10). One premise bug found in `HANDOFF.md` TODO #1: 93–96% is the *per-expert* hit rate (with prefetch), not the *per-layer* all-hit rate ($0.917^{10} = 42\%$ without prefetch, $0.958^{10} = 65\%$ with prefetch; $0.939^{30} = 15\%$ in MTP verify).
+- **Syncs & GPU-resident per-layer slot table (TODO #1):**
+  - `ExpertCache` now maintains a per-layer GPU-resident slot table (`n_layer * 2 * n_expert * 8` = 384 KiB) with `0` for uncached/in-flight slots and `publish_ready()` / `touch_hits()`.
+  - Eliminated the layer-1 PLE `sync()` by uploading `ple_emb` alongside token embeddings before layer 0.
+  - Implemented guarded optimistic multi-layer decode (`GUARD` push constant in `q4x`, `mvq`, `moe_gu_q`, `moe_down_q`, `gdn_recur`, `qsa`). Measured on real cold `p1 -n 24`: when cache holds ~50% of experts, skipped early-return dispatches + lost prefetch regressed wall time (`5.26 -> 5.81 s`), so optimistic multi-layer is gated to caches holding ≥ 95% of experts (100% hit micro drops to 6.0 ms/tok).
+  - For partial-cache streaming (the 125B real model), pipelined `shared_expert_body` in a second fence-free command buffer submitted *before* waiting on the routing fence (`vk::submit_nofence`), overlapping shared-expert GPU compute with CPU `ensure()` I/O (`p1 -n 24`: `5.26 -> 4.60 s`).
+- **Dispatch & router cuts (TODO #2):**
+  - Stacked GDN `qkv + z` (`Gdn.qkvz: Stacked`, stride-aware `gdn_conv` and `gnorm`, −36 dispatches/tok).
+  - Rewrote `q4x_mv_f32` to 16-lane subgroup-per-row `vec4` loads + fused current/spec router (`325.9 -> 200.1 ms` on `p1 -n 24`, −47 dispatches/tok).
+  - Rewrote `q4x_route` to hold all `ne <= 512` logits in 2 registers/thread (zero global re-reads) + fused current/spec route (`177.9 -> 81.2 ms`, −47 dispatches/tok).
+  - Inlined int8 `quant` into `q4x_rms`, `q4x_silu`, `q4x_hc_pre`, `q4x_swiglu`, `q4x_gnorm` for `ntok <= XMX_MIN` (−375 dispatches/tok, `q4x_quant` dropped from 9,312× / 87.9 ms out of top 24).
+- **Online transition prefetcher + `--trace-experts` (TODO #3):**
+  - Added online `(il -> il+1)` top-8 transition table in `ExpertCache` (`observe_transition` / `prefetch_ranked`) and `--trace-experts FILE` logging. Fixed `prefetch()` `max` accounting to skip already-cached entries before counting.
+- **Memory budget & lossy speed tier (TODO #4, #5):**
+  - Added `--mem SIZE` (e.g. `22.5G`, `23000M`): sizes expert cache for `GPU + RSS <= SIZE` and trims cold segments dynamically when `GPU + RSS` exceeds the cap.
+  - Added opt-in lossy `--stream-standin BUDGET` (default `0.0`, labelled `[LOSSY]`): substitutes ready cached experts when `router_weight * logit_gap <= BUDGET` (`p1 -n 16`: `5.24 -> 6.90 tok/s`, +31.7%, 99.4% hit, identical 16 tokens).
+- **TurboQuant 4-bit KV for `head_dim = 256` (TODO #7):**
+  - Added `--kv tq4` in `qsa.comp` using two 128-dim Hadamard blocks per 256-dim head (`34 u32 = 136 B` vs `512 B` f16, 3.76× smaller KV). Real `p1` vs llama.cpp: `KL = 0.000417`, `10/10` top-10; `needle4k` exact `purple-elephant-42`.
+- **Prefill & `gdn_chunk_xmx` (TODO #6, #8):**
+  - Aliased mutually-exclusive `GDN | QSA | MoE | PLE` scratch buffers in `Layout::new`, cutting activation memory ~3× so `--ubatch 4096` fits comfortably (`15.75 GiB` expert cache left). `needle4k.txt` (3703 tok, `--ubatch 4096`, `--kv tq4`): **79.2 tok/s** (vs 52.6 tok/s at `--ubatch 2048`).
+  - `gdn_chunk_xmx` skipped by design: `gdn_recur_s128` is ~0.2% of prefill time (~0.09 s out of 46.8 s for 3703 tok) with 0:0 register spills; WY chunking would add complexity for negligible gain.
+- **Final regression & `chat_coding.txt` (`--draft 0` vs `--draft 6`, byte-identical `cmp`):**
+  - `cargo clippy --release --all-targets -- -D warnings && cargo build --release`: pass.
+  - Micro `--moe-cache 1` vs resident: byte-identical; micro & real `--spec-selftest 3`: `tokens IDENTICAL, max |logit diff| 0`.
+  - Real `p1` logits vs llama.cpp: `KL = 0.000147`, `10/10` top-10 (`max|d| = 0.7169`).
+  - `chat_coding` plain (`--draft 0`): **6.56 / 7.81 / 8.00 tok/s** (was 5.97 / 7.05 / 7.55).
+  - `chat_coding` MTP (`--draft 6`): **11.58 / 14.30 / 15.48 tok/s** (was 10.66 / 12.90 / 14.36), Turn 2 `5.95 tok/step`, 93% draft acceptance.

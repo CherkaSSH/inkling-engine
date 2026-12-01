@@ -8,6 +8,7 @@
 //!   --dump-only L    comma-separated name substrings to dump (default: all)
 //!   -c N             context cells (default 8192, at least the prompt plus -n)
 //!   -n N             greedy-generate N tokens after the prompt (with --chat: max tokens per reply, default 1024)
+//!   --kv TYPE        QSA KV cache: f16 (default) or tq4 (TurboQuant 4-bit, 3.76x smaller KV)
 //!   --chat FILE      multi-turn ChatML chat: one user message per line (`\n` escapes), `-` reads stdin
 //!   --think          let the model think (default: empty <think></think> block)
 //!   --mtp PATH       native MTP sidecar GGUF (blk.{n_layer}.*): speculative decoding with MTP drafts
@@ -16,6 +17,9 @@
 //!   --ubatch N       prompt tokens per forward pass (default 512)
 //!   --moe-cache MiB  stream routed experts from the SSD through a GPU slot cache of MiB (default: resident when the
 //!                    experts fit 8 GiB, else streamed through a cache that fills 22 GiB of GPU memory in total)
+//!   --mem SIZE       cap GPU + RSS memory (e.g. 22.5G, 23000M); sizes expert cache and trims segments to stay under SIZE
+//!   --stream-standin BUDGET  opt-in LOSSY speed tier: substitute cached expert when weight * logit_gap <= BUDGET (default 0)
+//!   --trace-experts FILE  log routed expert IDs per layer per step (`il: e0 e1 ...`) for prefetcher analysis
 //!   --no-direct      stream experts through the page cache instead of O_DIRECT
 //!   --profile        print per-kernel GPU time of the generation phase (-n)
 //!   --kbench         decode matvec bandwidth per weight class and mvq launch shape (development)
@@ -38,6 +42,10 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut ubatch = 512usize;
     let mut n_ctx = 8192usize;
     let mut opts = Q4Options::default();
+    let mut mem_cap_bytes: Option<usize> = None;
+    let mut stream_standin: f32 = 0.0;
+    let mut trace_path = String::new();
+    let mut kv_tq4 = false;
     let mut direct_io = true;
     let mut profile = false;
     let mut kbench = false;
@@ -60,6 +68,14 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "--ids" => ids_path = next(),
             "-p" => prompt = next(),
             "--logits" => logits_path = next(),
+            "--kv" => {
+                let v = next();
+                match v.as_str() {
+                    "f16" => kv_tq4 = false,
+                    "tq4" => kv_tq4 = true,
+                    _ => die!("--kv: expected f16 or tq4, got {v}"),
+                }
+            }
             "--dump" => dump = next(),
             "--dump-only" => dump_only = next(),
             "--ids-out" => ids_out = next(),
@@ -67,6 +83,15 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "-n" => n_gen = num(next()),
             "--ubatch" => ubatch = num(next()),
             "--moe-cache" => opts.moe_cache_mib = Some(num(next())),
+            "--mem" => mem_cap_bytes = Some(parse_mem_size(&next())),
+            "--stream-standin" => {
+                let s = next();
+                stream_standin = s.parse().unwrap_or_else(|_| die!("--stream-standin: bad float {s}"));
+                if stream_standin < 0.0 {
+                    die!("--stream-standin must be >= 0");
+                }
+            }
+            "--trace-experts" => trace_path = next(),
             "--no-direct" => direct_io = false,
             "--profile" => profile = true,
             "--kbench" => kbench = true,
@@ -97,12 +122,19 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         return 0;
     }
     if kbench {
-        let mut e = Q4Engine::new(&m, vk.clone(), 64, 4096, Some(1024), direct_io);
+        let mut e = Q4Engine::new(&m, vk.clone(), 64, 4096, Some(1024), None, direct_io, false);
         e.kbench(&m);
         return 0;
     }
+    if stream_standin > 0.0 {
+        eprintln!("qwen4exp: --stream-standin {stream_standin} enabled (LOSSY: substituting uncached experts within budget)");
+    }
     if !chat.is_empty() {
-        let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx, cache_mib, direct_io);
+        let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
+        e.stream_standin = stream_standin;
+        if !trace_path.is_empty() {
+            e.set_trace(&trace_path);
+        }
         eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
         return run_chat(&m, &mut e, &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k);
     }
@@ -122,7 +154,11 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         let s: Vec<String> = ids.iter().map(|t| t.to_string()).collect();
         std::fs::write(&ids_out, s.join(" ")).unwrap_or_else(|err| die!("--ids-out {ids_out}: {err}"));
     }
-    let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx.max(ids.len() + n_gen), cache_mib, direct_io);
+    let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx.max(ids.len() + n_gen), cache_mib, mem_cap_bytes, direct_io, kv_tq4);
+    e.stream_standin = stream_standin;
+    if !trace_path.is_empty() {
+        e.set_trace(&trace_path);
+    }
     eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
     if !dump.is_empty() {
         e.set_dump(&dump, &dump_only);
@@ -173,6 +209,23 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
 
 fn argmax(v: &[f32]) -> i32 {
     v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32
+}
+
+/// Parse memory budget size like "22.5G", "23000M", "22GiB", or plain MiB integer into bytes.
+fn parse_mem_size(s: &str) -> usize {
+    let s = s.trim();
+    let (num, mult) = if let Some(v) = s.strip_suffix("GiB").or_else(|| s.strip_suffix('G')).or_else(|| s.strip_suffix('g')) {
+        (v, (1u64 << 30) as f64)
+    } else if let Some(v) = s.strip_suffix("MiB").or_else(|| s.strip_suffix('M')).or_else(|| s.strip_suffix('m')) {
+        (v, (1u64 << 20) as f64)
+    } else {
+        (s, (1u64 << 20) as f64)
+    };
+    let val: f64 = num.trim().parse().unwrap_or_else(|_| die!("--mem: invalid size '{s}'"));
+    if !(val > 0.0 && val.is_finite()) {
+        die!("--mem: size must be positive: '{s}'");
+    }
+    (val * mult) as usize
 }
 
 /// "VmHWM (peak RSS) MiB, MemAvailable MiB" from /proc

@@ -703,6 +703,15 @@ impl VkContext {
         );
     }
 
+    pub fn submit_nofence(&self, cb: vk::CommandBuffer) {
+        let cbs = [cb];
+        let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        vk_check(
+            unsafe { self.dev.queue_submit(self.queue, &si, vk::Fence::null()) },
+            "vkQueueSubmit",
+        );
+    }
+
     pub fn wait(&self) {
         let fences = [self.fence];
         vk_check(

@@ -30,6 +30,9 @@ const uint RPW = (16u / LPR) * R;
 shared float part[16][NT][RPW];
 
 void main() {
+#ifdef PLAIN
+    if (pc.RING != 0ul && PU32(pc.RING).v[0] != 0xffffffffu) return;
+#endif
     const uint tid = gl_LocalInvocationID.x;
     const uint slot = gl_SubgroupID, l16 = gl_SubgroupInvocationID;
     const uint rg = l16 / LPR, lane = l16 % LPR;

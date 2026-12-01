@@ -64,6 +64,16 @@ struct OpPush {
     snap: u64,
     snap_stride: u32,
     nsnap: u32,
+    /// optimistic multi-layer decode guard: skip when != 0 && *guard != 0xffffffff
+    guard: u64,
+}
+
+/// moe_gu_q.comp (ACT_SILU) push constants: GuPush + guard
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Q4GuPush {
+    base: GuPush,
+    guard: u64,
 }
 
 const fn blob(k: usize) -> usize {
@@ -94,6 +104,7 @@ struct QsaPush {
     addr: [u64; 8],
     n: [u32; 8],
     f: [f32; 4],
+    guard: u64,
 }
 /// Byte offsets of the activation buffer, sized for `t` tokens.
 struct Layout {
@@ -108,10 +119,9 @@ struct Layout {
     mix: usize,
     mixq: usize,
     out: usize,
-    // GDN
-    qkv: usize,
+    // GDN: [qkv | z] per token (stride conv_dim + v_dim)
+    qkvz: usize,
     conv: usize,
-    z: usize,
     ba: usize,
     gout: usize,
     goutq: usize,
@@ -158,6 +168,9 @@ struct Layout {
     mtp_xq: usize,
     mtp_h: usize,
     mtp_hprev: usize,
+    /// optimistic multi-layer decode: first missed layer (0xffffffff = none) and per-layer routed ids
+    miss: usize,
+    ids_all: usize,
     logits: usize,
     total: usize,
     /// row stride of `scores`: QSA blocks in the context
@@ -170,72 +183,91 @@ impl Layout {
         let hp = &m.hp;
         let (e, hc) = (hp.n_embd, hp.hc);
         let mut off = 0usize;
-        let mut take = |b: usize| {
-            let o = off;
-            off += b.next_multiple_of(256);
+        let take = |off: &mut usize, b: usize| {
+            let o = *off;
+            *off += b.next_multiple_of(256);
             o
         };
-        let mut l = Layout {
-            res: take(t * hc * e * 4),
-            xn: take(t * hc * e * 4),
-            xnq: take(qregion(t, hc * e)),
-            lo: take(t * hp.hc_rank * 4),
-            loq: take(qregion(t, hp.hc_rank)),
-            lodi: take(t * (hp.hc_rank + hc) * 4),
-            gate: take(t * hc * e * 4),
-            mix: take(t * e * 4),
-            mixq: take(qregion(t, e)),
-            out: take(t * e * 4),
-            qkv: take(t * hp.conv_dim() * 4),
-            conv: take(t * hp.conv_dim() * 4),
-            z: take(t * hp.v_dim() * 4),
-            ba: take(t * 2 * hp.ssm_v_heads * 4),
-            gout: take(t * hp.v_dim() * 4),
-            goutq: take(qregion(t, hp.v_dim())),
-            rlog: take(t * hp.n_expert * 4),
-            ids: take(t * hp.n_used * 4),
-            wts: take(t * hp.n_used * 4),
-            eact: take(t * hp.n_used * blob(hp.n_ff_exp)),
-            moe: take(t * e * 4),
-            sgu: take(t * 2 * hp.n_ff_shexp.max(1) * 4),
-            sact: take(t * hp.n_ff_shexp.max(32) * 4),
-            sactq: take(qregion(t, hp.n_ff_shexp.max(32))),
-            sh: take(t * e * 4),
-            sg: take(t * 4),
-            qfull: take(t * hp.n_head * 2 * hp.head_dim * 4),
-            kvo: take(t * 2 * hp.n_head_kv * hp.head_dim * 4),
-            iqk: take(t * (hp.idx_heads + 1) * hp.idx_dim * 4),
-            q: take(t * hp.n_head * hp.head_dim * 4),
-            qgate: take(t * hp.n_head * hp.head_dim * 4),
-            iq: take(t * hp.idx_heads * hp.idx_dim * 4),
-            scores: take(t * (n_ctx / hp.kpool.max(1)).max(1) * 4),
-            thr: take(t * 4),
-            aout: take(t * hp.n_head * hp.head_dim * 4),
-            aoutq: take(qregion(t, hp.n_head * hp.head_dim)),
-            ple_emb: take(t * ple_in * 4),
-            ple_embq: take(qregion(t, ple_in)),
-            ple_key: take(t * hc * e * 4),
-            ple_val: take(t * e * 4),
-            ple_g: take(t * hc * 4),
-            ple_gated: take(t * hc * e * 4),
-            ple_norm: take(t * hc * e * 4),
-            cnt: take(hp.n_expert * 4),
-            eoff: take(hp.n_expert * 4),
-            list: take(t * hp.n_used * 4),
-            tiles: take((t * hp.n_used / 64 + hp.n_expert) * 4),
-            ind: take(6 * 4),
-            act16: take(if t > XMX_MIN { t * hp.n_used * hp.n_ff_exp * 2 } else { 0 }),
-            mo: take(if t > XMX_MIN { t * hp.n_used * e * 4 } else { 0 }),
-            mtp_x: take(if m.mtp.is_some() { MTP_T * hc * 2 * e * 4 } else { 0 }),
-            mtp_xq: take(if m.mtp.is_some() { qregion(MTP_T * hc, 2 * e) } else { 0 }),
-            mtp_h: take(if m.mtp.is_some() { (t + 1) * hc * e * 4 } else { 0 }),
-            mtp_hprev: take(hc * e * 4),
-            logits: take(MAX_VERIFY * hp.n_vocab * 4),
-            total: 0,
+        // Persistent across a layer / chunk
+        let res = take(&mut off, t * hc * e * 4);
+        let xn = take(&mut off, t * hc * e * 4);
+        let xnq = take(&mut off, qregion(t, hc * e));
+        let lo = take(&mut off, t * hp.hc_rank * 4);
+        let loq = take(&mut off, qregion(t, hp.hc_rank));
+        let lodi = take(&mut off, t * (hp.hc_rank + hc) * 4);
+        let gate = take(&mut off, t * hc * e * 4);
+        let mix = take(&mut off, t * e * 4);
+        let mixq = take(&mut off, qregion(t, e));
+        let out = take(&mut off, t * e * 4);
+        let ple_emb = take(&mut off, t * ple_in * 4);
+        let mtp_x = take(&mut off, if m.mtp.is_some() { MTP_T * hc * 2 * e * 4 } else { 0 });
+        let mtp_xq = take(&mut off, if m.mtp.is_some() { qregion(MTP_T * hc, 2 * e) } else { 0 });
+        let mtp_h = take(&mut off, if m.mtp.is_some() { (t + 1) * hc * e * 4 } else { 0 });
+        let mtp_hprev = take(&mut off, hc * e * 4);
+        let miss = take(&mut off, 4);
+        let ids_all = take(&mut off, hp.n_layer * MAX_VERIFY * hp.n_used * 4);
+        let logits = take(&mut off, MAX_VERIFY * hp.n_vocab * 4);
+
+        // Mutually-exclusive scratch union: GDN | QSA | MoE+shared | PLE (never overlap in time)
+        let scratch0 = off;
+        let mut gdn_off = scratch0;
+        let qkvz = take(&mut gdn_off, t * (hp.conv_dim() + hp.v_dim()) * 4);
+        let conv = take(&mut gdn_off, t * hp.conv_dim() * 4);
+        let ba = take(&mut gdn_off, t * 2 * hp.ssm_v_heads * 4);
+        let gout = take(&mut gdn_off, t * hp.v_dim() * 4);
+        let goutq = take(&mut gdn_off, qregion(t, hp.v_dim()));
+
+        let mut moe_off = scratch0;
+        let rlog = take(&mut moe_off, t * hp.n_expert * 4);
+        let ids = take(&mut moe_off, t * hp.n_used * 4);
+        let wts = take(&mut moe_off, t * hp.n_used * 4);
+        let eact = take(&mut moe_off, t * hp.n_used * blob(hp.n_ff_exp));
+        let moe = take(&mut moe_off, t * e * 4);
+        let sgu = take(&mut moe_off, t * 2 * hp.n_ff_shexp.max(1) * 4);
+        let sact = take(&mut moe_off, t * hp.n_ff_shexp.max(32) * 4);
+        let sactq = take(&mut moe_off, qregion(t, hp.n_ff_shexp.max(32)));
+        let sh = take(&mut moe_off, t * e * 4);
+        let sg = take(&mut moe_off, t * 4);
+        let cnt = take(&mut moe_off, hp.n_expert * 4);
+        let eoff = take(&mut moe_off, hp.n_expert * 4);
+        let list = take(&mut moe_off, t * hp.n_used * 4);
+        let tiles = take(&mut moe_off, (t * hp.n_used / 64 + hp.n_expert) * 4);
+        let ind = take(&mut moe_off, 6 * 4);
+        let act16 = take(&mut moe_off, if t > XMX_MIN { t * hp.n_used * hp.n_ff_exp * 2 } else { 0 });
+        let mo = take(&mut moe_off, if t > XMX_MIN { t * hp.n_used * e * 4 } else { 0 });
+
+        let mut qsa_off = scratch0;
+        let qfull = take(&mut qsa_off, t * hp.n_head * 2 * hp.head_dim * 4);
+        let kvo = take(&mut qsa_off, t * 2 * hp.n_head_kv * hp.head_dim * 4);
+        let iqk = take(&mut qsa_off, t * (hp.idx_heads + 1) * hp.idx_dim * 4);
+        let q = take(&mut qsa_off, t * hp.n_head * hp.head_dim * 4);
+        let qgate = take(&mut qsa_off, t * hp.n_head * hp.head_dim * 4);
+        let iq = take(&mut qsa_off, t * hp.idx_heads * hp.idx_dim * 4);
+        let scores = take(&mut qsa_off, t * (n_ctx / hp.kpool.max(1)).max(1) * 4);
+        let thr = take(&mut qsa_off, t * 4);
+        let aout = take(&mut qsa_off, t * hp.n_head * hp.head_dim * 4);
+        let aoutq = take(&mut qsa_off, qregion(t, hp.n_head * hp.head_dim));
+
+        let mut ple_off = scratch0;
+        let ple_embq = take(&mut ple_off, qregion(t, ple_in));
+        let ple_key = take(&mut ple_off, t * hc * e * 4);
+        let ple_val = take(&mut ple_off, t * e * 4);
+        let ple_g = take(&mut ple_off, t * hc * 4);
+        let ple_gated = take(&mut ple_off, t * hc * e * 4);
+        let ple_norm = take(&mut ple_off, t * hc * e * 4);
+
+        let total = gdn_off.max(moe_off).max(qsa_off).max(ple_off);
+        Layout {
+            res, xn, xnq, lo, loq, lodi, gate, mix, mixq, out,
+            qkvz, conv, ba, gout, goutq,
+            rlog, ids, wts, eact, moe, sgu, sact, sactq, sh, sg,
+            qfull, kvo, iqk, q, qgate, iq, scores, thr, aout, aoutq,
+            ple_emb, ple_embq, ple_key, ple_val, ple_g, ple_gated, ple_norm,
+            cnt, eoff, list, tiles, ind, act16, mo,
+            mtp_x, mtp_xq, mtp_h, mtp_hprev, miss, ids_all, logits,
+            total,
             n_blocks: (n_ctx / hp.kpool.max(1)).max(1),
-        };
-        l.total = off;
-        l
+        }
     }
 }
 
@@ -302,6 +334,20 @@ pub struct Q4Engine {
     /// PLE token history and tokens of the last `verify`, for `commit`
     verify_hist: Vec<i32>,
     verify_toks: Vec<i32>,
+    /// active miss-guard GPU address during optimistic multi-layer decode (0 = disabled)
+    guard: u64,
+    /// adaptive layer chunk size for optimistic single-token decode
+    opt_k: usize,
+    /// command buffers submitted without a fence (freed on the next full sync)
+    pending_cbs: Vec<vk::CommandBuffer>,
+    /// --stream-standin BUDGET (opt-in LOSSY): substitute cached expert when weight * logit_gap <= budget
+    pub stream_standin: f32,
+    /// previous layer's routed expert IDs (for online transition prefetcher)
+    prev_ids: Vec<u32>,
+    /// optional routing trace file (--trace-experts)
+    trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// TurboQuant 4-bit KV cache for QSA layers (--kv tq4)
+    kv_tq4: bool,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -315,10 +361,18 @@ pub fn mem_available() -> Option<usize> {
     Some(kib << 10)
 }
 
+/// /proc/self/status VmRSS in bytes
+pub fn process_rss() -> Option<usize> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: usize = s.lines().find(|l| l.starts_with("VmRSS:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
 impl Q4Engine {
-    /// `cache_mib` / `direct_io` apply when the model streams its routed experts; `cache_mib` None sizes the cache
-    /// to fill `GPU_TARGET` of total GPU memory, keeping `MIN_FREE` of MemAvailable.
-    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize, n_ctx: usize, cache_mib: Option<usize>, direct_io: bool) -> Self {
+    /// `cache_mib` / `mem_cap_bytes` / `direct_io` apply when the model streams its routed experts;
+    /// explicit `cache_mib` overrides `mem_cap_bytes`, which otherwise caps GPU + RSS <= `mem_cap_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize, n_ctx: usize, cache_mib: Option<usize>, mem_cap_bytes: Option<usize>, direct_io: bool, kv_tq4: bool) -> Self {
         let hp = &m.hp;
         if hp.kpool == 0 || !hp.idx_top_k.is_multiple_of(hp.kpool) || hp.head_dim != 256 || hp.idx_dim > 256 {
             die!("qwen4exp: QSA kernels need kpool > 0 dividing top_k, head_dim 256, indexer dim <= 256");
@@ -326,7 +380,9 @@ impl Q4Engine {
         let n_ctx = n_ctx.next_multiple_of(hp.kpool);
         let lay = Layout::new(m, max_t, n_ctx);
         let act = vk.alloc(lay.total, "qwen4 act", true);
-        let kvb = (n_ctx * hp.n_head_kv * hp.head_dim * 2).next_multiple_of(256);
+        // f16: head_dim * 2 = 512 B per (pos, kv_head); tq4: 34 u32 = 136 B (3.76x smaller)
+        let kv_row_bytes = if kv_tq4 { 34 * 4 } else { hp.head_dim * 2 };
+        let kvb = (n_ctx * hp.n_head_kv * kv_row_bytes).next_multiple_of(256);
         let rawb = (n_ctx * hp.idx_dim * 2).next_multiple_of(256);
         let poolb = (n_ctx / hp.kpool * hp.idx_dim * 2).next_multiple_of(256);
         let per = 2 * kvb + rawb + poolb;
@@ -371,11 +427,16 @@ impl Q4Engine {
         let cb = vk.begin(true);
         let experts = (!m.expert_src.is_empty()).then(|| {
             let mib = cache_mib.unwrap_or_else(|| {
-                let left = GPU_TARGET.saturating_sub(vk.allocated());
+                let left = if let Some(cap) = mem_cap_bytes {
+                    let used = vk.allocated() + process_rss().unwrap_or(0);
+                    cap.saturating_sub(used)
+                } else {
+                    GPU_TARGET.saturating_sub(vk.allocated())
+                };
                 let free = mem_available().map_or(usize::MAX, |a| a.saturating_sub(MIN_FREE));
                 left.min(free) >> 20
             });
-            ExpertCache::new(m, &vk, mib, direct_io)
+            ExpertCache::new(m, &vk, mib, direct_io, mem_cap_bytes)
         });
         if let Some(c) = experts.as_ref() {
             eprintln!(
@@ -412,7 +473,20 @@ impl Q4Engine {
             nsnap: 0,
             verify_hist: Vec::new(),
             verify_toks: Vec::new(),
+            guard: 0,
+            opt_k: 8,
+            pending_cbs: Vec::new(),
+            stream_standin: 0.0,
+            prev_ids: Vec::new(),
+            trace: None,
+            kv_tq4,
         }
+    }
+
+    /// Enable routing trace logging (`il: e0 e1 ...` per layer per forward step) to `path`.
+    pub fn set_trace(&mut self, path: &str) {
+        let f = std::fs::File::create(path).unwrap_or_else(|e| die!("--trace-experts {path}: {e}"));
+        self.trace = Some(std::io::BufWriter::new(f));
     }
 
     /// ", experts: hit% (hits/total), prefetch useful/issued, MiB read, stream time" or "" when resident
@@ -421,7 +495,7 @@ impl Q4Engine {
         let s = c.stats;
         let tot = (s.hits + s.misses).max(1);
         format!(
-            ", experts {:.1}% hit ({}/{}), prefetch {}/{} used, {:.0} MiB read, stream wait {:.2} s{}",
+            ", experts {:.1}% hit ({}/{}), prefetch {}/{} used, {:.0} MiB read, stream wait {:.2} s{}{}",
             100.0 * s.hits as f64 / tot as f64,
             s.hits,
             tot,
@@ -429,6 +503,7 @@ impl Q4Engine {
             s.prefetch_issued,
             s.bytes_io as f64 / 1048576.0,
             s.stream_s,
+            if s.standins > 0 { format!(", sub {} [LOSSY]", s.standins) } else { String::new() },
             if s.released > 0 { format!(", {} cache segments released", s.released) } else { String::new() }
         )
     }
@@ -500,14 +575,14 @@ impl Q4Engine {
     }
 
     fn op(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], f: [f32; 2], g: [u32; 3]) {
-        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f, ..Default::default() };
+        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f, guard: self.guard, ..Default::default() };
         self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
     }
 
     /// recurrent-state op (convolution histories) that also snapshots its state per verified token
     fn op_state(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], g: [u32; 3]) {
         let (snap, snap_stride, nsnap) = self.snap_of(abcd[3]);
-        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f: [0.0; 2], snap, snap_stride, nsnap };
+        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f: [0.0; 2], snap, snap_stride, nsnap, guard: self.guard };
         self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
     }
 
@@ -525,6 +600,9 @@ impl Q4Engine {
         self.vk.end(self.cb);
         self.vk.submit_wait(self.cb);
         self.vk.free_cmd(self.cb);
+        for cb in self.pending_cbs.drain(..) {
+            self.vk.free_cmd(cb);
+        }
         self.cb = self.vk.begin(true);
         if let Some(pr) = self.prof.as_mut() {
             if !pr.names.is_empty() {
@@ -552,6 +630,15 @@ impl Q4Engine {
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.act.host.add(off) as *mut f32, v.len()) };
     }
 
+    fn read_u32(&self, off: usize) -> u32 {
+        // SAFETY: act is host-visible (cached, host_read) and idle after sync
+        unsafe { *(self.act.host.add(off) as *const u32) }
+    }
+
+    fn write_u32(&mut self, off: usize, v: u32) {
+        // SAFETY: act is host-visible; the GPU is idle between submits
+        unsafe { *(self.act.host.add(off) as *mut u32) = v };
+    }
     /// write `n` floats per token at `off` to the dump dir as `name` (a repeated name gets ~1, ~2, ...)
     fn dump(&mut self, name: &str, off: usize, per_tok: usize) {
         let Some(dir) = self.dump.clone() else { return };
@@ -614,6 +701,7 @@ impl Q4Engine {
             x1: xq,
             x2: xq,
             y,
+            e: [0, 0, 0, self.guard],
             k: w.k,
             m: w.m,
             xstride: blob(k) as u32,
@@ -687,19 +775,33 @@ impl Q4Engine {
             self.at(self.lay.mixq),
         );
         let tag = |s: &str| if il >= 0 { format!("{s}-{il}") } else { s.to_string() };
-        self.rms(res, he, mx.norm, he, xn, he, e, hc, hp.eps);
-        self.dump(&tag("hc_norm"), self.lay.xn, he);
-        self.quant(xn, he, he, xnq);
+        let fuse = self.ntok <= XMX_MIN && self.dump.is_none();
+        if fuse {
+            let n = [e as u32, he as u32, he as u32, he as u32];
+            self.op("rms", [res, mx.norm, xn, xnq], n, [hp.eps, 0.0], [hc as u32, self.ntok as u32, 1]);
+        } else {
+            self.rms(res, he, mx.norm, he, xn, he, e, hc, hp.eps);
+            self.dump(&tag("hc_norm"), self.lay.xn, he);
+            self.quant(xn, he, he, xnq);
+        }
         self.mv_stacked(&mx.down, xnq, he, lodi, ld);
         let g = [lr.div_ceil(256) as u32, self.ntok as u32, 1];
-        self.op("silu", [lodi, 0, lo, 0], [lr as u32, ld as u32, lr as u32, 0], [1.0 / hc as f32, 0.0], g);
-        self.quant(lo, lr, lr, loq);
+        if fuse {
+            self.op("silu", [lodi, 0, 0, loq], [lr as u32, ld as u32, lr as u32, 0], [1.0 / hc as f32, 0.0], g);
+        } else {
+            self.op("silu", [lodi, 0, lo, 0], [lr as u32, ld as u32, lr as u32, 0], [1.0 / hc as f32, 0.0], g);
+            self.quant(lo, lr, lr, loq);
+        }
         self.mv(&mx.up, loq, lr, gate, he);
         self.dump(&tag("hc_gate"), self.lay.gate, he);
         let g = [e.div_ceil(256) as u32, self.ntok as u32, 1];
-        self.op("hc_pre", [xn, gate, mix, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], g);
-        self.dump(&tag("hc_mixed"), self.lay.mix, e);
-        self.quant(mix, e, e, mixq);
+        if fuse {
+            self.op("hc_pre", [xn, gate, mix, mixq], [e as u32, hc as u32, 0, 0], [0.0; 2], g);
+        } else {
+            self.op("hc_pre", [xn, gate, mix, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], g);
+            self.dump(&tag("hc_mixed"), self.lay.mix, e);
+            self.quant(mix, e, e, mixq);
+        }
         if mx.inject && self.dump.is_some() {
             // llama.cpp dumps the inject already scaled by 1/hc
             self.sync();
@@ -731,25 +833,22 @@ impl Q4Engine {
         let (e, c, vd, sd) = (hp.n_embd, hp.conv_dim(), hp.v_dim(), hp.ssm_state);
         let (hk, hv) = (hp.ssm_k_heads, hp.ssm_v_heads);
         let st = self.gdn_state[il].as_ref().map(|s| (s.conv, s.ssm)).unwrap();
-        let (mixq, qkv, conv, z, ba, gout, goutq, out) = (
+        let (mixq, qkvz, conv, ba, gout, goutq, out) = (
             self.at(self.lay.mixq),
-            self.at(self.lay.qkv),
+            self.at(self.lay.qkvz),
             self.at(self.lay.conv),
-            self.at(self.lay.z),
             self.at(self.lay.ba),
             self.at(self.lay.gout),
             self.at(self.lay.goutq),
             self.at(self.lay.out),
         );
+        let z = qkvz + (c * 4) as u64;
         let n = self.ntok as u32;
-        self.mv(&g.qkv, mixq, e, qkv, c);
-        self.dump(&format!("linear_attn_qkv_mixed-{il}"), self.lay.qkv, c);
-        self.mv(&g.z, mixq, e, z, vd);
+        let cv = c + vd;
+        self.mv_stacked(&g.qkvz, mixq, e, qkvz, cv);
         self.mv_stacked(&g.ba, mixq, e, ba, 2 * hv);
-        self.dump(&format!("z-{il}"), self.lay.z, vd);
         self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
-        self.op_state("gdn_conv", [qkv, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, 0], [c.div_ceil(256) as u32, 1, 1]);
-        self.dump(&format!("conv_output_silu-{il}"), self.lay.conv, c);
+        self.op_state("gdn_conv", [qkvz, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, cv as u32], [c.div_ceil(256) as u32, 1, 1]);
         // L2-normalize the q and k heads in place: x / sqrt(sum x^2 + eps) == rms_norm(x, eps / S) / sqrt(S)
         let n4 = [sd as u32, c as u32, c as u32, 1];
         self.op("rms", [conv, 0, conv, 0], n4, [hp.eps / sd as f32, 1.0 / (sd as f32).sqrt()], [(2 * hk) as u32, n, 1]);
@@ -770,6 +869,7 @@ impl Q4Engine {
             snap: u64,
             snap_stride: u32,
             nsnap: u32,
+            guard: u64,
         }
         let (snap, snap_stride, nsnap) = self.snap_of(st.1);
         let rp = RecPush {
@@ -786,13 +886,18 @@ impl Q4Engine {
             snap,
             snap_stride,
             nsnap,
+            guard: self.guard,
         };
-        // columns per workgroup: 512 lanes / (sd / 8 lanes per column)
         let cols = 512 / (sd / 8);
         self.dispatch(&format!("gdn_recur_s{sd}"), 0, 16, &rp, [hv as u32, sd.div_ceil(cols) as u32, 1]);
-        self.op("gnorm", [gout, g.norm, gout, z], [sd as u32, hv as u32, 0, 0], [hp.eps, 0.0], [hv as u32, n, 1]);
-        self.dump(&format!("final_output-{il}"), self.lay.gout, vd);
-        self.quant(gout, vd, vd, goutq);
+        let fuse = self.ntok <= XMX_MIN && self.dump.is_none();
+        if fuse {
+            self.op("gnorm", [gout, g.norm, goutq, z], [sd as u32, hv as u32, cv as u32, blob(vd) as u32], [hp.eps, 0.0], [hv as u32, n, 1]);
+        } else {
+            self.op("gnorm", [gout, g.norm, gout, z], [sd as u32, hv as u32, cv as u32, 0], [hp.eps, 0.0], [hv as u32, n, 1]);
+            self.dump(&format!("final_output-{il}"), self.lay.gout, vd);
+            self.quant(gout, vd, vd, goutq);
+        }
         self.mv(&g.out, goutq, vd, out, e);
         self.dump(&format!("linear_attn_out-{il}"), self.lay.out, e);
     }
@@ -804,26 +909,100 @@ impl Q4Engine {
         let (e, ne, nu) = (hp.n_embd, hp.n_expert, hp.n_used);
         let n = self.ntok as u32;
         let (mix, rlog, ids, wts) = (self.at(self.lay.mix), self.at(self.lay.rlog), self.at(self.lay.ids), self.at(self.lay.wts));
-        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, n, 1]);
-        self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
-        self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
-        self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
         // decode and verification batches: guess the next layer's experts by running its router on this layer's FFN
         // input; the guesses land in token slots [n, 2n) of the routing buffers (free for such small batches)
         let streamed = self.experts.is_some() && il < m.expert_src.len();
         let nt = self.ntok;
         let spec = streamed && nt <= MAX_VERIFY && 2 * nt <= self.max_t && il + 1 < m.expert_src.len();
         if spec {
-            let (r2, i2, w2) = (rlog + (nt * ne * 4) as u64, ids + (nt * nu * 4) as u64, wts + (nt * nu * 4) as u64);
             let next = m.layers[il + 1].router;
-            self.op("mv_f32", [next, mix, r2, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, n, 1]);
-            self.op("route", [r2, i2, w2, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
+            self.op("mv_f32", [l.router, mix, rlog, next], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 2]);
+            self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
+            self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, 2 * n, 0], [hp.expert_weights_scale, 0.0], [2 * n, 1, 1]);
+            self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
+        } else {
+            self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 1]);
+            self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
+            self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
+            self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
         }
-        // streamed: wait for the routing, make the experts resident, point the kernels at the slot table
+        // When profiling/dumping is off and a shared expert is present, submit the shared-expert body in a
+        // second command buffer BEFORE waiting on the routing fence so GPU compute overlaps with CPU ensure().
+        let overlap_sh = streamed && l.sh_gu.a.m != 0 && self.prof.is_none() && self.dump.is_none();
         let (slot_gu, slot_dn) = match streamed {
             true => {
-                self.sync();
-                let raw = self.read(self.lay.ids, self.ntok * nu);
+                if overlap_sh {
+                    let cb_route = self.cb;
+                    self.vk.end(cb_route);
+                    self.vk.submit(cb_route);
+                    self.cb = self.vk.begin(true);
+                    self.shared_expert_body(m, il);
+                    let cb_sh = self.cb;
+                    self.vk.end(cb_sh);
+                    self.vk.submit_nofence(cb_sh);
+                    self.vk.wait();
+                    self.vk.free_cmd(cb_route);
+                    for cb in self.pending_cbs.drain(..) {
+                        self.vk.free_cmd(cb);
+                    }
+                    self.pending_cbs.push(cb_sh);
+                    self.cb = self.vk.begin(true);
+                    self.vk.barrier(self.cb);
+                } else {
+                    self.sync();
+                }
+                let mut raw = self.read(self.lay.ids, self.ntok * nu);
+                // Optional LOSSY stand-in substitution (Strata-HotRod): replace uncached experts with the
+                // highest-logit ready cached expert when router_weight * logit_gap <= stream_standin.
+                if self.stream_standin > 0.0 && self.ntok <= MAX_VERIFY {
+                    let wts_all = self.read(self.lay.wts, self.ntok * nu);
+                    let lg_all = self.read(self.lay.rlog, self.ntok * ne);
+                    let inv_scale = if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 {
+                        1.0 / hp.expert_weights_scale
+                    } else {
+                        1.0
+                    };
+                    let c = self.experts.as_mut().unwrap();
+                    let mut modified = false;
+                    for t in 0..self.ntok {
+                        let mut used = vec![false; ne];
+                        for k in 0..nu {
+                            let id = raw[t * nu + k].to_bits() as usize;
+                            if id < ne {
+                                used[id] = true;
+                            }
+                        }
+                        let lg = &lg_all[t * ne..(t + 1) * ne];
+                        for k in 0..nu {
+                            let e = raw[t * nu + k].to_bits() as usize;
+                            if e >= ne || c.is_cached(il, e) {
+                                continue;
+                            }
+                            let mut best_r: Option<usize> = None;
+                            let mut best_lg = -1e30f32;
+                            for (r, &u) in used.iter().enumerate() {
+                                if !u && c.is_ready(il, r) && lg[r] > best_lg {
+                                    best_lg = lg[r];
+                                    best_r = Some(r);
+                                }
+                            }
+                            if let Some(br) = best_r {
+                                let rw = wts_all[t * nu + k] * inv_scale;
+                                let gap = (lg[e] - best_lg).max(0.0);
+                                if rw * gap <= self.stream_standin {
+                                    used[e] = false;
+                                    used[br] = true;
+                                    raw[t * nu + k] = f32::from_bits(br as u32);
+                                    c.stats.standins += 1;
+                                    modified = true;
+                                }
+                            }
+                        }
+                    }
+                    if modified {
+                        self.write(self.lay.ids, &raw);
+                    }
+                }
                 let mut seen = vec![false; ne];
                 let mut uniq = Vec::with_capacity(ne.min(self.ntok * nu));
                 for v in raw {
@@ -847,22 +1026,76 @@ impl Q4Engine {
                         }
                     }
                 }
+                if let Some(tr) = self.trace.as_mut() {
+                    use std::io::Write;
+                    let _ = write!(tr, "{il}:");
+                    for &e in &uniq {
+                        let _ = write!(tr, " {e}");
+                    }
+                    let _ = writeln!(tr);
+                }
                 let c = self.experts.as_mut().unwrap();
+                if il > 0 && !self.prev_ids.is_empty() && self.ntok <= MAX_VERIFY {
+                    c.observe_transition(il - 1, &self.prev_ids, &uniq);
+                }
                 c.ensure(m, il, &uniq);
                 if spec {
-                    c.prefetch(m, il + 1, &guess, guess.len());
+                    c.prefetch_ranked(m, il + 1, &uniq, &guess, guess.len());
                 }
-                (c.table_gu(), c.table_dn())
+                self.prev_ids = uniq;
+                (c.table_gu(il), c.table_dn(il))
             }
             false => (0, 0),
         };
         if self.ntok > XMX_MIN {
             self.moe_xmx(m, il, slot_gu, slot_dn);
         } else {
-            self.moe_dp4a(m, il, slot_gu, slot_dn);
+            let ids = self.at(self.lay.ids);
+            self.moe_dp4a(m, il, slot_gu, slot_dn, ids);
         }
         self.dump(&format!("ffn_moe_out-{il}"), self.lay.moe, e);
+        if overlap_sh {
+            self.shared_expert_add(m, il);
+        } else {
+            self.shared_expert(m, il);
+        }
+    }
+
+    /// Optimistic FFN: route using the per-layer GPU slot table (setting `miss` on any uncached expert),
+    /// then immediately dispatch MoE + shared expert guarded by `self.guard`.
+    fn ffn_opt(&mut self, m: &Q4Model, il: usize) {
+        let hp = &m.hp;
+        let l = m.layers[il];
+        let (e, ne, nu) = (hp.n_embd, hp.n_expert, hp.n_used);
+        let n = self.ntok as u32;
+        let (mix, rlog, wts) = (self.at(self.lay.mix), self.at(self.lay.rlog), self.at(self.lay.wts));
+        let ids = self.at(self.lay.ids_all + il * MAX_VERIFY * nu * 4);
+        let (slot_gu, slot_dn) = {
+            let c = self.experts.as_ref().unwrap();
+            (c.table_gu(il), c.table_dn(il))
+        };
+        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 1]);
+        self.op("route", [rlog, ids, wts, slot_gu], [ne as u32, nu as u32, n, il as u32], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
+        self.moe_dp4a(m, il, slot_gu, slot_dn, ids);
         self.shared_expert(m, il);
+    }
+
+    /// Read deduplicated routed expert IDs for layer `il` from `ids_all`.
+    fn read_layer_ids(&mut self, il: usize, ne: usize, nu: usize) -> Vec<u32> {
+        let raw = self.read(self.lay.ids_all + il * MAX_VERIFY * nu * 4, self.ntok * nu);
+        let mut seen = vec![false; ne];
+        let mut uniq = Vec::with_capacity(ne.min(self.ntok * nu));
+        for v in raw {
+            let id = v.to_bits() as usize;
+            if id >= ne {
+                die!("qwen4exp: layer {il}: routed expert id {id} out of range");
+            }
+            if !seen[id] {
+                seen[id] = true;
+                uniq.push(id as u32);
+            }
+        }
+        uniq
     }
 
     /// routed experts, expert-grouped on XMX (f16 activations): moe_route worklist -> gate/up -> down -> weighted sum
@@ -952,32 +1185,35 @@ impl Q4Engine {
     }
 
     /// routed experts on DP4A, per (token, slot) for gate/up and in chunks of <= 8 tokens for down
-    fn moe_dp4a(&mut self, m: &Q4Model, il: usize, slot_gu: u64, slot_dn: u64) {
+    fn moe_dp4a(&mut self, m: &Q4Model, il: usize, slot_gu: u64, slot_dn: u64, ids: u64) {
         let hp = &m.hp;
         let l = m.layers[il];
         let (e, nu, ff) = (hp.n_embd, hp.n_used, hp.n_ff_exp);
         let (wg, wd) = (l.exp_gu, l.exp_down);
         let n = self.ntok as u32;
-        let (mixq, ids, wts, eact, moe) =
-            (self.at(self.lay.mixq), self.at(self.lay.ids), self.at(self.lay.wts), self.at(self.lay.eact), self.at(self.lay.moe));
-        let gp = GuPush {
-            wq: wg.q,
-            ws: wg.s,
-            wh: wg.h,
-            x: mixq,
-            act: eact,
-            ids,
-            es_q: wg.es_q,
-            es_s: wg.es_s,
-            es_h: wg.es_h,
-            k: wg.k,
-            slot: slot_gu,
-            n_ff: ff as u32,
-            blk_row: wg.blk_row,
-            n_used: nu as u32,
-            xstride: blob(e) as u32,
-            astride: blob(ff) as u32,
-            ..Default::default()
+        let (mixq, wts, eact, moe) =
+            (self.at(self.lay.mixq), self.at(self.lay.wts), self.at(self.lay.eact), self.at(self.lay.moe));
+        let gp = Q4GuPush {
+            base: GuPush {
+                wq: wg.q,
+                ws: wg.s,
+                wh: wg.h,
+                x: mixq,
+                act: eact,
+                ids,
+                es_q: wg.es_q,
+                es_s: wg.es_s,
+                es_h: wg.es_h,
+                k: wg.k,
+                slot: slot_gu,
+                n_ff: ff as u32,
+                blk_row: wg.blk_row,
+                n_used: nu as u32,
+                xstride: blob(e) as u32,
+                astride: blob(ff) as u32,
+                ..Default::default()
+            },
+            guard: self.guard,
         };
         let lpr_g = lpr_for(wg.ty, wg.k);
         self.dispatch(&format!("moe_gu_silu_{}_l{lpr_g}", tname(wg.ty)), 16 * lpr_g, 16, &gp, [(ff / 32) as u32, nu as u32, n]);
@@ -998,6 +1234,7 @@ impl Q4Engine {
                 es_q: wd.es_q,
                 es_s: wd.es_s,
                 es_h: wd.es_h,
+                ring_addr: self.guard,
                 k: wd.k,
                 slot: slot_dn,
                 m: wd.m,
@@ -1013,29 +1250,56 @@ impl Q4Engine {
         }
     }
 
-    /// gated shared expert added to the routed output: `moe` -> `out`
-    fn shared_expert(&mut self, m: &Q4Model, il: usize) {
+    /// shared expert matvecs + gate (depends only on `mix`/`mixq`, not on routed `moe`)
+    fn shared_expert_body(&mut self, m: &Q4Model, il: usize) {
         let hp = &m.hp;
         let l = m.layers[il];
-        let e = hp.n_embd;
+        let (e, sf) = (hp.n_embd, hp.n_ff_shexp);
         let n = self.ntok as u32;
-        let (mix, mixq, moe, out) = (self.at(self.lay.mix), self.at(self.lay.mixq), self.at(self.lay.moe), self.at(self.lay.out));
+        let (mix, mixq, sgu, sact, sactq, sh, sg) = (
+            self.at(self.lay.mix),
+            self.at(self.lay.mixq),
+            self.at(self.lay.sgu),
+            self.at(self.lay.sact),
+            self.at(self.lay.sactq),
+            self.at(self.lay.sh),
+            self.at(self.lay.sg),
+        );
+        let fuse = self.ntok <= XMX_MIN && self.dump.is_none();
+        self.mv_stacked(&l.sh_gu, mixq, e, sgu, 2 * sf);
+        if fuse {
+            self.op("swiglu", [sgu, 0, 0, sactq], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
+        } else {
+            self.op("swiglu", [sgu, 0, sact, 0], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
+            self.quant(sact, sf, sf, sactq);
+        }
+        self.mv(&l.sh_down, sactq, sf, sh, e);
+        self.dump(&format!("ffn_shexp-{il}"), self.lay.sh, e);
+        self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, n], [0.0; 2], [1, n, 1]);
+    }
+
+    /// combine routed `moe` with already-computed `sh` and `sg` -> `out`
+    fn shared_expert_add(&mut self, m: &Q4Model, il: usize) {
+        let e = m.hp.n_embd;
+        let n = self.ntok as u32;
+        let (moe, sh, out, sg) = (self.at(self.lay.moe), self.at(self.lay.sh), self.at(self.lay.out), self.at(self.lay.sg));
+        self.op("shexp_add", [moe, sh, out, sg], [e as u32, 0, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
+        self.dump(&format!("ffn_out-{il}"), self.lay.out, e);
+    }
+
+    /// gated shared expert added to the routed output: `moe` -> `out`
+    fn shared_expert(&mut self, m: &Q4Model, il: usize) {
+        let l = m.layers[il];
+        let e = m.hp.n_embd;
+        let n = self.ntok as u32;
         if l.sh_gu.a.m == 0 {
+            let (moe, out) = (self.at(self.lay.moe), self.at(self.lay.out));
             let g = [e.div_ceil(256) as u32, n, 1];
             self.op("bcast", [moe, 0, out, 0], [e as u32, 1, 0, 0], [0.0; 2], [g[0], 1, n]);
             return;
         }
-        let sf = hp.n_ff_shexp;
-        let (sgu, sact, sactq, sh, sg) =
-            (self.at(self.lay.sgu), self.at(self.lay.sact), self.at(self.lay.sactq), self.at(self.lay.sh), self.at(self.lay.sg));
-        self.mv_stacked(&l.sh_gu, mixq, e, sgu, 2 * sf);
-        self.op("swiglu", [sgu, 0, sact, 0], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
-        self.quant(sact, sf, sf, sactq);
-        self.mv(&l.sh_down, sactq, sf, sh, e);
-        self.dump(&format!("ffn_shexp-{il}"), self.lay.sh, e);
-        self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, 0], [0.0; 2], [1, n, 1]);
-        self.op("shexp_add", [moe, sh, out, sg], [e as u32, 0, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
-        self.dump(&format!("ffn_out-{il}"), self.lay.out, e);
+        self.shared_expert_body(m, il);
+        self.shared_expert_add(m, il);
     }
 
     /// Snapshot the recurrent state (GDN conv + delta-rule, PLE conv, PLE token history) into checkpoint `slot`
@@ -1111,9 +1375,10 @@ impl Q4Engine {
         self.dump(&format!("q4_iqk-{il}"), self.lay.iqk, (nih + 1) * di);
         let base = hp.rope_base;
         let nb = self.lay.n_blocks as u32;
-        let qp = |addr: [u64; 8], n: [u32; 8], f: [f32; 4]| QsaPush { addr, n, f };
-        let (p0, nr) = (pos0 as u32, hp.n_rot as u32);
-        let p = qp([qfull, kvo, a.q_norm, a.k_norm, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
+        let guard = self.guard;
+        let qp = |addr: [u64; 8], n: [u32; 8], f: [f32; 4]| QsaPush { addr, n, f, guard };
+        let (p0, nr, tq) = (pos0 as u32, hp.n_rot as u32, u32::from(self.kv_tq4));
+        let p = qp([qfull, kvo, a.q_norm, a.k_norm, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, nr, tq, 0, 0], [hp.eps, base, 0.0, 0.0]);
         self.dispatch("qsa_qk", 0, 16, &p, [(nh + nkv) as u32, n, 1]);
         self.dump(&format!("Qcur-{il}"), self.lay.q, nh * d);
         let p = qp([iqk, 0, a.idx_q_norm, 0, iq, 0, c.2, 0], [nih as u32, 0, di as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
@@ -1133,7 +1398,7 @@ impl Q4Engine {
         let p = qp([scores, thr, 0, 0, 0, 0, 0, 0], [0, 0, 0, p0, n, kp as u32, nb, topn], [0.0; 4]);
         self.dispatch("qsa_select", 0, 16, &p, [n, 1, 1]);
         self.dump(&format!("q4_sel-{il}"), self.lay.scores, nb as usize);
-        let p = qp([scores, thr, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, 0, kp as u32, nb, topn], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
+        let p = qp([scores, thr, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, tq, kp as u32, nb, topn], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
         self.dispatch("qsa_attn", 0, 16, &p, [nh as u32, n, 1]);
         self.dump(&format!("attn_gated-{il}"), self.lay.aout, nh * d);
         self.quant(aout, nh * d, nh * d, aoutq);
@@ -1142,16 +1407,12 @@ impl Q4Engine {
     }
 
     /// PLE n-gram embedding module on `res` (before the layer's token-mixer HC mix)
-    fn ple(&mut self, m: &Q4Model, il: usize, toks: &[i32]) {
+    fn ple(&mut self, m: &Q4Model, il: usize) {
         let (hp, Some(w)) = (&m.hp, m.layers[il].ple) else { return };
         let p = hp.ple.as_ref().unwrap();
         let (e, hc) = (hp.n_embd, hp.hc);
         let he = hc * e;
         let nin = p.n_heads * p.head_dim;
-        let mut emb = vec![0f32; toks.len() * nin];
-        m.ple_embed(&self.history, toks, &mut emb);
-        self.sync();
-        self.write(self.lay.ple_emb, &emb);
         self.dump("ple_embd", self.lay.ple_emb, nin);
         let (pe, peq, key, val, pg, gated, norm, res, xn) = (
             self.at(self.lay.ple_emb),
@@ -1200,8 +1461,7 @@ impl Q4Engine {
         let mut classes: Vec<(&str, Vec<MvJob>)> = vec![
             ("hc_down", m.layers.iter().flat_map(|l| [l.attn_mix.down.a, l.ffn_mix.down.a]).map(|w| (w, xnq, he)).collect()),
             ("hc_up", m.layers.iter().flat_map(|l| [l.attn_mix.up, l.ffn_mix.up]).map(|w| (w, loq, lr)).collect()),
-            ("gdn_qkv", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.qkv, mixq, e)).collect()),
-            ("gdn_z", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.z, mixq, e)).collect()),
+            ("gdn_qkvz", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.qkvz.a, mixq, e)).collect()),
             ("gdn_out", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.out, goutq, hp.v_dim())).collect()),
             ("qsa_wq", m.layers.iter().filter_map(|l| l.qsa).map(|a| (a.wq, mixq, e)).collect()),
             ("qsa_wo", m.layers.iter().filter_map(|l| l.qsa).map(|a| (a.wo, aoutq, hp.n_head * hp.head_dim)).collect()),
@@ -1440,43 +1700,134 @@ impl Q4Engine {
             if p0 == 0 {
                 self.reset();
             }
-            // embeddings -> hc identical streams
+            // embeddings (+ layer-1 PLE n-gram lookup) uploaded together while GPU is idle
             let mut emb = vec![0f32; self.ntok * e];
             for (t, &id) in chunk.iter().enumerate() {
                 m.embed(id, &mut emb[t * e..(t + 1) * e]);
             }
+            let ple_emb = hp.ple.as_ref().map(|p| {
+                let mut v = vec![0f32; self.ntok * p.n_heads * p.head_dim];
+                m.ple_embed(&self.history, chunk, &mut v);
+                v
+            });
             self.sync();
             self.write(self.lay.out, &emb);
+            if let Some(pe) = ple_emb.as_ref() {
+                self.write(self.lay.ple_emb, pe);
+            }
             let g = [e.div_ceil(256) as u32, hc as u32, self.ntok as u32];
             let (out, res) = (self.at(self.lay.out), self.at(self.lay.res));
             self.op("bcast", [out, 0, res, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], g);
             self.dump("hc_init", self.lay.res, hc * e);
-            for il in 0..hp.n_layer {
-                let l = m.layers[il];
-                self.ple(m, il, chunk);
-                self.hc_mix(m, &l.attn_mix, il as i32);
-                if l.gdn.is_some() {
-                    self.gdn(m, il);
-                } else {
-                    self.qsa(m, il, p0);
-                }
-                self.hc_combine(m, il as i32);
-                self.hc_mix(m, &l.ffn_mix, il as i32);
-                self.ffn(m, il);
-                self.hc_combine(m, il as i32);
-            }
-            // head mixer -> LM head on the last n_out tokens
-            self.hc_mix(m, &m.head_mix, -1);
-            self.dump("result_norm", self.lay.mix, e);
             let n = self.ntok;
             let n_out = n_out.min(n);
-            let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
-            self.ntok = n_out;
-            self.mv(&m.output, mixq, e, lg, hp.n_vocab);
-            self.dump("result_output", self.lay.logits, hp.n_vocab);
-            self.ntok = n;
-            self.sync();
-            logits = self.read(self.lay.logits, n_out * hp.n_vocab);
+            // Use optimistic multi-layer execution when the cache holds almost all experts (>= 95%), where
+            // multi-layer hit streaks outweigh skipped-dispatch overhead; otherwise use pipelined per-layer FFN
+            // with next-layer prefetch and shared-expert overlap.
+            let cache_full = self.experts.as_ref().is_some_and(|c| c.n_slots() * 100 >= hp.n_expert * hp.n_layer * 95);
+            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none();
+            if optimistic {
+                self.experts.as_mut().unwrap().publish_ready();
+                self.write_u32(self.lay.miss, u32::MAX);
+                let (ne, nu) = (hp.n_expert, hp.n_used);
+                let mut il = 0usize;
+                let mut chunk_k = if n == 1 { self.opt_k } else { 4 };
+                while il < hp.n_layer {
+                    let l1 = (il + chunk_k).min(hp.n_layer);
+                    self.guard = self.at(self.lay.miss);
+                    for j in il..l1 {
+                        let l = m.layers[j];
+                        self.ple(m, j);
+                        self.hc_mix(m, &l.attn_mix, j as i32);
+                        if l.gdn.is_some() {
+                            self.gdn(m, j);
+                        } else {
+                            self.qsa(m, j, p0);
+                        }
+                        self.hc_combine(m, j as i32);
+                        self.hc_mix(m, &l.ffn_mix, j as i32);
+                        self.ffn_opt(m, j);
+                        self.hc_combine(m, j as i32);
+                    }
+                    if l1 == hp.n_layer {
+                        self.hc_mix(m, &m.head_mix, -1);
+                        let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
+                        self.ntok = n_out;
+                        self.mv(&m.output, mixq, e, lg, hp.n_vocab);
+                        self.ntok = n;
+                    }
+                    self.guard = 0;
+                    self.sync();
+                    let ml = self.read_u32(self.lay.miss);
+                    let done_end = if ml == u32::MAX { l1 } else { ml as usize };
+                    for j in il..done_end {
+                        let uniq = self.read_layer_ids(j, ne, nu);
+                        self.experts.as_mut().unwrap().touch_hits(j, &uniq);
+                    }
+                    if ml == u32::MAX {
+                        if n == 1 {
+                            chunk_k = (chunk_k * 2).min(hp.n_layer);
+                        }
+                        il = l1;
+                    } else {
+                        let ml = ml as usize;
+                        let uniq = self.read_layer_ids(ml, ne, nu);
+                        let (slot_gu, slot_dn) = {
+                            let c = self.experts.as_mut().unwrap();
+                            c.ensure(m, ml, &uniq);
+                            (c.table_gu(ml), c.table_dn(ml))
+                        };
+                        self.write_u32(self.lay.miss, u32::MAX);
+                        if n == 1 {
+                            chunk_k = ((ml - il) + 2).clamp(2, 16);
+                        } else {
+                            chunk_k = 1;
+                        }
+                        let ids = self.at(self.lay.ids_all + ml * MAX_VERIFY * nu * 4);
+                        self.moe_dp4a(m, ml, slot_gu, slot_dn, ids);
+                        self.shared_expert(m, ml);
+                        self.hc_combine(m, ml as i32);
+                        il = ml + 1;
+                        if il == hp.n_layer {
+                            self.hc_mix(m, &m.head_mix, -1);
+                            let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
+                            self.ntok = n_out;
+                            self.mv(&m.output, mixq, e, lg, hp.n_vocab);
+                            self.ntok = n;
+                            self.sync();
+                        }
+                    }
+                }
+                if n == 1 {
+                    self.opt_k = chunk_k.clamp(4, 48);
+                }
+                logits = self.read(self.lay.logits, n_out * hp.n_vocab);
+            } else {
+                for il in 0..hp.n_layer {
+                    let l = m.layers[il];
+                    self.ple(m, il);
+                    self.hc_mix(m, &l.attn_mix, il as i32);
+                    if l.gdn.is_some() {
+                        self.gdn(m, il);
+                    } else {
+                        self.qsa(m, il, p0);
+                    }
+                    self.hc_combine(m, il as i32);
+                    self.hc_mix(m, &l.ffn_mix, il as i32);
+                    self.ffn(m, il);
+                    self.hc_combine(m, il as i32);
+                }
+                // head mixer -> LM head on the last n_out tokens
+                self.hc_mix(m, &m.head_mix, -1);
+                self.dump("result_norm", self.lay.mix, e);
+                let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
+                self.ntok = n_out;
+                self.mv(&m.output, mixq, e, lg, hp.n_vocab);
+                self.dump("result_output", self.lay.logits, hp.n_vocab);
+                self.ntok = n;
+                self.sync();
+                logits = self.read(self.lay.logits, n_out * hp.n_vocab);
+            }
             if let Some(p) = hp.ple.as_ref() {
                 self.history.extend_from_slice(chunk);
                 let keep = self.history.len().saturating_sub(p.ngram - 1);
@@ -1495,5 +1846,8 @@ impl Drop for Q4Engine {
     fn drop(&mut self) {
         self.vk.end(self.cb);
         self.vk.free_cmd(self.cb);
+        for cb in self.pending_cbs.drain(..) {
+            self.vk.free_cmd(cb);
+        }
     }
 }

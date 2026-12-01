@@ -16,6 +16,7 @@ layout(push_constant) uniform PC {
     uint64_t A, B, C, D, E, F, G, H;
     uint N0, N1, N2, N3, N4, N5, N6, N7;
     float F0, F1, F2, F3;
+    uint64_t GUARD;
 } pc;
 
 shared float s_x[256];
@@ -31,6 +32,66 @@ float wg_sum(float v) {
     return t;
 }
 
+
+// TurboQuant 4-bit (MSE Lloyd-Max codebook for N(0,1)) over two independent 128-dim Hadamard blocks (D = 256).
+const float TQ4_CB[16] = float[16](
+    -2.7326, -2.0690, -1.6181, -1.2562, -0.9424, -0.6568, -0.3881, -0.1284,
+     0.1284,  0.3881,  0.6568,  0.9424,  1.2562,  1.6181,  2.0690,  2.7326
+);
+float rht_sign(uint j) { return ((j * 0x9E3779B1u) & 0x10000u) != 0u ? -1.0 : 1.0; }
+// Unnormalized FWHT-128 on each 128-element half of a 256-thread workgroup (subgroup size 16).
+float fwht128_256(float v, uint i) {
+    [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+        const float o = subgroupShuffleXor(v, h);
+        v = (i & h) != 0u ? o - v : v + o;
+    }
+    [[unroll]] for (uint h = 16u; h < 128u; h <<= 1u) {
+        s_x[i] = v;
+        barrier();
+        const float o = s_x[i ^ h];
+        barrier();
+        v = (i & h) != 0u ? o - v : v + o;
+    }
+    return v;
+}
+float rht_fwd(float x, uint i) { return fwht128_256(x * rht_sign(i & 127u), i) * 0.08838834764831845; }
+float rht_inv(float u, uint i) { return fwht128_256(u, i) * rht_sign(i & 127u) * 0.08838834764831845; }
+// Sum over each 128-element half independently (256 threads = 16 subgroups of 16; 8 subgroups per half).
+float half_sum(float v, uint i) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = v;
+    barrier();
+    const uint b = (i >= 128u) ? 8u : 0u;
+    float t = 0.0;
+    for (uint s = 0u; s < 8u; ++s) t += s_red[b + s];
+    barrier();
+    return t;
+}
+uint tq4_code(float z) {
+    uint c = 0u;
+    [[unroll]] for (uint k = 0u; k < 15u; ++k) c += z > 0.5 * (TQ4_CB[k] + TQ4_CB[k + 1u]) ? 1u : 0u;
+    return c;
+}
+// Quantize 256-dim rotated vector `u` (one element per thread) to 34 uint32s: 32 packed nibble words + 2 f32 scales.
+void tq4_store(uint64_t dst, uint row_u32, float u, uint i) {
+    const float rn = sqrt(half_sum(u * u, i) * (1.0 / 128.0));
+    const float z = rn > 1e-12 ? u / rn : 0.0;
+    const uint code = tq4_code(z);
+    const float cb = TQ4_CB[code];
+    const float num = half_sum(u * cb, i);
+    const float den = half_sum(cb * cb, i);
+    const float scale = den > 1e-12 ? num / den : 0.0;
+    // Pack 8 consecutive 4-bit codes into 1 uint32 (within each 16-lane subgroup: lanes 0..7 and 8..15)
+    const uint lane = gl_SubgroupInvocationID;
+    const uint base_l = lane & 8u;
+    uint packed = 0u;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        packed |= subgroupShuffle(code, base_l + k) << (k * 4u);
+    }
+    if ((lane & 7u) == 0u) PU32(dst).v[row_u32 + (i >> 3)] = packed;
+    if (i == 0u) PF32(dst).v[row_u32 + 32u] = scale;
+    if (i == 128u) PF32(dst).v[row_u32 + 33u] = scale;
+}
 float f16r(float x) { return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x; }
 
 // RMSNorm(x) * w then NEOX RoPE of the first n_rot dims at `pos`, for one row of `d` <= 256 values held one
@@ -60,14 +121,16 @@ float norm_rope(float x, uint64_t w, uint d, float eps, uint pos, uint n_rot, fl
 // C = q_norm [D], D = k_norm [D], E = Q out [t][nh][D] (f16-rounded), F = gate out [t][nh][D],
 // G = K cache f16 [ctx][nkv][D], H = V cache f16; N0 = nh, N1 = nkv, N2 = D, N3 = pos0, N4 = n_rot; F0 = eps, F1 = base
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint hh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
     const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, pos = pc.N3 + t;
     if (hh < nh) {
         const uint base = (t * nh + hh) * 2u * d;
         const float x = i < d ? PF32(pc.A).v[base + i] : 0.0;
-        const float y = norm_rope(x, pc.C, d, pc.F0, pos, pc.N4, pc.F1, true);
+        float y = norm_rope(x, pc.C, d, pc.F0, pos, pc.N4, pc.F1, true);
+        if (pc.N5 == 1u) y = rht_fwd(y, i);
         if (i < d) {
-            PF32(pc.E).v[(t * nh + hh) * d + i] = f16r(y);
+            PF32(pc.E).v[(t * nh + hh) * d + i] = pc.N5 == 1u ? y : f16r(y);
             PF32(pc.F).v[(t * nh + hh) * d + i] = PF32(pc.A).v[base + d + i];
         }
     } else {
@@ -75,7 +138,14 @@ void main() {
         const uint row = t * 2u * nkv * d;
         const float x = i < d ? PF32(pc.B).v[row + kh * d + i] : 0.0;
         const float y = norm_rope(x, pc.D, d, pc.F0, pos, pc.N4, pc.F1, true);
-        if (i < d) {
+        if (pc.N5 == 1u) {
+            const uint r34 = (pos * nkv + kh) * 34u;
+            const float uk = rht_fwd(y, i);
+            tq4_store(pc.G, r34, uk, i);
+            const float v = i < d ? PF32(pc.B).v[row + nkv * d + kh * d + i] : 0.0;
+            const float uv = rht_fwd(v, i);
+            tq4_store(pc.H, r34, uv, i);
+        } else if (i < d) {
             PF16(pc.G).v[(pos * nkv + kh) * d + i] = float16_t(y);
             PF16(pc.H).v[(pos * nkv + kh) * d + i] = float16_t(PF32(pc.B).v[row + nkv * d + kh * d + i]);
         }
@@ -86,6 +156,7 @@ void main() {
 // indexer prep. grid (n_idx_head + 1, T); A = IQK [t][(q nih*Di) | k Di], C = idx q_norm [Di], E = IQ out
 // [t][nih][Di], G = raw key cache f16 [ctx][Di]; N0 = nih, N2 = Di, N3 = pos0, N4 = n_rot; F0 = eps, F1 = base
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint hh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
     const uint nih = pc.N0, d = pc.N2, pos = pc.N3 + t;
     const uint row = t * (nih + 1u) * d;
@@ -102,6 +173,7 @@ void main() {
 // pool the blocks b0 + x (x < grid): mean of the KP raw keys -> RMSNorm(k_norm) -> RoPE at KP*b -> f16
 //   C = idx k_norm, G = raw keys f16 [ctx][Di], H = pooled f16 [ctx/KP][Di]; N2 = Di, N3 = b0, N4 = n_rot, N5 = KP
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint b = pc.N3 + gl_WorkGroupID.x, i = gl_LocalInvocationID.x, d = pc.N2, kp = pc.N5;
     float s = 0.0;
     if (i < d) {
@@ -117,6 +189,7 @@ void main() {
 // block scores. grid (ceil(N6 / 256), T); E = IQ [t][nih][Di], H = pooled f16, A = scores [t][N6 stride];
 //   N0 = nih, N2 = Di, N3 = pos0, N5 = KP, N6 = score row stride (>= blocks); F0 = 1/sqrt(Di)
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint b = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (b >= pc.N6) return;
     const uint nih = pc.N0, d = pc.N2, nv = (pc.N3 + t + 1u) / pc.N5;
@@ -167,6 +240,7 @@ void adjust_heap(uint hole, uint len, uint value) {
     push_heap(hole, top, value);
 }
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     const uint nv = (pc.N3 + t + 1u) / pc.N5, n = (pc.N3 + pc.N4) / pc.N5, k = pc.N7;
     if (nv <= k) {
@@ -202,6 +276,7 @@ void main() {
 shared float s_m[16], s_l[16];
 shared float s_acc[16][256];
 void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, kp = pc.N5;
@@ -215,15 +290,34 @@ void main() {
     [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = 0.0;
     for (uint c = sg; c <= p; c += 16u) {
         if (c < tail0 && PF32(pc.A).v[t * pc.N6 + c / kp] < thr) continue;
-        const uint ko = (c * nkv + kvh) * d + lane * 16u;
         float s = 0.0;
-        [[unroll]] for (uint r = 0; r < 16u; ++r) s += q[r] * float(PF16(pc.G).v[ko + r]);
-        s = subgroupAdd(s) * pc.F0;
-        const float mn = max(m, s);
-        const float corr = exp(m - mn), e = exp(s - mn);
-        l = l * corr + e;
-        [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = acc[r] * corr + e * float(PF16(pc.H).v[ko + r]);
-        m = mn;
+        if (pc.N4 == 1u) {
+            const uint r34 = (c * nkv + kvh) * 34u;
+            const uint kw0 = PU32(pc.G).v[r34 + lane * 2u];
+            const uint kw1 = PU32(pc.G).v[r34 + lane * 2u + 1u];
+            const float sk = PF32(pc.G).v[r34 + 32u + (lane >> 3)];
+            [[unroll]] for (uint r = 0; r < 8u; ++r) s += q[r] * TQ4_CB[(kw0 >> (r * 4u)) & 15u];
+            [[unroll]] for (uint r = 0; r < 8u; ++r) s += q[8u + r] * TQ4_CB[(kw1 >> (r * 4u)) & 15u];
+            s = subgroupAdd(s * sk) * pc.F0;
+            const float mn = max(m, s);
+            const float corr = exp(m - mn), e = exp(s - mn);
+            l = l * corr + e;
+            const uint vw0 = PU32(pc.H).v[r34 + lane * 2u];
+            const uint vw1 = PU32(pc.H).v[r34 + lane * 2u + 1u];
+            const float ev = e * PF32(pc.H).v[r34 + 32u + (lane >> 3)];
+            [[unroll]] for (uint r = 0; r < 8u; ++r) acc[r] = acc[r] * corr + ev * TQ4_CB[(vw0 >> (r * 4u)) & 15u];
+            [[unroll]] for (uint r = 0; r < 8u; ++r) acc[8u + r] = acc[8u + r] * corr + ev * TQ4_CB[(vw1 >> (r * 4u)) & 15u];
+            m = mn;
+        } else {
+            const uint ko = (c * nkv + kvh) * d + lane * 16u;
+            [[unroll]] for (uint r = 0; r < 16u; ++r) s += q[r] * float(PF16(pc.G).v[ko + r]);
+            s = subgroupAdd(s) * pc.F0;
+            const float mn = max(m, s);
+            const float corr = exp(m - mn), e = exp(s - mn);
+            l = l * corr + e;
+            [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = acc[r] * corr + e * float(PF16(pc.H).v[ko + r]);
+            m = mn;
+        }
     }
     if (lane == 0u) { s_m[sg] = m; s_l[sg] = l; }
     [[unroll]] for (uint r = 0; r < 16u; ++r) s_acc[sg][lane * 16u + r] = acc[r];
@@ -237,8 +331,10 @@ void main() {
         L += s_l[k] * w;
         o += s_acc[k][i] * w;
     }
+    float res = o / L;
+    if (pc.N4 == 1u) res = rht_inv(res, i);
     const float g = PF32(pc.F).v[(t * nh + h) * d + i];
-    PF32(pc.C).v[(t * nh + h) * d + i] = o / L * (1.0 / (1.0 + exp(-g)));
+    PF32(pc.C).v[(t * nh + h) * d + i] = res * (1.0 / (1.0 + exp(-g)));
 }
 
 #else

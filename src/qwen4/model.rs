@@ -181,9 +181,8 @@ pub struct HcMix {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Gdn {
-    pub qkv: GpuMat,
-    pub z: GpuMat,
-    /// [beta | alpha] rows
+    /// [qkv | z] rows
+    pub qkvz: Stacked,
     pub ba: Stacked,
     /// f32 [conv_dim][conv_kernel]
     pub conv: u64,
@@ -448,8 +447,7 @@ impl<'f> Loader<'f, '_> {
         let mut l = Q4Layer { attn_mix: self.hc_mix(&b("hc_attn"), true), ffn_mix: self.hc_mix(&b("hc_ffn"), true), ..Default::default() };
         if recurrent {
             l.gdn = Some(Gdn {
-                qkv: self.mat(&[&b("attn_qkv.weight")]),
-                z: self.mat(&[&b("attn_gate.weight")]),
+                qkvz: self.stacked(&b("attn_qkv.weight"), &b("attn_gate.weight")),
                 ba: self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight")),
                 conv: self.f32(&b("ssm_conv1d.weight")),
                 dt_bias: self.f32(&b("ssm_dt.bias")),
