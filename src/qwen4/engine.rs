@@ -65,34 +65,14 @@ const fn blob(k: usize) -> usize {
     k + k / 2
 }
 
-/// llama.cpp reference tensors (tools/ref_dump.cpp output): name -> (ne, data)
-pub struct RefDump {
-    dir: PathBuf,
-    shapes: HashMap<String, [usize; 4]>,
+/// qsa.comp push constants
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QsaPush {
+    addr: [u64; 8],
+    n: [u32; 8],
+    f: [f32; 4],
 }
-
-impl RefDump {
-    pub fn open(dir: &str) -> Self {
-        let dir = PathBuf::from(dir);
-        let idx = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_else(|e| die!("--ref {}: {e}", dir.display()));
-        let mut shapes = HashMap::new();
-        for line in idx.lines() {
-            let f: Vec<&str> = line.rsplitn(5, ' ').collect();
-            if f.len() == 5 {
-                let ne = [f[3], f[2], f[1], f[0]].map(|v| v.parse().unwrap_or(1));
-                shapes.insert(f[4].to_string(), ne);
-            }
-        }
-        Self { dir, shapes }
-    }
-
-    pub fn get(&self, name: &str) -> Option<Vec<f32>> {
-        self.shapes.get(name)?;
-        let b = std::fs::read(self.dir.join(format!("{name}.f32"))).ok()?;
-        Some(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
-    }
-}
-
 /// Byte offsets of the activation buffer, sized for `t` tokens.
 struct Layout {
     res: usize,
@@ -123,12 +103,25 @@ struct Layout {
     sactq: usize,
     sh: usize,
     sg: usize,
+    // QSA
+    qfull: usize,
+    kvo: usize,
+    iqk: usize,
+    q: usize,
+    qgate: usize,
+    iq: usize,
+    scores: usize,
+    thr: usize,
+    aout: usize,
+    aoutq: usize,
     logits: usize,
     total: usize,
+    /// row stride of `scores`: QSA blocks in the context
+    n_blocks: usize,
 }
 
 impl Layout {
-    fn new(m: &Q4Model, t: usize) -> Self {
+    fn new(m: &Q4Model, t: usize, n_ctx: usize) -> Self {
         let hp = &m.hp;
         let (e, hc) = (hp.n_embd, hp.hc);
         let mut off = 0usize;
@@ -164,8 +157,19 @@ impl Layout {
             sactq: take(t * blob(hp.n_ff_shexp.max(32))),
             sh: take(t * e * 4),
             sg: take(t * 4),
+            qfull: take(t * hp.n_head * 2 * hp.head_dim * 4),
+            kvo: take(t * 2 * hp.n_head_kv * hp.head_dim * 4),
+            iqk: take(t * (hp.idx_heads + 1) * hp.idx_dim * 4),
+            q: take(t * hp.n_head * hp.head_dim * 4),
+            qgate: take(t * hp.n_head * hp.head_dim * 4),
+            iq: take(t * hp.idx_heads * hp.idx_dim * 4),
+            scores: take(t * (n_ctx / hp.kpool.max(1)).max(1) * 4),
+            thr: take(t * 4),
+            aout: take(t * hp.n_head * hp.head_dim * 4),
+            aoutq: take(t * blob(hp.n_head * hp.head_dim)),
             logits: take(hp.n_vocab * 4),
             total: 0,
+            n_blocks: (n_ctx / hp.kpool.max(1)).max(1),
         };
         l.total = off;
         l
@@ -178,11 +182,23 @@ struct GdnState {
     ssm: u64,
 }
 
+/// Per-QSA-layer caches (f16): K and V [ctx][n_head_kv][head_dim], raw indexer keys [ctx][idx_dim], pooled
+/// indexer keys [ctx / kpool][idx_dim].
+struct QsaCache {
+    k: u64,
+    v: u64,
+    raw: u64,
+    pooled: u64,
+}
+
 pub struct Q4Engine {
     vk: Arc<VkContext>,
     /// owns the recurrent state that `gdn_state` addresses
     _state: VkBuffer,
     gdn_state: Vec<Option<GdnState>>,
+    _kv: VkBuffer,
+    qsa_cache: Vec<Option<QsaCache>>,
+    pub n_ctx: usize,
     saved: Vec<Option<VkBuffer>>,
     pipes: HashMap<String, Arc<VkPipeline>>,
     cb: vk::CommandBuffer,
@@ -191,15 +207,36 @@ pub struct Q4Engine {
     lay: Layout,
     ntok: usize,
     dump: Option<PathBuf>,
+    /// dump only names containing one of these (empty: all)
+    dump_only: Vec<String>,
     dump_seen: HashMap<String, usize>,
-    pub refs: Option<RefDump>,
 }
 
 impl Q4Engine {
-    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize) -> Self {
-        let lay = Layout::new(m, max_t);
-        let act = vk.alloc(lay.total, "qwen4 act", true);
+    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize, n_ctx: usize) -> Self {
         let hp = &m.hp;
+        if hp.kpool == 0 || !hp.idx_top_k.is_multiple_of(hp.kpool) || hp.head_dim != 256 || hp.idx_dim > 256 {
+            die!("qwen4exp: QSA kernels need kpool > 0 dividing top_k, head_dim 256, indexer dim <= 256");
+        }
+        let n_ctx = n_ctx.next_multiple_of(hp.kpool);
+        let lay = Layout::new(m, max_t, n_ctx);
+        let act = vk.alloc(lay.total, "qwen4 act", true);
+        let kvb = (n_ctx * hp.n_head_kv * hp.head_dim * 2).next_multiple_of(256);
+        let rawb = (n_ctx * hp.idx_dim * 2).next_multiple_of(256);
+        let poolb = (n_ctx / hp.kpool * hp.idx_dim * 2).next_multiple_of(256);
+        let per = 2 * kvb + rawb + poolb;
+        let n_qsa = hp.is_recurrent.iter().filter(|&&r| !r).count();
+        let kv = vk.alloc((n_qsa * per).max(256), "qwen4 kv", false);
+        let mut koff = kv.addr;
+        let qsa_cache = (0..hp.n_layer)
+            .map(|il| {
+                (!hp.is_recurrent[il]).then(|| {
+                    let c = QsaCache { k: koff, v: koff + kvb as u64, raw: koff + 2 * kvb as u64, pooled: koff + (2 * kvb + rawb) as u64 };
+                    koff += per as u64;
+                    c
+                })
+            })
+            .collect();
         let conv_b = (hp.conv_dim() * (hp.ssm_conv - 1) * 4).next_multiple_of(256);
         let ssm_b = (hp.ssm_v_heads * hp.ssm_state * hp.ssm_state * 4).next_multiple_of(256);
         let n_gdn = hp.is_recurrent.iter().filter(|&&r| r).count();
@@ -221,6 +258,9 @@ impl Q4Engine {
             vk,
             _state: state,
             gdn_state,
+            _kv: kv,
+            qsa_cache,
+            n_ctx,
             saved: Vec::new(),
             pipes: HashMap::new(),
             cb,
@@ -229,15 +269,17 @@ impl Q4Engine {
             lay,
             ntok: 0,
             dump: None,
+            dump_only: Vec::new(),
             dump_seen: HashMap::new(),
-            refs: None,
         }
     }
 
-    pub fn set_dump(&mut self, dir: &str) {
+    /// `only`: comma-separated name substrings to dump (empty: everything)
+    pub fn set_dump(&mut self, dir: &str, only: &str) {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| die!("--dump {dir}: {e}"));
         let _ = std::fs::remove_file(Path::new(dir).join("index.txt"));
         self.dump = Some(PathBuf::from(dir));
+        self.dump_only = only.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
     }
 
     fn at(&self, off: usize) -> u64 {
@@ -293,6 +335,9 @@ impl Q4Engine {
     /// write `n` floats per token at `off` to the dump dir as `name` (a repeated name gets ~1, ~2, ...)
     fn dump(&mut self, name: &str, off: usize, per_tok: usize) {
         let Some(dir) = self.dump.clone() else { return };
+        if !self.dump_only.is_empty() && !self.dump_only.iter().any(|f| name.contains(f.as_str())) {
+            return;
+        }
         self.sync();
         let k = self.dump_seen.entry(name.to_string()).or_insert(0);
         let full = if *k == 0 { name.to_string() } else { format!("{name}~{k}") };
@@ -579,16 +624,66 @@ impl Q4Engine {
         self.sync();
     }
 
-    /// Feed a block output from the reference dump (stages not implemented yet). The reference holds all tokens
-    /// of one ubatch; at the last layer llama.cpp keeps only the output row, so take the last `ntok` rows.
-    fn feed_ref(&mut self, name: &str, e: usize, pos0: usize) {
-        let Some(r) = self.refs.as_ref() else { die!("{name}: stage not implemented; pass --ref DIR") };
-        let Some(v) = r.get(name) else { die!("{name}: missing from the reference dump") };
-        let rows = v.len() / e;
-        let (a, n) = if rows >= pos0 + self.ntok { (pos0, self.ntok) } else { (rows - self.ntok.min(rows), self.ntok.min(rows)) };
-        let slice = v[a * e..(a + n) * e].to_vec();
-        self.sync();
-        self.write(self.lay.out + (self.ntok - n) * e * 4, &slice);
+    /// QSA full-attention token mixer on `mix` -> `out`, tokens at [pos0, pos0 + ntok)
+    fn qsa(&mut self, m: &Q4Model, il: usize, pos0: usize) {
+        let hp = &m.hp;
+        let a = m.layers[il].qsa.unwrap();
+        let (e, nh, nkv, d, nih, di, kp) = (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim, hp.idx_heads, hp.idx_dim, hp.kpool);
+        if pos0 + self.ntok > self.n_ctx {
+            die!("qwen4exp: context full ({} cells)", self.n_ctx);
+        }
+        let c = self.qsa_cache[il].as_ref().map(|c| (c.k, c.v, c.raw, c.pooled)).unwrap();
+        let (mixq, qfull, kvo, iqk, q, qgate, iq, scores, thr, aout, aoutq, out) = (
+            self.at(self.lay.mixq),
+            self.at(self.lay.qfull),
+            self.at(self.lay.kvo),
+            self.at(self.lay.iqk),
+            self.at(self.lay.q),
+            self.at(self.lay.qgate),
+            self.at(self.lay.iq),
+            self.at(self.lay.scores),
+            self.at(self.lay.thr),
+            self.at(self.lay.aout),
+            self.at(self.lay.aoutq),
+            self.at(self.lay.out),
+        );
+        let n = self.ntok as u32;
+        self.mv(&a.wq, mixq, e, qfull, nh * 2 * d);
+        self.mv(&a.wkv, mixq, e, kvo, 2 * nkv * d);
+        self.mv(&a.idx_qk, mixq, e, iqk, (nih + 1) * di);
+        self.dump(&format!("q4_qfull-{il}"), self.lay.qfull, nh * 2 * d);
+        self.dump(&format!("q4_kv-{il}"), self.lay.kvo, 2 * nkv * d);
+        self.dump(&format!("q4_iqk-{il}"), self.lay.iqk, (nih + 1) * di);
+        let base = hp.rope_base;
+        let nb = self.lay.n_blocks as u32;
+        let qp = |addr: [u64; 8], n: [u32; 8], f: [f32; 4]| QsaPush { addr, n, f };
+        let (p0, nr) = (pos0 as u32, hp.n_rot as u32);
+        let p = qp([qfull, kvo, a.q_norm, a.k_norm, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
+        self.dispatch("qsa_qk", 0, 16, &p, [(nh + nkv) as u32, n, 1]);
+        self.dump(&format!("Qcur-{il}"), self.lay.q, nh * d);
+        let p = qp([iqk, 0, a.idx_q_norm, 0, iq, 0, c.2, 0], [nih as u32, 0, di as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
+        self.dispatch("qsa_idx", 0, 16, &p, [nih as u32 + 1, n, 1]);
+        self.dump(&format!("indexer_q-{il}"), self.lay.iq, nih * di);
+        // pool the blocks this chunk completes
+        let (b0, b1) = (pos0 / kp, (pos0 + self.ntok) / kp);
+        if b1 > b0 {
+            let p = qp([0, 0, a.idx_k_norm, 0, 0, 0, c.2, c.3], [0, 0, di as u32, b0 as u32, nr, kp as u32, 0, 0], [hp.eps, base, 0.0, 0.0]);
+            self.dispatch("qsa_pool", 0, 16, &p, [(b1 - b0) as u32, 1, 1]);
+        }
+        let topn = (hp.idx_top_k / kp) as u32;
+        let nblk = ((pos0 + self.ntok) / kp).max(1) as u32;
+        let p = qp([scores, 0, 0, 0, iq, 0, 0, c.3], [nih as u32, 0, di as u32, p0, 0, kp as u32, nb, topn], [1.0 / (di as f32).sqrt(), 0.0, 0.0, 0.0]);
+        self.dispatch("qsa_score", 0, 16, &p, [nblk.div_ceil(256), n, 1]);
+        self.dump(&format!("q4_score-{il}"), self.lay.scores, nb as usize);
+        let p = qp([scores, thr, 0, 0, 0, 0, 0, 0], [0, 0, 0, p0, n, kp as u32, nb, topn], [0.0; 4]);
+        self.dispatch("qsa_select", 0, 16, &p, [n, 1, 1]);
+        self.dump(&format!("q4_sel-{il}"), self.lay.scores, nb as usize);
+        let p = qp([scores, thr, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, 0, kp as u32, nb, topn], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
+        self.dispatch("qsa_attn", 0, 16, &p, [nh as u32, n, 1]);
+        self.dump(&format!("attn_gated-{il}"), self.lay.aout, nh * d);
+        self.quant(aout, nh * d, nh * d, aoutq);
+        self.mv(&a.wo, aoutq, nh * d, out, e);
+        self.dump(&format!("attn_output-{il}"), self.lay.out, e);
     }
 
     /// Run `toks` at positions [pos0, pos0 + n); returns the last token's logits.
@@ -616,7 +711,7 @@ impl Q4Engine {
                 if l.gdn.is_some() {
                     self.gdn(m, il);
                 } else {
-                    self.feed_ref(&format!("attn_output-{il}"), e, p0);
+                    self.qsa(m, il, p0);
                 }
                 self.hc_combine(m, il as i32);
                 self.hc_mix(m, &l.ffn_mix, il as i32);

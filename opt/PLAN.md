@@ -372,3 +372,25 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - `INTEL_DEBUG=cs`: `gdn_recur_s64`, `gdn_recur_s128`, `q4x_gnorm` and all new `q4x_*` ops have 0:0 spills.
   - Pre-existing `mvq_Q4_K_n8_*` and `moe_down*_n8` variants spill (6:17 to 18:35); this is unchanged from the inkling build.
 - Not done: `gdn_chunk_xmx` (chunked WY prefill). The register-resident recurrence is exact and runs prefill sequentially per head. Chunked XMX is a prefill speed item for the real model.
+
+### B5: QSA sparse attention — kernels DONE; end-to-end KL gate assessed after B6
+- `shaders/qsa.comp`:
+  - `qsa_qk`: q / k RMSNorm + RoPE; q rounded to f16; K / V into an f16 cache.
+  - `qsa_idx`: indexer q norm + RoPE; raw indexer keys into an f16 cache.
+  - `qsa_pool`: mean of the 4 raw keys of each completed block → norm → RoPE at the block's first member → f16.
+  - `qsa_score`: Σ_h ReLU(q_h·k_b)/√128 over the visible blocks.
+  - `qsa_select`: replays llama.cpp's CPU `ggml_top_k`, i.e. libstdc++ `std::partial_sort` heap select. Scores tie, often at 0 after the ReLU, so the tie order decides which blocks are kept.
+  - `qsa_attn`: flash-style online softmax over the tail + selected blocks, 16 subgroups × 16 lanes, with the sigmoid output gate.
+- Text M-RoPE: llama.cpp expands text tokens to positions [p, p, p, 0] and the sections cover n_rot / 2, so IMRoPE equals NEOX RoPE on the first 64 dims. Checked: llama's `Qcur` = rope(`Qcur_normed`) to 1.7e-6.
+- Formula checks on llama.cpp's own intermediates (64 tokens, layer 3):
+  - K norm + rope 7.5e-7; pooled indexer keys (from f16 raw keys) 9.3e-7; indexer scores 5.7e-8.
+  - Causal attention with f16 Q/K/V 4.3e-5; gate 1.4e-7.
+- Our kernels vs a float64 re-evaluation on our own inputs: `attn_gated` 9.3e-6 / 7.0e-6 / 4.2e-6 (layers 3 / 7 / 11, 64 tokens, dense regime).
+- Sparse regime: on the 4096-token prompt, `qsa_select`'s mask matches real `std::partial_sort` (`/tmp/mq/selchk.cpp`) on every token with more than 512 visible blocks: 2045 tokens, 0 mismatches.
+- **Fixture problem:** the random-weight micro model is unstable past ~170 tokens.
+  - `ssm_a` is supposed to be −exp(A_log) < 0, but it is positive in many heads, so the delta-rule state grows exponentially. Ours overflows to NaN around token 170–340; llama.cpp's own 4096-token reference logits are all 0.
+  - For long-context tests, `/tmp/mq/micro-stable-Q4_K_M.gguf` is the same file with `ssm_a := −|ssm_a|` (9 tensors patched). llama.cpp gives finite logits on it at 4096 tokens.
+- End-to-end logits still differ (stable 4096 prompt: KL 0.378) because PLE (layer 1) is not implemented; B6 runs the KL gates for both prompt lengths.
+- Not done:
+  - `--kv tq4` for head_dim 256: the f16 cache is used.
+  - Decode-latency flatness is measured at B6, once logits are correct.

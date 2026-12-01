@@ -189,6 +189,9 @@ fn collect_variants() -> Vec<Variant> {
     for s in [64u32, 128] {
         add(format!("gdn_recur_s{s}"), "gdn_recur.comp", vec![format!("-DS={s}u")]);
     }
+    for (i, op) in ["qk", "idx", "pool", "score", "select", "attn"].iter().enumerate() {
+        add(format!("qsa_{op}"), "qsa.comp", vec![format!("-DOP={i}")]);
+    }
 
     // DFlash2 speculative drafter shaders
     add("dflash_concat_q8".into(), "dflash_concat_q8.comp", vec![]);

@@ -1,0 +1,246 @@
+#version 460
+// qwen4exp QSA (Qwen sparse attention) layer kernels, one OP per pipeline (qsa_*). Single sequence, positions
+// 0..ctx-1 in cache cells of the same index. Text M-RoPE ([p, p, p, 0] with sections summing to n_rot / 2)
+// reduces to NEOX RoPE over the first n_rot dims, which is what is applied here.
+//   QSA (llama.cpp build_qsa_sel): blocks of KP = 4 cells; a block's indexer key is the mean of its raw keys,
+//   RMS-normed and rotated to its first member. A token at p sees the complete blocks b < (p+1)/KP and its
+//   tail (the (p+1) % KP newest cells). It attends to the tail plus the TOPN best visible blocks by
+//   score = sum_h relu(q_h . key_b) / sqrt(Di) (all visible blocks when there are at most TOPN). Scores tie
+//   (often at 0 after the ReLU), so the selection replays llama.cpp's CPU top_k: libstdc++ std::partial_sort
+//   (heap select) over the block indices in order, comparing score[a] > score[b].
+// K/V and the indexer keys are stored as f16 (llama.cpp's default f16 cache).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t A, B, C, D, E, F, G, H;
+    uint N0, N1, N2, N3, N4, N5, N6, N7;
+    float F0, F1, F2, F3;
+} pc;
+
+shared float s_x[256];
+shared float s_red[32];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) t += s_red[i];
+    barrier();
+    return t;
+}
+
+float f16r(float x) { return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x; }
+
+// RMSNorm(x) * w then NEOX RoPE of the first n_rot dims at `pos`, for one row of `d` <= 256 values held one
+// per thread; returns this thread's output (threads >= d return 0)
+float norm_rope(float x, uint64_t w, uint d, float eps, uint pos, uint n_rot, float base, bool do_norm) {
+    const uint i = gl_LocalInvocationID.x;
+    if (do_norm) {
+        const float inv = 1.0 / sqrt(wg_sum(i < d ? x * x : 0.0) / float(d) + eps);
+        x = i < d ? x * inv * PF32(w).v[i] : 0.0;
+    }
+    s_x[i] = x;
+    barrier();
+    const uint half_r = n_rot / 2u;
+    float y = x;
+    if (i < n_rot) {
+        const uint k = i % half_r;
+        const float theta = float(pos) * pow(base, -2.0 * float(k) / float(n_rot));
+        const float c = cos(theta), s = sin(theta);
+        y = i < half_r ? s_x[i] * c - s_x[i + half_r] * s : s_x[i - half_r] * s + s_x[i] * c;
+    }
+    barrier();
+    return y;
+}
+
+#if OP == 0
+// q / k prep. grid (n_head + n_head_kv, T); A = Qfull [t][nh][2D] (q | gate per head), B = KV [t][(k | v) nkv*D],
+// C = q_norm [D], D = k_norm [D], E = Q out [t][nh][D] (f16-rounded), F = gate out [t][nh][D],
+// G = K cache f16 [ctx][nkv][D], H = V cache f16; N0 = nh, N1 = nkv, N2 = D, N3 = pos0, N4 = n_rot; F0 = eps, F1 = base
+void main() {
+    const uint hh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, pos = pc.N3 + t;
+    if (hh < nh) {
+        const uint base = (t * nh + hh) * 2u * d;
+        const float x = i < d ? PF32(pc.A).v[base + i] : 0.0;
+        const float y = norm_rope(x, pc.C, d, pc.F0, pos, pc.N4, pc.F1, true);
+        if (i < d) {
+            PF32(pc.E).v[(t * nh + hh) * d + i] = f16r(y);
+            PF32(pc.F).v[(t * nh + hh) * d + i] = PF32(pc.A).v[base + d + i];
+        }
+    } else {
+        const uint kh = hh - nh;
+        const uint row = t * 2u * nkv * d;
+        const float x = i < d ? PF32(pc.B).v[row + kh * d + i] : 0.0;
+        const float y = norm_rope(x, pc.D, d, pc.F0, pos, pc.N4, pc.F1, true);
+        if (i < d) {
+            PF16(pc.G).v[(pos * nkv + kh) * d + i] = float16_t(y);
+            PF16(pc.H).v[(pos * nkv + kh) * d + i] = float16_t(PF32(pc.B).v[row + nkv * d + kh * d + i]);
+        }
+    }
+}
+
+#elif OP == 1
+// indexer prep. grid (n_idx_head + 1, T); A = IQK [t][(q nih*Di) | k Di], C = idx q_norm [Di], E = IQ out
+// [t][nih][Di], G = raw key cache f16 [ctx][Di]; N0 = nih, N2 = Di, N3 = pos0, N4 = n_rot; F0 = eps, F1 = base
+void main() {
+    const uint hh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    const uint nih = pc.N0, d = pc.N2, pos = pc.N3 + t;
+    const uint row = t * (nih + 1u) * d;
+    if (hh < nih) {
+        const float x = i < d ? PF32(pc.A).v[row + hh * d + i] : 0.0;
+        const float y = norm_rope(x, pc.C, d, pc.F0, pos, pc.N4, pc.F1, true);
+        if (i < d) PF32(pc.E).v[(t * nih + hh) * d + i] = y;
+    } else if (i < d) {
+        PF16(pc.G).v[pos * d + i] = float16_t(PF32(pc.A).v[row + nih * d + i]);
+    }
+}
+
+#elif OP == 2
+// pool the blocks b0 + x (x < grid): mean of the KP raw keys -> RMSNorm(k_norm) -> RoPE at KP*b -> f16
+//   C = idx k_norm, G = raw keys f16 [ctx][Di], H = pooled f16 [ctx/KP][Di]; N2 = Di, N3 = b0, N4 = n_rot, N5 = KP
+void main() {
+    const uint b = pc.N3 + gl_WorkGroupID.x, i = gl_LocalInvocationID.x, d = pc.N2, kp = pc.N5;
+    float s = 0.0;
+    if (i < d) {
+        s = float(PF16(pc.G).v[(b * kp) * d + i]);
+        for (uint k = 1u; k < kp; ++k) { precise const float a = s + float(PF16(pc.G).v[(b * kp + k) * d + i]); s = a; }
+        s *= 1.0 / float(kp);
+    }
+    const float y = norm_rope(s, pc.C, d, pc.F0, b * kp, pc.N4, pc.F1, true);
+    if (i < d) PF16(pc.H).v[b * d + i] = float16_t(y);
+}
+
+#elif OP == 3
+// block scores. grid (ceil(N6 / 256), T); E = IQ [t][nih][Di], H = pooled f16, A = scores [t][N6 stride];
+//   N0 = nih, N2 = Di, N3 = pos0, N5 = KP, N6 = score row stride (>= blocks); F0 = 1/sqrt(Di)
+void main() {
+    const uint b = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (b >= pc.N6) return;
+    const uint nih = pc.N0, d = pc.N2, nv = (pc.N3 + t + 1u) / pc.N5;
+    float score = -1e30;
+    if (b < nv) {
+        score = 0.0;
+        for (uint h = 0; h < nih; ++h) {
+            float dot = 0.0;
+            for (uint i = 0; i < d; ++i) dot += PF32(pc.E).v[(t * nih + h) * d + i] * float(PF16(pc.H).v[b * d + i]);
+            score += max(dot, 0.0) * pc.F0;
+        }
+    }
+    PF32(pc.A).v[t * pc.N6 + b] = score;
+}
+
+#elif OP == 4
+// per-token block selection, replaying std::partial_sort(idx, idx + K, idx + n, score[a] > score[b]) as in
+// ggml's CPU top_k: heap select over the cache's n = (pos0 + ntok) / KP blocks, invisible ones at -inf.
+// Rewrites the score row as a mask (1 selected, -1 not) and sets the threshold to 0.5; when at most K blocks
+// are visible all of them are kept (threshold 0, scores untouched). Thread 0 only.
+//   A = scores [t][N6], B = threshold [t]; N3 = pos0, N5 = KP, N4 = ntok, N7 = K (<= 512); grid (T)
+shared uint hp[512];
+uint g_row;
+bool cmp(uint a, uint b) { return PF32(pc.A).v[g_row + a] > PF32(pc.A).v[g_row + b]; }
+void push_heap(uint hole, uint top, uint value) {
+    uint parent = (hole - 1u) / 2u;
+    while (hole > top && cmp(hp[parent], value)) {
+        hp[hole] = hp[parent];
+        hole = parent;
+        parent = (hole - 1u) / 2u;
+    }
+    hp[hole] = value;
+}
+void adjust_heap(uint hole, uint len, uint value) {
+    const uint top = hole;
+    uint second = hole;
+    while (second < (len - 1u) / 2u) {
+        second = 2u * (second + 1u);
+        if (cmp(hp[second], hp[second - 1u])) second--;
+        hp[hole] = hp[second];
+        hole = second;
+    }
+    if ((len & 1u) == 0u && second == (len - 2u) / 2u) {
+        second = 2u * (second + 1u);
+        hp[hole] = hp[second - 1u];
+        hole = second - 1u;
+    }
+    push_heap(hole, top, value);
+}
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint nv = (pc.N3 + t + 1u) / pc.N5, n = (pc.N3 + pc.N4) / pc.N5, k = pc.N7;
+    if (nv <= k) {
+        if (tid == 0u) PF32(pc.B).v[t] = 0.0;
+        return;
+    }
+    g_row = t * pc.N6;
+    if (tid == 0u) {
+        // invisible blocks of this chunk compare as -inf
+        for (uint b = nv; b < n; ++b) PF32(pc.A).v[g_row + b] = uintBitsToFloat(0xFF800000u);
+        for (uint i = 0; i < k; ++i) hp[i] = i;
+        if (k >= 2u) {
+            uint parent = (k - 2u) / 2u;
+            while (true) {
+                adjust_heap(parent, k, hp[parent]);
+                if (parent == 0u) break;
+                parent--;
+            }
+        }
+        for (uint i = k; i < n; ++i)
+            if (cmp(i, hp[0])) adjust_heap(0u, k, i);
+        for (uint b = 0; b < n; ++b) PF32(pc.A).v[g_row + b] = -1.0;
+        for (uint i = 0; i < k; ++i) PF32(pc.A).v[g_row + hp[i]] = 1.0;
+        PF32(pc.B).v[t] = 0.5;
+    }
+}
+
+#elif OP == 5
+// attention over the tail + the selected blocks, then the sigmoid output gate. grid (nh, T); 16 subgroups of 16
+// lanes, each lane 16 of the D = 256 dims; subgroups take cells round-robin (online softmax), merged at the end.
+//   E = Q [t][nh][D], F = gate [t][nh][D], G = K f16, H = V f16, A = scores [t][N6], B = threshold [t],
+//   C = out [t][nh*D]; N0 = nh, N1 = nkv, N2 = D (256), N3 = pos0, N5 = KP, N6 = score stride; F0 = kq scale
+shared float s_m[16], s_l[16];
+shared float s_acc[16][256];
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, kp = pc.N5;
+    const uint p = pc.N3 + t, kvh = h / (nh / nkv);
+    const uint nv = (p + 1u) / kp, tail0 = nv * kp;
+    const float thr = PF32(pc.B).v[t];
+    float q[16];
+    [[unroll]] for (uint r = 0; r < 16u; ++r) q[r] = PF32(pc.E).v[(t * nh + h) * d + lane * 16u + r];
+    float m = -1e30, l = 0.0;
+    float acc[16];
+    [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = 0.0;
+    for (uint c = sg; c <= p; c += 16u) {
+        if (c < tail0 && PF32(pc.A).v[t * pc.N6 + c / kp] < thr) continue;
+        const uint ko = (c * nkv + kvh) * d + lane * 16u;
+        float s = 0.0;
+        [[unroll]] for (uint r = 0; r < 16u; ++r) s += q[r] * float(PF16(pc.G).v[ko + r]);
+        s = subgroupAdd(s) * pc.F0;
+        const float mn = max(m, s);
+        const float corr = exp(m - mn), e = exp(s - mn);
+        l = l * corr + e;
+        [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = acc[r] * corr + e * float(PF16(pc.H).v[ko + r]);
+        m = mn;
+    }
+    if (lane == 0u) { s_m[sg] = m; s_l[sg] = l; }
+    [[unroll]] for (uint r = 0; r < 16u; ++r) s_acc[sg][lane * 16u + r] = acc[r];
+    barrier();
+    const uint i = gl_LocalInvocationID.x;
+    float M = -1e30;
+    for (uint k = 0; k < 16u; ++k) M = max(M, s_m[k]);
+    float L = 0.0, o = 0.0;
+    for (uint k = 0; k < 16u; ++k) {
+        const float w = exp(s_m[k] - M);
+        L += s_l[k] * w;
+        o += s_acc[k][i] * w;
+    }
+    const float g = PF32(pc.F).v[(t * nh + h) * d + i];
+    PF32(pc.C).v[(t * nh + h) * d + i] = o / L * (1.0 / (1.0 + exp(-g)));
+}
+
+#else
+#error "unknown OP"
+#endif

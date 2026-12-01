@@ -4,22 +4,24 @@
 //!   -p TEXT          prompt text (GGUF BPE vocabulary, no chat template)
 //!   --logits FILE    write the last prompt token's logits (f32) and exit
 //!   --dump DIR       write intermediate activations under llama.cpp's names (compare: tools/cmp_dump.py)
-//!   --ref DIR        llama.cpp dump (tools/ref_dump.cpp) feeding stages that are not implemented yet
+//!   --dump-only L    comma-separated name substrings to dump (default: all)
+//!   -c N             context cells (default 8192, at least the prompt plus -n)
 //!   -n N             greedy-generate N tokens after the prompt
 //!   --ubatch N       prompt tokens per forward pass (default 512)
 //!   --load-only      load the weights, report memory, exit
 use crate::die;
-use crate::qwen4::engine::{Q4Engine, RefDump};
+use crate::qwen4::engine::Q4Engine;
 use crate::qwen4::model::Q4Model;
 use crate::tokenizer::Tokenizer;
 use crate::vk::VkContext;
 
 pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut load_only = false;
-    let (mut ids_path, mut prompt, mut logits_path, mut dump, mut refs) =
-        (String::new(), String::new(), String::new(), String::new(), String::new());
+    let (mut ids_path, mut prompt, mut logits_path, mut dump) = (String::new(), String::new(), String::new(), String::new());
+    let mut dump_only = String::new();
     let mut n_gen = 0usize;
     let mut ubatch = 512usize;
+    let mut n_ctx = 8192usize;
     let mut i = 1;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -35,7 +37,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "-p" => prompt = next(),
             "--logits" => logits_path = next(),
             "--dump" => dump = next(),
-            "--ref" => refs = next(),
+            "--dump-only" => dump_only = next(),
+            "-c" => n_ctx = next().parse().unwrap_or_else(|_| die!("-c: not a number")),
             "-n" => n_gen = next().parse().unwrap_or_else(|_| die!("-n: not a number")),
             "--ubatch" => ubatch = next().parse().unwrap_or_else(|_| die!("--ubatch: not a number")),
             "--load-only" => load_only = true,
@@ -67,12 +70,9 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     if ids.is_empty() {
         die!("qwen4exp: empty prompt");
     }
-    let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096));
+    let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx.max(ids.len() + n_gen));
     if !dump.is_empty() {
-        e.set_dump(&dump);
-    }
-    if !refs.is_empty() {
-        e.refs = Some(RefDump::open(&refs));
+        e.set_dump(&dump, &dump_only);
     }
     let t0 = crate::util::now_s();
     let mut logits = e.forward(&m, &ids, 0);
