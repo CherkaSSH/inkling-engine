@@ -630,7 +630,12 @@ impl Q4Model {
             let al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
             let mut ld = Loader { files: mfiles, al: Some(al), used: BTreeSet::new(), est: 0, stream_experts: false, q8_bf16: opts.q8_bf16, expert_src: Vec::new(), total };
             let (layer, head) = ld.mtp(&hp, hp.n_layer);
-            let unmapped: Vec<&str> = f.tensors.iter().map(|t| t.name.as_str()).filter(|n| !ld.used.contains(*n)).collect();
+            let unmapped: Vec<&str> = f
+                .tensors
+                .iter()
+                .map(|t| t.name.as_str())
+                .filter(|n| !ld.used.contains(*n) && !matches!(*n, "token_embd.weight" | "output.weight"))
+                .collect();
             if !unmapped.is_empty() {
                 die!("qwen4exp: {p}: {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
             }
