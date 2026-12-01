@@ -13,6 +13,7 @@
 //!   --think          let the model think (default: empty <think></think> block)
 //!   --mtp PATH       native MTP sidecar GGUF (blk.{n_layer}.*): speculative decoding with MTP drafts
 //!   --draft-conf P   MTP confidence-gated early exit: stop chaining drafts when top-1 prob < P (default 0 = off)
+//!   --suffix         CPU prompt-lookup (n-gram suffix) drafting before MTP fallback (lossless; works with or without --mtp)
 //!   --draft N        most MTP drafts per step (default 6; adapts per step to the accepted length; 0 = plain decoding)
 //!   --draft-full-head  MTP drafts read the target LM head (default: a Q4_K copy, half the bytes)
 //!   --ubatch N       prompt tokens per forward pass (default 512)
@@ -54,6 +55,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut think = false;
     let mut spec_k = 0usize;
     let mut draft_conf: f32 = 0.0;
+    let mut use_suffix = false;
     let mut draft_k = 6usize;
     let mut i = 1;
     while i < argv.len() {
@@ -108,6 +110,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
                 let s = next();
                 draft_conf = s.parse().unwrap_or_else(|_| die!("--draft-conf: bad float {s}"));
             }
+            "--suffix" => use_suffix = true,
             "--draft-full-head" => opts.draft_full_head = true,
             _ => die!("qwen4exp: unknown option {a}"),
         }
@@ -142,7 +145,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             e.set_trace(&trace_path);
         }
         eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
-        return run_chat(&m, &mut e, &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k, draft_conf);
+        return run_chat(&m, &mut e, &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k, draft_conf, use_suffix);
     }
     let tok = (!prompt.is_empty() || n_gen > 0).then(|| Tokenizer::load(&m.files[0]));
     let ids: Vec<i32> = if !ids_path.is_empty() {
@@ -188,7 +191,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         e.enable_profile();
     }
     let mut pos = ids.len();
-    let st = decode(&m, &mut e, logits, &mut pos, n_gen, draft_k, draft_conf, &|_| false, &mut |t| {
+    let st = decode(&m, &mut e, logits, &ids, &mut pos, n_gen, draft_k, draft_conf, use_suffix, &|_| false, &mut |t| {
         out.push(t);
         if let Some(tk) = tok.as_ref() {
             use std::io::Write;
@@ -252,7 +255,8 @@ fn mem_report() -> String {
 
 /// Multi-turn greedy chat (ChatML). `path`: one user message per line (`\n` escapes a newline), `-` = stdin.
 /// Each reply runs until `<|im_end|>` or `max_new` tokens; the KV cache and recurrent state carry across turns.
-fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bool, draft_k: usize, draft_conf: f32) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bool, draft_k: usize, draft_conf: f32, use_suffix: bool) -> i32 {
     use std::io::{BufRead, Write};
     let tok = Tokenizer::load(&m.files[0]);
     let im_end = tok.find("<|im_end|>");
@@ -263,6 +267,7 @@ fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bo
         Box::new(std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|err| die!("--chat {path}: {err}"))))
     };
     let mut pos = 0usize;
+    let mut hist: Vec<i32> = Vec::new();
     for (turn, line) in reader.lines().enumerate() {
         let line = line.unwrap_or_else(|err| die!("--chat: {err}"));
         if line.trim().is_empty() {
@@ -285,13 +290,17 @@ fn run_chat(m: &Q4Model, e: &mut Q4Engine, path: &str, max_new: usize, think: bo
         e.reset_expert_stats();
         let t0 = now_s();
         println!("### user\n{}\n### assistant", if msg.len() > 400 { format!("{}... [{} chars]", &msg[..msg.floor_char_boundary(300)], msg.len()) } else { msg.clone() });
-        let st = decode(m, e, logits, &mut pos, max_new, draft_k, draft_conf, &|t| t == im_end || t == eos, &mut |t| {
+        hist.extend_from_slice(&ids);
+        let turn_hist = hist.clone();
+        let st = decode(m, e, logits, &turn_hist, &mut pos, max_new, draft_k, draft_conf, use_suffix, &|t| t == im_end || t == eos, &mut |t| {
+            hist.push(t);
             print!("{}", tok.decode(t));
             let _ = std::io::stdout().flush();
         });
         let n = st.tokens;
         // close the turn as the template does: the reply ends with <|im_end|>
         let close = tok.encode("<|im_end|>", true);
+        hist.extend_from_slice(&close);
         e.forward(m, &close, pos);
         pos += close.len();
         let dt = now_s() - t0;
@@ -314,6 +323,7 @@ struct DecodeStats {
     steps: usize,
     drafted: usize,
     accepted: usize,
+    suffix_steps: usize,
     draft_s: f64,
     verify_s: f64,
 }
@@ -323,8 +333,9 @@ impl DecodeStats {
         if self.steps == 0 {
             return String::new();
         }
+        let suf = if self.suffix_steps > 0 { format!(", suffix {}/{} steps", self.suffix_steps, self.steps) } else { String::new() };
         format!(
-            ", MTP {:.2} tok/step, {}/{} drafts accepted ({:.0}%), draft {:.2} s, verify {:.2} s",
+            ", spec {:.2} tok/step, {}/{} drafts accepted ({:.0}%){suf}, draft {:.2} s, verify {:.2} s",
             self.tokens as f64 / self.steps as f64,
             self.accepted,
             self.drafted,
@@ -333,6 +344,29 @@ impl DecodeStats {
             self.verify_s
         )
     }
+}
+
+/// CPU prompt-lookup (n-gram suffix) drafter: find the latest earlier occurrence of the last 3..=5 tokens
+/// in `hist` and return up to `max_k` following tokens.
+fn suffix_draft(hist: &[i32], max_k: usize, min_pat: usize) -> Option<Vec<i32>> {
+    let n = hist.len();
+    if n <= min_pat || max_k == 0 {
+        return None;
+    }
+    for pat_len in (min_pat..=5.min(n - 1)).rev() {
+        let pat = &hist[n - pat_len..n];
+        let max_start = n - pat_len - 1;
+        for s in (0..=max_start).rev() {
+            if &hist[s..s + pat_len] == pat {
+                let start = s + pat_len;
+                let end = (start + max_k).min(n);
+                if end > start {
+                    return Some(hist[start..end].to_vec());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Greedy decoding from `logits` (the prediction for position `*pos`) until `stop` or `max_new` tokens. Every emitted
@@ -344,16 +378,19 @@ fn decode(
     m: &Q4Model,
     e: &mut Q4Engine,
     mut logits: Vec<f32>,
+    prompt_hist: &[i32],
     pos: &mut usize,
     max_new: usize,
     draft_k: usize,
     draft_conf: f32,
+    use_suffix: bool,
     stop: &dyn Fn(i32) -> bool,
     emit: &mut dyn FnMut(i32),
 ) -> DecodeStats {
     let mut st = DecodeStats::default();
     let k = draft_k.min(crate::qwen4::engine::MAX_VERIFY - 1);
-    if m.mtp.is_none() || k == 0 {
+    let has_spec = (m.mtp.is_some() || use_suffix) && k > 0;
+    if !has_spec {
         while st.tokens < max_new {
             let next = argmax(&logits);
             if stop(next) {
@@ -371,6 +408,8 @@ fn decode(
     if stop(x) || max_new == 0 {
         return st;
     }
+    let mut hist = prompt_hist.to_vec();
+    hist.push(x);
     emit(x);
     st.tokens = 1;
     if st.tokens == max_new {
@@ -380,11 +419,53 @@ fn decode(
     }
     // draft length adapts per step: one more after a fully accepted step, else one past the accepted prefix
     let mut kc = k;
-    let td = now_s();
-    let mut drafts = e.draft(m, &[x], *pos, kc, false, draft_conf);
-    st.draft_s += now_s() - td;
+    let get_drafts = |e: &mut Q4Engine, hist: &[i32], mtp_toks: &[i32], mtp_pos: usize, from_res: bool, kc: usize, st: &mut DecodeStats| -> Vec<i32> {
+        if use_suffix
+            && let Some(d) = suffix_draft(hist, kc, if m.mtp.is_some() { 5 } else { 3 })
+        {
+            st.suffix_steps += 1;
+            if m.mtp.is_some() {
+                let td = now_s();
+                e.mtp_advance(m, mtp_toks, mtp_pos, from_res);
+                st.draft_s += now_s() - td;
+            }
+            return d;
+        }
+        if m.mtp.is_some() {
+            let td = now_s();
+            let d = e.draft(m, mtp_toks, mtp_pos, kc, from_res, draft_conf);
+            st.draft_s += now_s() - td;
+            d
+        } else {
+            Vec::new()
+        }
+    };
+    let mut drafts = get_drafts(e, &hist, &[x], *pos, false, kc, &mut st);
     loop {
         let kd = drafts.len();
+        if kd == 0 {
+            // suffix-only miss: single-token forward
+            let tv = now_s();
+            let lg = e.forward(m, &[x], *pos);
+            st.verify_s += now_s() - tv;
+            *pos += 1;
+            st.steps += 1;
+            let next = argmax(&lg);
+            if stop(next) || st.tokens == max_new {
+                return st;
+            }
+            hist.push(next);
+            emit(next);
+            st.tokens += 1;
+            if st.tokens == max_new {
+                e.forward(m, &[next], *pos);
+                *pos += 1;
+                return st;
+            }
+            x = next;
+            drafts = get_drafts(e, &hist, &[x], *pos, false, k, &mut st);
+            continue;
+        }
         let mut batch = vec![x];
         batch.extend_from_slice(&drafts);
         let tv = now_s();
@@ -406,6 +487,7 @@ fn decode(
         let keep = 1 + s.min(a);
         e.commit(m, keep);
         for &t in &cand[..s] {
+            hist.push(t);
             emit(t);
         }
         st.tokens += s;
@@ -421,9 +503,7 @@ fn decode(
         }
         x = bonus;
         kc = if a == kd { (kd + 1).min(k) } else { (a + 1).min(k) };
-        let td = now_s();
-        drafts = e.draft(m, &cand, p0 + 1, kc, true, draft_conf);
-        st.draft_s += now_s() - td;
+        drafts = get_drafts(e, &hist, &cand, p0 + 1, true, kc, &mut st);
     }
 }
 

@@ -1668,6 +1668,20 @@ impl Q4Engine {
         out
     }
 
+    /// Keep MTP KV cache and `mtp_hprev` in sync after a CPU-suffix step (no LM head, no chaining).
+    pub fn mtp_advance(&mut self, m: &Q4Model, toks: &[i32], pos0: usize, from_res: bool) {
+        let he = m.hp.hc * m.hp.n_embd;
+        let (n, row) = (toks.len(), he * 4);
+        let (h, hprev, res) = (self.lay.mtp_h, self.lay.mtp_hprev, self.lay.res);
+        if from_res {
+            self.copy_act(res, h, n * row);
+            self.copy_act(res + (n - 1) * row, hprev, row);
+        } else {
+            self.copy_act(hprev, h, row);
+        }
+        self.mtp_pass(m, toks, self.at(h), pos0, false);
+    }
+
     /// Run `toks` at positions [pos0, pos0 + n); returns the last token's logits.
     pub fn forward(&mut self, m: &Q4Model, toks: &[i32], pos0: usize) -> Vec<f32> {
         self.forward_out(m, toks, pos0, 1)
