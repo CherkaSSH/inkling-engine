@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::die;
-use crate::gguf::{GgufFile, GgufTensor, T_BF16, T_F32, T_Q8_0, qtype, row_bytes};
+use crate::gguf::{GgufFile, GgufTensor, T_BF16, T_F32, T_Q4_K, T_Q8_0, qtype, row_bytes};
 use crate::model::{
     Allocator, CHUNK_BYTES, Chunk, GpuMat, align256, dense_alloc, dequant_row, has_gpu_kernel, mat_plane_sizes,
-    upload_mat, upload_mat_q8,
+    requant_rows_q4k, upload_mat, upload_mat_q8,
 };
 use crate::util::now_s;
 use crate::vk::VkContext;
@@ -169,13 +169,14 @@ impl Q4Params {
     }
 }
 
-/// One hyper-connection mixer: grouped RMSNorm gamma [hc * n_embd], low-rank down / up, optional per-stream inject.
+/// One hyper-connection mixer: grouped RMSNorm gamma [hc * n_embd], low-rank down (with the per-stream inject rows
+/// stacked after it when `inject`: one matvec of hc_rank + hc rows), up.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HcMix {
     pub norm: u64,
-    pub down: GpuMat,
+    pub down: Stacked,
     pub up: GpuMat,
-    pub inject: Option<GpuMat>,
+    pub inject: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -255,13 +256,29 @@ pub struct ExpertSrc {
     pub down: GgufTensor,
 }
 
+/// Native MTP draft block (`blk.{n_layer}.nextn.*`): the layer itself is `layers[n_layer]`.
+///   x = eh_proj . [rms(e) * enorm ; rms(h_s) * hnorm_s] per hc stream s (e: next token's embedding, h: trunk residual)
+///   -> QSA + MoE layer -> head mixer (`head_mix`) -> LM head
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MtpHead {
+    pub eh_proj: GpuMat,
+    pub enorm: u64,
+    /// [hc][n_embd]
+    pub hnorm: u64,
+    pub head_mix: HcMix,
+}
+
 pub struct Q4Model {
     pub hp: Q4Params,
-    /// the GGUF and its split shards (`-0000N-of-0000M`), shard 0 first
+    /// the GGUF and its split shards (`-0000N-of-0000M`), shard 0 first; then the MTP sidecar if any
     pub files: Vec<GgufFile>,
+    /// trunk layers 0..n_layer, then the MTP layer when `mtp` is set
     pub layers: Vec<Q4Layer>,
     pub head_mix: HcMix,
     pub output: GpuMat,
+    pub mtp: Option<MtpHead>,
+    /// Q4_K copy of the LM head for MTP drafts (None: drafts use `output`)
+    pub draft_head: Option<GpuMat>,
     pub tok_embd: (usize, GgufTensor),
     pub ple_table: Option<(usize, GgufTensor)>,
     /// routed experts left on the SSD (empty when resident)
@@ -384,12 +401,10 @@ impl<'f> Loader<'f, '_> {
     }
 
     fn hc_mix(&mut self, p: &str, inject: bool) -> HcMix {
-        HcMix {
-            norm: self.f32(&format!("{p}_norm.weight")),
-            down: self.mat(&[&format!("{p}_down.weight")]),
-            up: self.mat(&[&format!("{p}_up.weight")]),
-            inject: inject.then(|| self.mat(&[&format!("{p}_inject.weight")])),
-        }
+        let norm = self.f32(&format!("{p}_norm.weight"));
+        let (dn, inj) = (format!("{p}_down.weight"), format!("{p}_inject.weight"));
+        let down = if inject { self.stacked(&dn, &inj) } else { Stacked { a: self.mat(&[&dn]), b: GpuMat::default() } };
+        HcMix { norm, down, up: self.mat(&[&format!("{p}_up.weight")]), inject }
     }
 
     /// routed experts of one layer: uploaded, or (streaming) plane geometry only plus their file tensors
@@ -425,53 +440,71 @@ impl<'f> Loader<'f, '_> {
     }
 
     fn layers(&mut self, hp: &Q4Params) -> Vec<Q4Layer> {
-        let mut layers = Vec::with_capacity(hp.n_layer);
-        for il in 0..hp.n_layer {
-            let b = |s: &str| format!("blk.{il}.{s}");
-            let mut l = Q4Layer { attn_mix: self.hc_mix(&b("hc_attn"), true), ffn_mix: self.hc_mix(&b("hc_ffn"), true), ..Default::default() };
-            if hp.is_recurrent[il] {
-                l.gdn = Some(Gdn {
-                    qkv: self.mat(&[&b("attn_qkv.weight")]),
-                    z: self.mat(&[&b("attn_gate.weight")]),
-                    ba: self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight")),
-                    conv: self.f32(&b("ssm_conv1d.weight")),
-                    dt_bias: self.f32(&b("ssm_dt.bias")),
-                    a: self.f32(&b("ssm_a")),
-                    norm: self.f32(&b("ssm_norm.weight")),
-                    out: self.mat(&[&b("ssm_out.weight")]),
-                });
-            } else {
-                l.qsa = Some(Qsa {
-                    wq: self.mat(&[&b("attn_q.weight")]),
-                    wkv: self.stacked(&b("attn_k.weight"), &b("attn_v.weight")),
-                    q_norm: self.f32(&b("attn_q_norm.weight")),
-                    k_norm: self.f32(&b("attn_k_norm.weight")),
-                    wo: self.mat(&[&b("attn_output.weight")]),
-                    idx_qk: self.stacked(&b("indexer.q_proj.weight"), &b("indexer.k_proj.weight")),
-                    idx_q_norm: self.f32(&b("indexer.q_norm.weight")),
-                    idx_k_norm: self.f32(&b("indexer.k_norm.weight")),
-                });
-            }
-            if hp.ple.as_ref().is_some_and(|p| p.layer == il) {
-                l.ple = Some(Ple {
-                    key: self.mat(&[&b("ple_key.weight")]),
-                    value: self.mat(&[&b("ple_value.weight")]),
-                    norm_key: self.f32(&b("ple_norm_key.weight")),
-                    norm_query: self.f32(&b("ple_norm_query.weight")),
-                    norm_conv: self.f32(&b("ple_norm_conv.weight")),
-                    conv: self.f32(&b("ple_conv1d.weight")),
-                });
-            }
-            l.router = self.f32(&b("ffn_gate_inp.weight"));
-            (l.exp_gu, l.exp_down) = self.experts(il);
-            if self.has(&b("ffn_up_shexp.weight")) {
-                l.sh_gu = self.stacked(&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight"));
-                l.sh_down = self.mat(&[&b("ffn_down_shexp.weight")]);
-                l.sh_gate = self.f32(&b("ffn_gate_inp_shexp.weight"));
-            }
-            layers.push(l);
+        (0..hp.n_layer).map(|il| self.layer(hp, il, hp.is_recurrent[il])).collect()
+    }
+
+    fn layer(&mut self, hp: &Q4Params, il: usize, recurrent: bool) -> Q4Layer {
+        let b = |s: &str| format!("blk.{il}.{s}");
+        let mut l = Q4Layer { attn_mix: self.hc_mix(&b("hc_attn"), true), ffn_mix: self.hc_mix(&b("hc_ffn"), true), ..Default::default() };
+        if recurrent {
+            l.gdn = Some(Gdn {
+                qkv: self.mat(&[&b("attn_qkv.weight")]),
+                z: self.mat(&[&b("attn_gate.weight")]),
+                ba: self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight")),
+                conv: self.f32(&b("ssm_conv1d.weight")),
+                dt_bias: self.f32(&b("ssm_dt.bias")),
+                a: self.f32(&b("ssm_a")),
+                norm: self.f32(&b("ssm_norm.weight")),
+                out: self.mat(&[&b("ssm_out.weight")]),
+            });
+        } else {
+            l.qsa = Some(Qsa {
+                wq: self.mat(&[&b("attn_q.weight")]),
+                wkv: self.stacked(&b("attn_k.weight"), &b("attn_v.weight")),
+                q_norm: self.f32(&b("attn_q_norm.weight")),
+                k_norm: self.f32(&b("attn_k_norm.weight")),
+                wo: self.mat(&[&b("attn_output.weight")]),
+                idx_qk: self.stacked(&b("indexer.q_proj.weight"), &b("indexer.k_proj.weight")),
+                idx_q_norm: self.f32(&b("indexer.q_norm.weight")),
+                idx_k_norm: self.f32(&b("indexer.k_norm.weight")),
+            });
         }
-        layers
+        if hp.ple.as_ref().is_some_and(|p| p.layer == il) {
+            l.ple = Some(Ple {
+                key: self.mat(&[&b("ple_key.weight")]),
+                value: self.mat(&[&b("ple_value.weight")]),
+                norm_key: self.f32(&b("ple_norm_key.weight")),
+                norm_query: self.f32(&b("ple_norm_query.weight")),
+                norm_conv: self.f32(&b("ple_norm_conv.weight")),
+                conv: self.f32(&b("ple_conv1d.weight")),
+            });
+        }
+        l.router = self.f32(&b("ffn_gate_inp.weight"));
+        (l.exp_gu, l.exp_down) = self.experts(il);
+        if self.has(&b("ffn_up_shexp.weight")) {
+            l.sh_gu = self.stacked(&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight"));
+            l.sh_down = self.mat(&[&b("ffn_down_shexp.weight")]);
+            l.sh_gate = self.f32(&b("ffn_gate_inp_shexp.weight"));
+        }
+        l
+    }
+
+    /// The MTP block `blk.{il}`: one QSA + MoE layer (experts resident) and the nextn input/output projections
+    fn mtp(&mut self, hp: &Q4Params, il: usize) -> (Q4Layer, MtpHead) {
+        let l = self.layer(hp, il, false);
+        let b = |s: &str| format!("blk.{il}.nextn.{s}");
+        let head = MtpHead {
+            eh_proj: self.mat(&[&b("eh_proj.weight")]),
+            enorm: self.f32(&b("enorm.weight")),
+            hnorm: self.f32(&b("hnorm.weight")),
+            head_mix: HcMix {
+                norm: self.f32(&b("hc_head_norm.weight")),
+                down: Stacked { a: self.mat(&[&b("hc_head_down.weight")]), b: GpuMat::default() },
+                up: self.mat(&[&b("hc_head_up.weight")]),
+                inject: false,
+            },
+        };
+        (l, head)
     }
 
     fn head(&mut self) -> (HcMix, GpuMat) {
@@ -511,13 +544,17 @@ fn open_shards(path: &str) -> Vec<GgufFile> {
 }
 
 /// Expert placement: resident on the GPU, or streamed from the SSD through a slot cache of this many MiB.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Q4Options {
     /// `Some(mib)`: stream routed experts through a cache of `mib` MiB; `None`: stream only when the experts do not
     /// fit `RESIDENT_EXPERT_MAX`, through a cache sized by `Q4Engine::new`
     pub moe_cache_mib: Option<usize>,
     /// store BF16 matrices as Q8_0 (types without a GPU kernel are always Q8_0)
     pub q8_bf16: bool,
+    /// MTP sidecar GGUF (`blk.{n_layer}.*`), loaded resident
+    pub mtp: Option<String>,
+    /// drafts read the target's LM head instead of a Q4_K copy
+    pub draft_full_head: bool,
 }
 
 /// Largest routed-expert total kept resident without `--moe-cache`.
@@ -526,7 +563,7 @@ const RESIDENT_EXPERT_MAX: usize = 8 << 30;
 impl Q4Model {
     pub fn load(path: &str, vk: Arc<VkContext>, verbose: bool, opts: Q4Options) -> Self {
         let t0 = now_s();
-        let files = open_shards(path);
+        let mut files = open_shards(path);
         if Arch::of(&files[0]) != Arch::Qwen4Exp {
             die!("{path}: not a qwen4exp model");
         }
@@ -578,6 +615,51 @@ impl Q4Model {
         if !unmapped.is_empty() {
             die!("qwen4exp: {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
         }
+        let (mut layers, mut gpu_bytes, mut est) = (layers, gpu_bytes, est);
+        let mtp = opts.mtp.as_ref().map(|p| {
+            let f = GgufFile::open(p);
+            let key = |k: &str| format!("qwen4exp.{k}");
+            if Arch::of(&f) != Arch::Qwen4Exp
+                || f.get_int_or(&key("nextn_predict_layers"), 0) != 1
+                || f.get_int(&key("block_count")) as usize != hp.n_layer + 1
+            {
+                die!("{p}: not a one-block qwen4exp MTP sidecar for this {}-layer model", hp.n_layer);
+            }
+            let mfiles = std::slice::from_ref(&f);
+            let mut ld = Loader { files: mfiles, al: None, used: BTreeSet::new(), est: 0, stream_experts: false, q8_bf16: opts.q8_bf16, expert_src: Vec::new(), total: 0 };
+            ld.mtp(&hp, hp.n_layer);
+            let total = ld.est;
+            let al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
+            let mut ld = Loader { files: mfiles, al: Some(al), used: BTreeSet::new(), est: 0, stream_experts: false, q8_bf16: opts.q8_bf16, expert_src: Vec::new(), total };
+            let (layer, head) = ld.mtp(&hp, hp.n_layer);
+            let unmapped: Vec<&str> = f.tensors.iter().map(|t| t.name.as_str()).filter(|n| !ld.used.contains(*n)).collect();
+            if !unmapped.is_empty() {
+                die!("qwen4exp: {p}: {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
+            }
+            est += total;
+            layers.push(layer);
+            (f, head)
+        });
+        // drafts read a Q4_K copy of the LM head (about half the bytes of the target's head); targets keep `output`
+        let draft_head = (mtp.is_some() && !opts.draft_full_head).then(|| {
+            let name = if find(&files, "output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+            let (_, f, t) = find(&files, name).unwrap();
+            let (k, rows) = (t.ne[0] as u32, t.ne[1] as usize);
+            if !k.is_multiple_of(256) {
+                die!("qwen4exp: {name}: K={k} cannot hold a Q4_K draft head");
+            }
+            let bytes = rows * (k as usize / 256) * 144;
+            let mut al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
+            al.min_chunk = bytes;
+            let (q, host) = al.alloc(bytes);
+            requant_rows_q4k(f, t, rows, host);
+            est += align256(bytes);
+            GpuMat { ty: T_Q4_K, k, m: rows as u32, q, blk_row: k / 256, es_q: bytes as u64, ..Default::default() }
+        });
+        let mtp = mtp.map(|(f, head)| {
+            files.push(f);
+            head
+        });
         // the upload read the dense weights through the page cache; release it, and keep kernel readahead
         // out of the random PLE row gathers
         for f in &files {
@@ -623,7 +705,7 @@ impl Q4Model {
                 now_s() - t0
             );
         }
-        Self { hp, files, layers, head_mix, output, tok_embd, ple_table, expert_src, gpu_bytes, est_bytes: est, _pool: pool }
+        Self { hp, files, layers, head_mix, output, mtp, draft_head, tok_embd, ple_table, expert_src, gpu_bytes, est_bytes: est, _pool: pool }
     }
 
     /// f32 token embedding row (dequantized on the CPU from the mmap)

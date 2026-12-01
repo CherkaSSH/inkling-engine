@@ -8,6 +8,9 @@ layout(push_constant) uniform PC {
     uint64_t A, B, C, D;
     uint N0, N1, N2, N3;
     float F0, F1;
+    // speculative verification (conv ops): the history after token t < nsnap also goes to SNAP + t * snap_stride
+    uint64_t SNAP;
+    uint snap_stride, nsnap;
 } pc;
 
 shared float s_red[32];
@@ -129,6 +132,10 @@ void main() {
         for (uint k = 0; k + 2u < K; ++k) hist[k] = hist[k + 1u];
         hist[K - 2u] = x;
         PF32(pc.C).v[t * pc.N0 + c] = s / (1.0 + exp(-s));
+        if (t < pc.nsnap) {
+            const uint64_t ss = pc.SNAP + uint64_t(t) * pc.snap_stride;
+            for (uint k = 0; k + 1u < K; ++k) PF32(ss).v[c * (K - 1u) + k] = hist[k];
+        }
     }
     for (uint k = 0; k + 1u < K; ++k) PF32(pc.D).v[c * (K - 1u) + k] = hist[k];
 }
@@ -275,6 +282,10 @@ void main() {
         for (uint j = 0; j + 1u < H; ++j) hist[j] = hist[j + 1u];
         hist[H - 1u] = x;
         PF32(pc.A).v[o] = s / (1.0 + exp(-s));
+        if (t < pc.nsnap) {
+            const uint64_t ss = pc.SNAP + uint64_t(t) * pc.snap_stride;
+            for (uint j = 0; j < H; ++j) PF32(ss).v[c * H + j] = hist[j];
+        }
     }
     for (uint j = 0; j < H; ++j) PF32(pc.D).v[c * H + j] = hist[j];
 }
@@ -302,6 +313,15 @@ void main() {
         s = a;
     }
     PF32(pc.C).v[t * pc.N0 + c] = s;
+}
+
+#elif OP == 18
+// MTP input rows: Y[t][s] = [ A[t][0..N0) ; B[t][s][0..N0) ] (2 * N0 wide), s < N1; grid (ceil(2 N0/256), N1, tokens)
+void main() {
+    const uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    if (i >= 2u * pc.N0) return;
+    const float v = i < pc.N0 ? PF32(pc.A).v[t * pc.N0 + i] : PF32(pc.B).v[(t * pc.N1 + s) * pc.N0 + i - pc.N0];
+    PF32(pc.C).v[(t * pc.N1 + s) * 2u * pc.N0 + i] = v;
 }
 
 #else

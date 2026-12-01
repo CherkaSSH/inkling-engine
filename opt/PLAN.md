@@ -455,3 +455,39 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - The lossy `stream_standin` speed tier.
   - An mvq bandwidth fix.
   - Fusing hc_down + hc_inject.
+
+### Decode bandwidth investigation (after B7)
+- `--kbench` (qwen4) times each decode matvec class back to back over all layers. Isolated, the kernels reach 85–104 GB/s: gdn_qkv 98, gdn_out 100, LM head 104, hc_down 92, hc_up 90. So the mvq kernels are not the bottleneck; the current launch shapes are within about 5% of the best.
+- In real decode the same kernels run 1.5–3× slower:
+  - Inserting idle gaps (sync + sleep 0.3–2 ms between dispatches) halves isolated bandwidth to about 50 GB/s. The per-MoE-layer sync (routing readback for streaming) leaves the GPU idle and costs ramp-up.
+  - About 2000 dispatches per token at a ~10 µs floor each.
+  - GPU clock during decode stays mostly 1.8–2.25 GHz (sampled `gt_act_freq_mhz`), so frequency scaling is not the main cause.
+- Fix applied: hc_down and hc_inject are now one row-stacked matvec (`HcMix.down: Stacked`, output `lodi` [t][hc_rank + hc]). The inject alone was 0.15 ms × 96 per token. Plain decode went 5.8–6.9 → 6.0–7.6 tok/s, with bit-identical output.
+- A BF16 matvec with f32 activations was tried and reverted (no consistent KL gain, 8% slower).
+
+### B8: native MTP speculative decoding — DONE (gate met on coding; memory note)
+- `--mtp PATH` loads the sidecar (`unsloth/Qwen3.8-Flash-Next-GGUF` `MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`) resident as `layers[n_layer]` plus `MtpHead` (eh_proj, enorm, hnorm, nextn hc_head mixer), about 1.6 GiB.
+- A Q4_K copy of the LM head serves as the draft head (357 MB; `--draft-full-head` turns it off).
+- MTP row p reads (h_{p-1}, tok_p) at position p:
+  - h is the trunk's hc-wide residual before the head mixer.
+  - x = eh_proj · [rms(e)·enorm ; rms(h_s)·hnorm_s] per stream, then a QSA + MoE layer, then the nextn head mixer and LM head.
+  - Prompts and plain decode ingest every committed token into the MTP KV (16-row slices).
+  - Drafts chain on the MTP residual.
+- Verification: `Q4Engine::verify` runs pending + drafts (≤ 8 tokens) through the trunk on the DP4A path, which is bit-identical to single-token decode.
+  - `gdn_recur`, `q4x_gdn_conv` and `q4x_ple_conv` write a per-token snapshot of the recurrent state when `nsnap > 0`.
+  - `commit(k)` copies snapshot k-1 back and restores the PLE token history; QSA caches need no rollback.
+  - `--spec-selftest K` checks verify/commit against plain decode with deliberately corrupted drafts. Micro and real model: identical tokens, max |logit diff| 0.
+- Adaptive draft length (default ceiling 6): after a fully accepted step use one more draft, otherwise one more than the accepted count.
+- The next-layer expert prefetch now also covers verification batches.
+- Results, same session settings, greedy chat (`--chat`):
+
+| Prompt | Plain | MTP | Speedup |
+|---|---|---|---|
+| coding, 3 turns | 6.0 / 7.1 / 7.6 tok/s | 10.7 / 12.9 / 14.4 tok/s | 1.8–1.9× |
+| prose (hash maps) | 7.8 tok/s | 10.4 tok/s | 1.33× |
+
+  - Coding acceptance was 85–90% at 5–5.6 tokens per step; prose 56% at 2.3 tokens per step.
+  - Fixed draft 7 on prose was slower than plain; adaptive fixes that.
+  - Output is byte-identical to plain decoding in every run.
+- Memory: the 22 GiB default cache shrinks automatically for the MTP block and draft head (14.6 GiB cache). Total is still about 22 GiB GPU + 3.3 GiB RSS, above the plan's 23.5 GiB unified cap; use `--moe-cache` to cap it.
+- Not done: the learned look-ahead expert predictor (optional item 3). The router-on-current-input guess is used instead, with about 55–60% of prefetches used.

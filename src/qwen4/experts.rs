@@ -72,8 +72,9 @@ impl ExpertCache {
     /// Cache of `mib` MiB (at least one full layer of experts) over the model's streamed experts.
     pub fn new(m: &Q4Model, vk: &Arc<VkContext>, mib: usize, direct_io: bool) -> Self {
         let hp = &m.hp;
-        let gu_bytes = m.layers.iter().map(|l| (l.exp_gu.es_q + l.exp_gu.es_s + l.exp_gu.es_h) as usize).max().unwrap();
-        let dn_bytes = m.layers.iter().map(|l| (l.exp_down.es_q + l.exp_down.es_s + l.exp_down.es_h) as usize).max().unwrap();
+        let streamed = &m.layers[..m.expert_src.len()];
+        let gu_bytes = streamed.iter().map(|l| (l.exp_gu.es_q + l.exp_gu.es_s + l.exp_gu.es_h) as usize).max().unwrap();
+        let dn_bytes = streamed.iter().map(|l| (l.exp_down.es_q + l.exp_down.es_s + l.exp_down.es_h) as usize).max().unwrap();
         let slot_bytes = gu_bytes + dn_bytes;
         let n_slots = ((mib << 20) / slot_bytes).clamp(hp.n_expert, hp.n_expert * hp.n_layer);
         let per_seg = (SEG_BYTES / slot_bytes).max(1).min(CHUNK_BYTES / slot_bytes);

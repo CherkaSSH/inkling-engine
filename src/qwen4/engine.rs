@@ -60,6 +60,10 @@ struct OpPush {
     d: u64,
     n: [u32; 4],
     f: [f32; 2],
+    /// conv ops during verification: per-token history snapshots (see `Q4Engine::snap_of`)
+    snap: u64,
+    snap_stride: u32,
+    nsnap: u32,
 }
 
 const fn blob(k: usize) -> usize {
@@ -69,6 +73,14 @@ const fn blob(k: usize) -> usize {
 /// Batches above this many tokens use the XMX kernels (f16 activations): `mm_dense_*` for dense matrices and
 /// the expert-grouped `moe_*_xmx_*` for the routed experts. Smaller batches use the DP4A int8 kernels.
 const XMX_MIN: usize = 64;
+
+/// Most tokens one speculative verification pass checks (pending token + drafts); it stays on the DP4A kernels, whose
+/// per-token results are bit-identical to single-token decode.
+pub const MAX_VERIFY: usize = 8;
+
+/// Rows per MTP pass (prompt ingestion runs in slices of this many). With hc streams the eh_proj input has
+/// MTP_T * hc rows, which must stay <= XMX_MIN (DP4A path; its activation region has no f16 copy).
+const MTP_T: usize = 16;
 
 /// Bytes of an int8 activation region for `t` tokens of `k` values plus its f16 copy (see `Q4Engine::x16_of`).
 const fn qregion(t: usize, k: usize) -> usize {
@@ -90,7 +102,8 @@ struct Layout {
     xnq: usize,
     lo: usize,
     loq: usize,
-    inj: usize,
+    /// raw [down | inject] mixer rows [t][hc_rank + hc]
+    lodi: usize,
     gate: usize,
     mix: usize,
     mixq: usize,
@@ -140,6 +153,11 @@ struct Layout {
     ind: usize,
     act16: usize,
     mo: usize,
+    // MTP: eh_proj input rows [t][hc][2 n_embd] (+ int8/f16), trunk residual rows shifted by one, last residual
+    mtp_x: usize,
+    mtp_xq: usize,
+    mtp_h: usize,
+    mtp_hprev: usize,
     logits: usize,
     total: usize,
     /// row stride of `scores`: QSA blocks in the context
@@ -163,7 +181,7 @@ impl Layout {
             xnq: take(qregion(t, hc * e)),
             lo: take(t * hp.hc_rank * 4),
             loq: take(qregion(t, hp.hc_rank)),
-            inj: take(t * hc * 4),
+            lodi: take(t * (hp.hc_rank + hc) * 4),
             gate: take(t * hc * e * 4),
             mix: take(t * e * 4),
             mixq: take(qregion(t, e)),
@@ -208,7 +226,11 @@ impl Layout {
             ind: take(6 * 4),
             act16: take(if t > XMX_MIN { t * hp.n_used * hp.n_ff_exp * 2 } else { 0 }),
             mo: take(if t > XMX_MIN { t * hp.n_used * e * 4 } else { 0 }),
-            logits: take(hp.n_vocab * 4),
+            mtp_x: take(if m.mtp.is_some() { MTP_T * hc * 2 * e * 4 } else { 0 }),
+            mtp_xq: take(if m.mtp.is_some() { qregion(MTP_T * hc, 2 * e) } else { 0 }),
+            mtp_h: take(if m.mtp.is_some() { (t + 1) * hc * e * 4 } else { 0 }),
+            mtp_hprev: take(hc * e * 4),
+            logits: take(MAX_VERIFY * hp.n_vocab * 4),
             total: 0,
             n_blocks: (n_ctx / hp.kpool.max(1)).max(1),
         };
@@ -274,6 +296,12 @@ pub struct Q4Engine {
     /// streamed routed experts (None: resident)
     experts: Option<ExpertCache>,
     prof: Option<Prof>,
+    /// verification snapshots of the recurrent state (one state-buffer copy per verified token but the last)
+    snap: Option<VkBuffer>,
+    nsnap: usize,
+    /// PLE token history and tokens of the last `verify`, for `commit`
+    verify_hist: Vec<i32>,
+    verify_toks: Vec<i32>,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -302,12 +330,15 @@ impl Q4Engine {
         let rawb = (n_ctx * hp.idx_dim * 2).next_multiple_of(256);
         let poolb = (n_ctx / hp.kpool * hp.idx_dim * 2).next_multiple_of(256);
         let per = 2 * kvb + rawb + poolb;
-        let n_qsa = hp.is_recurrent.iter().filter(|&&r| !r).count();
+        // trunk QSA layers and the MTP layer (m.layers[n_layer]) each get their caches
+        let n_qsa = m.layers.iter().filter(|l| l.qsa.is_some()).count();
         let kv = vk.alloc((n_qsa * per).max(256), "qwen4 kv", false);
         let mut koff = kv.addr;
-        let qsa_cache = (0..hp.n_layer)
-            .map(|il| {
-                (!hp.is_recurrent[il]).then(|| {
+        let qsa_cache = m
+            .layers
+            .iter()
+            .map(|l| {
+                l.qsa.is_some().then(|| {
                     let c = QsaCache { k: koff, v: koff + kvb as u64, raw: koff + 2 * kvb as u64, pooled: koff + (2 * kvb + rawb) as u64 };
                     koff += per as u64;
                     c
@@ -377,6 +408,10 @@ impl Q4Engine {
             dump_seen: HashMap::new(),
             experts,
             prof: None,
+            snap: None,
+            nsnap: 0,
+            verify_hist: Vec::new(),
+            verify_toks: Vec::new(),
         }
     }
 
@@ -465,8 +500,24 @@ impl Q4Engine {
     }
 
     fn op(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], f: [f32; 2], g: [u32; 3]) {
-        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f };
+        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f, ..Default::default() };
         self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
+    }
+
+    /// recurrent-state op (convolution histories) that also snapshots its state per verified token
+    fn op_state(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], g: [u32; 3]) {
+        let (snap, snap_stride, nsnap) = self.snap_of(abcd[3]);
+        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f: [0.0; 2], snap, snap_stride, nsnap };
+        self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
+    }
+
+    /// (snapshot address of the live state at `state`, bytes between token snapshots, snapshot count); all zero
+    /// outside verification. Snapshot t is a full copy of the state buffer after token t.
+    fn snap_of(&self, state: u64) -> (u64, u32, u32) {
+        match self.snap.as_ref() {
+            Some(b) if self.nsnap > 0 => (b.addr + (state - self._state.addr), self._state.size as u32, self.nsnap as u32),
+            _ => (0, 0, 0),
+        }
     }
 
     /// submit everything recorded so far and wait (start of a fresh command buffer)
@@ -619,18 +670,18 @@ impl Q4Engine {
         self.op("rms", [x, w, y, 0], n, [eps, 0.0], [groups as u32, self.ntok as u32, 1]);
     }
 
-    /// hyper-connection mixer over `res`: writes the mixed stream to `mix` (+ blob) and the raw inject
+    /// hyper-connection mixer over `res`: writes the mixed stream to `mix` (+ blob); the raw inject stays in `lodi`
     fn hc_mix(&mut self, m: &Q4Model, mx: &HcMix, il: i32) {
         let hp = &m.hp;
         let (e, hc, lr) = (hp.n_embd, hp.hc, hp.hc_rank);
-        let he = hc * e;
-        let (res, xn, xnq, lo, loq, inj, gate, mix, mixq) = (
+        let (he, ld) = (hc * e, lr + hc);
+        let (res, xn, xnq, lo, loq, lodi, gate, mix, mixq) = (
             self.at(self.lay.res),
             self.at(self.lay.xn),
             self.at(self.lay.xnq),
             self.at(self.lay.lo),
             self.at(self.lay.loq),
-            self.at(self.lay.inj),
+            self.at(self.lay.lodi),
             self.at(self.lay.gate),
             self.at(self.lay.mix),
             self.at(self.lay.mixq),
@@ -639,9 +690,9 @@ impl Q4Engine {
         self.rms(res, he, mx.norm, he, xn, he, e, hc, hp.eps);
         self.dump(&tag("hc_norm"), self.lay.xn, he);
         self.quant(xn, he, he, xnq);
-        self.mv(&mx.down, xnq, he, lo, lr);
+        self.mv_stacked(&mx.down, xnq, he, lodi, ld);
         let g = [lr.div_ceil(256) as u32, self.ntok as u32, 1];
-        self.op("silu", [lo, 0, lo, 0], [lr as u32, lr as u32, lr as u32, 0], [1.0 / hc as f32, 0.0], g);
+        self.op("silu", [lodi, 0, lo, 0], [lr as u32, ld as u32, lr as u32, 0], [1.0 / hc as f32, 0.0], g);
         self.quant(lo, lr, lr, loq);
         self.mv(&mx.up, loq, lr, gate, he);
         self.dump(&tag("hc_gate"), self.lay.gate, he);
@@ -649,18 +700,16 @@ impl Q4Engine {
         self.op("hc_pre", [xn, gate, mix, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], g);
         self.dump(&tag("hc_mixed"), self.lay.mix, e);
         self.quant(mix, e, e, mixq);
-        if let Some(w) = mx.inject {
-            self.mv(&w, xnq, he, inj, hc);
-            if self.dump.is_some() {
-                // llama.cpp dumps the inject already scaled by 1/hc
-                self.sync();
-                let v: Vec<f32> = self.read(self.lay.inj, hc * self.ntok).iter().map(|x| x / hc as f32).collect();
-                let tmp = self.lay.lo;
-                let saved = self.read(tmp, hc * self.ntok);
-                self.write(tmp, &v);
-                self.dump(&tag("hc_inject"), tmp, hc);
-                self.write(tmp, &saved);
-            }
+        if mx.inject && self.dump.is_some() {
+            // llama.cpp dumps the inject already scaled by 1/hc
+            self.sync();
+            let rows = self.read(self.lay.lodi, ld * self.ntok);
+            let v: Vec<f32> = rows.chunks(ld).flat_map(|r| r[lr..].iter().map(|x| x / hc as f32)).collect();
+            let tmp = self.lay.lo;
+            let saved = self.read(tmp, hc * self.ntok);
+            self.write(tmp, &v);
+            self.dump(&tag("hc_inject"), tmp, hc);
+            self.write(tmp, &saved);
         }
     }
 
@@ -668,9 +717,10 @@ impl Q4Engine {
     fn hc_combine(&mut self, m: &Q4Model, il: i32) {
         let hp = &m.hp;
         let (e, hc) = (hp.n_embd, hp.hc);
-        let (res, out, inj) = (self.at(self.lay.res), self.at(self.lay.out), self.at(self.lay.inj));
+        let (lr, ld) = (hp.hc_rank, hp.hc_rank + hc);
+        let (res, out, inj) = (self.at(self.lay.res), self.at(self.lay.out), self.at(self.lay.lodi + lr * 4));
         let g = [e.div_ceil(256) as u32, hc as u32, self.ntok as u32];
-        self.op("hc_post", [res, out, inj, 0], [e as u32, hc as u32, hc as u32, 0], [1.0 / hc as f32, 0.0], g);
+        self.op("hc_post", [res, out, inj, 0], [e as u32, hc as u32, ld as u32, 0], [1.0 / hc as f32, 0.0], g);
         self.dump(&format!("hc_combine-{il}"), self.lay.res, hc * e);
     }
 
@@ -698,7 +748,7 @@ impl Q4Engine {
         self.mv_stacked(&g.ba, mixq, e, ba, 2 * hv);
         self.dump(&format!("z-{il}"), self.lay.z, vd);
         self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
-        self.op("gdn_conv", [qkv, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, 0], [0.0; 2], [c.div_ceil(256) as u32, 1, 1]);
+        self.op_state("gdn_conv", [qkv, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, 0], [c.div_ceil(256) as u32, 1, 1]);
         self.dump(&format!("conv_output_silu-{il}"), self.lay.conv, c);
         // L2-normalize the q and k heads in place: x / sqrt(sum x^2 + eps) == rms_norm(x, eps / S) / sqrt(S)
         let n4 = [sd as u32, c as u32, c as u32, 1];
@@ -717,8 +767,26 @@ impl Q4Engine {
             hk: u32,
             hv: u32,
             stride: u32,
+            snap: u64,
+            snap_stride: u32,
+            nsnap: u32,
         }
-        let rp = RecPush { qkv: conv, ba, state: st.1, out: gout, dt: g.dt_bias, a: g.a, ntok: n, hk: hk as u32, hv: hv as u32, stride: c as u32 };
+        let (snap, snap_stride, nsnap) = self.snap_of(st.1);
+        let rp = RecPush {
+            qkv: conv,
+            ba,
+            state: st.1,
+            out: gout,
+            dt: g.dt_bias,
+            a: g.a,
+            ntok: n,
+            hk: hk as u32,
+            hv: hv as u32,
+            stride: c as u32,
+            snap,
+            snap_stride,
+            nsnap,
+        };
         // columns per workgroup: 512 lanes / (sd / 8 lanes per column)
         let cols = 512 / (sd / 8);
         self.dispatch(&format!("gdn_recur_s{sd}"), 0, 16, &rp, [hv as u32, sd.div_ceil(cols) as u32, 1]);
@@ -740,17 +808,19 @@ impl Q4Engine {
         self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
         self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
-        // decode: guess the next layer's experts by running its router on this layer's FFN input; the guesses
-        // land in token slot 1 of the routing buffers (free when ntok == 1)
-        let spec = self.experts.is_some() && self.ntok == 1 && self.max_t >= 2 && il + 1 < hp.n_layer;
+        // decode and verification batches: guess the next layer's experts by running its router on this layer's FFN
+        // input; the guesses land in token slots [n, 2n) of the routing buffers (free for such small batches)
+        let streamed = self.experts.is_some() && il < m.expert_src.len();
+        let nt = self.ntok;
+        let spec = streamed && nt <= MAX_VERIFY && 2 * nt <= self.max_t && il + 1 < m.expert_src.len();
         if spec {
-            let (r2, i2, w2) = (rlog + ne as u64 * 4, ids + nu as u64 * 4, wts + nu as u64 * 4);
+            let (r2, i2, w2) = (rlog + (nt * ne * 4) as u64, ids + (nt * nu * 4) as u64, wts + (nt * nu * 4) as u64);
             let next = m.layers[il + 1].router;
-            self.op("mv_f32", [next, mix, r2, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, 1, 1]);
-            self.op("route", [r2, i2, w2, 0], [ne as u32, nu as u32, 1, 0], [hp.expert_weights_scale, 0.0], [1, 1, 1]);
+            self.op("mv_f32", [next, mix, r2, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, n, 1]);
+            self.op("route", [r2, i2, w2, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         }
         // streamed: wait for the routing, make the experts resident, point the kernels at the slot table
-        let (slot_gu, slot_dn) = match self.experts.is_some() {
+        let (slot_gu, slot_dn) = match streamed {
             true => {
                 self.sync();
                 let raw = self.read(self.lay.ids, self.ntok * nu);
@@ -766,11 +836,21 @@ impl Q4Engine {
                         uniq.push(id as u32);
                     }
                 }
-                let guess: Vec<u32> = if spec { self.read(self.lay.ids + nu * 4, nu).iter().map(|v| v.to_bits()).collect() } else { Vec::new() };
+                let mut guess: Vec<u32> = Vec::new();
+                if spec {
+                    // token order: with a nearly full cache the first token's guesses get slots before the drafts'
+                    let g = self.read(self.lay.ids + nt * nu * 4, nt * nu);
+                    let mut gseen = vec![false; ne];
+                    for id in g.iter().map(|v| v.to_bits() as usize) {
+                        if id < ne && !std::mem::replace(&mut gseen[id], true) {
+                            guess.push(id as u32);
+                        }
+                    }
+                }
                 let c = self.experts.as_mut().unwrap();
                 c.ensure(m, il, &uniq);
                 if spec {
-                    c.prefetch(m, il + 1, &guess, nu);
+                    c.prefetch(m, il + 1, &guess, guess.len());
                 }
                 (c.table_gu(), c.table_dn())
             }
@@ -1101,13 +1181,256 @@ impl Q4Engine {
         self.dump(&format!("ple_gated_value-{il}"), self.lay.ple_gated, he);
         self.rms(gated, he, w.norm_conv, he, norm, he, e, hc, hp.eps);
         let n = [he as u32, p.conv_kernel as u32, p.ngram as u32, nt];
-        self.op("ple_conv", [norm, w.conv, 0, self.ple_state], n, [0.0; 2], [he.div_ceil(256) as u32, 1, 1]);
+        self.op_state("ple_conv", [norm, w.conv, 0, self.ple_state], n, [he.div_ceil(256) as u32, 1, 1]);
         self.dump(&format!("ple_conv_out-{il}"), self.lay.ple_norm, he);
         self.op("add2", [gated, norm, res, 0], [he as u32, 0, 0, 0], [0.0; 2], [he.div_ceil(256) as u32, nt, 1]);
     }
 
+    /// Development aid: decode (1 token) matvec bandwidth per weight class, over every layer's matrix of that class
+    /// in sequence (as a decode step reads them, so the LLC does not hold them), for each mvq launch shape.
+    pub fn kbench(&mut self, m: &Q4Model) {
+        self.forward(m, &[0], 0);
+        self.ntok = 1;
+        let hp = &m.hp;
+        let (e, he, lr) = (hp.n_embd, hp.hc * hp.n_embd, hp.hc_rank);
+        let (xnq, loq, mixq, goutq, aoutq) =
+            (self.at(self.lay.xnq), self.at(self.lay.loq), self.at(self.lay.mixq), self.at(self.lay.goutq), self.at(self.lay.aoutq));
+        let y = self.at(self.lay.gate);
+        type MvJob = (GpuMat, u64, usize);
+        let mut classes: Vec<(&str, Vec<MvJob>)> = vec![
+            ("hc_down", m.layers.iter().flat_map(|l| [l.attn_mix.down.a, l.ffn_mix.down.a]).map(|w| (w, xnq, he)).collect()),
+            ("hc_up", m.layers.iter().flat_map(|l| [l.attn_mix.up, l.ffn_mix.up]).map(|w| (w, loq, lr)).collect()),
+            ("gdn_qkv", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.qkv, mixq, e)).collect()),
+            ("gdn_z", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.z, mixq, e)).collect()),
+            ("gdn_out", m.layers.iter().filter_map(|l| l.gdn).map(|g| (g.out, goutq, hp.v_dim())).collect()),
+            ("qsa_wq", m.layers.iter().filter_map(|l| l.qsa).map(|a| (a.wq, mixq, e)).collect()),
+            ("qsa_wo", m.layers.iter().filter_map(|l| l.qsa).map(|a| (a.wo, aoutq, hp.n_head * hp.head_dim)).collect()),
+            ("lm_head", vec![(m.output, mixq, e)]),
+        ];
+        for (name, mats) in &mut classes {
+            // one type per sweep: the most common type of the class
+            let ty = mats[0].0.ty;
+            mats.retain(|x| x.0.ty == ty);
+            let bytes: f64 = mats.iter().map(|(w, _, _)| (w.m as f64) * (w.k as f64) * crate::gguf::qtype(w.ty).block_bytes as f64 / crate::gguf::qtype(w.ty).block_elems as f64).sum();
+            let mut best = (f64::MAX, String::new());
+            let mut line = String::new();
+            for wg in [64u32, 128, 256, 512] {
+                for lpr in [4u32, 8, 16] {
+                    for r in [1u32, 2] {
+                        if mats.iter().any(|(w, _, _)| !(w.k / crate::engine::unit_of(w.ty)).is_multiple_of(lpr)) {
+                            continue;
+                        }
+                        let kname = mvq_name(ty, 1, 0, lpr, r);
+                        let pipe = self.pipe(&kname, wg, 16);
+                        let reps = 3;
+                        self.sync();
+                        self.vk.timestamp(self.cb, 0, 2);
+                        for _ in 0..reps {
+                            for &(w, xq, k) in mats.iter() {
+                                let mut p = MvPush {
+                                    wq: w.q,
+                                    ws: w.s,
+                                    wh: w.h,
+                                    x0: xq,
+                                    x1: xq,
+                                    x2: xq,
+                                    y,
+                                    k: w.k,
+                                    m: w.m,
+                                    xstride: blob(k) as u32,
+                                    ystride: w.m,
+                                    blk_row: w.blk_row,
+                                    ntok: 1,
+                                    ..Default::default()
+                                };
+                                p.b1 = p.m;
+                                p.b2 = p.m;
+                                let mut buf = [0u8; 192];
+                                let src = as_bytes(&p);
+                                buf[..src.len()].copy_from_slice(src);
+                                self.vk.dispatch_bytes(self.cb, &pipe, &buf, w.m.div_ceil(wg / lpr * r), 1, 1);
+                                self.vk.barrier(self.cb);
+                            }
+                        }
+                        self.vk.timestamp(self.cb, 1, 0);
+                        self.sync();
+                        let ms = self.vk.read_timestamps(2)[1] / reps as f64;
+                        let gbs = bytes / (ms * 1e-3) / 1e9;
+                        line += &format!(" {wg}/{lpr}/{r}:{gbs:.0}");
+                        if ms < best.0 {
+                            best = (ms, format!("wg {wg} lpr {lpr} r {r}"));
+                        }
+                    }
+                }
+            }
+            let cur = format!("{}/{}/{}", MV_WG, lpr_for(ty, mats[0].0.k), 2);
+            println!(
+                "{name:<10} {} x{} K{} M{} {:.1} MB: best {:.3} ms ({:.0} GB/s, {}); current {cur}\n   GB/s by wg/lpr/r:{line}",
+                crate::gguf::qtype(ty).name,
+                mats.len(),
+                mats[0].0.k,
+                mats[0].0.m,
+                bytes / 1e6,
+                best.0,
+                bytes / (best.0 * 1e-3) / 1e9,
+                best.1
+            );
+        }
+    }
+
+    /// copy `bytes` within the activation buffer (offsets into it), then a full barrier
+    fn copy_act(&mut self, src: usize, dst: usize, bytes: usize) {
+        let r = vk::BufferCopy { src_offset: src as u64, dst_offset: dst as u64, size: bytes as u64 };
+        // SAFETY: recording command buffer, live buffer, disjoint in-bounds regions
+        unsafe { self.vk.device().cmd_copy_buffer(self.cb, self.act.buf, self.act.buf, &[r]) };
+        self.vk.barrier_full(self.cb);
+    }
+
+    /// After a trunk chunk at positions [p0, p0 + n): MTP rows for the same positions, row p reading tok_p and the
+    /// trunk residual h_{p-1} (h_{-1} = 0); the chunk's last residual becomes `mtp_hprev` for the next draft.
+    fn mtp_ingest(&mut self, m: &Q4Model, chunk: &[i32], p0: usize) {
+        let he = m.hp.hc * m.hp.n_embd;
+        let (n, row) = (chunk.len(), he * 4);
+        let (h, hprev, res) = (self.lay.mtp_h, self.lay.mtp_hprev, self.lay.res);
+        if p0 == 0 {
+            self.sync();
+            self.write(hprev, &vec![0f32; he]);
+        }
+        self.copy_act(hprev, h, row);
+        if n > 1 {
+            self.copy_act(res, h + row, (n - 1) * row);
+        }
+        self.copy_act(res + (n - 1) * row, hprev, row);
+        for j0 in (0..n).step_by(MTP_T) {
+            let j1 = (j0 + MTP_T).min(n);
+            self.mtp_pass(m, &chunk[j0..j1], self.at(h + j0 * row), p0 + j0, false);
+        }
+        self.ntok = n;
+    }
+
+    /// One MTP pass over rows at positions [pos0, pos0 + n): row j reads token toks[j] and the hc-wide residual at
+    /// `h + j * hc * n_embd * 4`. Leaves the MTP residual in `res`; returns the last row's logits if `logits`.
+    fn mtp_pass(&mut self, m: &Q4Model, toks: &[i32], h: u64, pos0: usize, logits: bool) -> Vec<f32> {
+        let hp = &m.hp;
+        let mh = m.mtp.unwrap();
+        let (e, hc, il) = (hp.n_embd, hp.hc, hp.n_layer);
+        let he = hc * e;
+        let n = toks.len();
+        self.ntok = n;
+        let mut emb = vec![0f32; n * e];
+        for (t, &id) in toks.iter().enumerate() {
+            m.embed(id, &mut emb[t * e..(t + 1) * e]);
+        }
+        self.sync();
+        self.write(self.lay.out, &emb);
+        let (out, mix, xn, x, xq, res) =
+            (self.at(self.lay.out), self.at(self.lay.mix), self.at(self.lay.xn), self.at(self.lay.mtp_x), self.at(self.lay.mtp_xq), self.at(self.lay.res));
+        self.rms(out, e, mh.enorm, e, mix, e, e, 1, hp.eps);
+        self.rms(h, he, mh.hnorm, he, xn, he, e, hc, hp.eps);
+        self.op("cat2", [mix, xn, x, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [(2 * e).div_ceil(256) as u32, hc as u32, n as u32]);
+        self.ntok = n * hc;
+        self.quant(x, 2 * e, 2 * e, xq);
+        self.mv(&mh.eh_proj, xq, 2 * e, res, e);
+        self.ntok = n;
+        self.dump("mtp_eh_proj", self.lay.res, he);
+        let l = m.layers[il];
+        self.hc_mix(m, &l.attn_mix, il as i32);
+        self.qsa(m, il, pos0);
+        self.hc_combine(m, il as i32);
+        self.hc_mix(m, &l.ffn_mix, il as i32);
+        self.ffn(m, il);
+        self.hc_combine(m, il as i32);
+        if !logits {
+            return Vec::new();
+        }
+        self.hc_mix(m, &mh.head_mix, -1);
+        let (mixq, lg) = (self.at(self.lay.mixq + (n - 1) * blob(e)), self.at(self.lay.logits));
+        self.ntok = 1;
+        self.mv(&m.draft_head.unwrap_or(m.output), mixq, e, lg, hp.n_vocab);
+        self.ntok = n;
+        self.sync();
+        self.read(self.lay.logits, hp.n_vocab)
+    }
+
+    /// Greedy MTP drafts. `toks` are the rows at positions [pos0, pos0 + n) not yet run through the MTP block:
+    /// one pending token right after a prompt (`from_res` false: its h is `mtp_hprev`), or the accepted drafts plus
+    /// the bonus token after `verify` + `commit` (`from_res` true: h = the verified trunk residual rows 0..n).
+    /// The last row predicts the first draft; each further draft chains on the MTP residual. Returns `k` drafts.
+    pub fn draft(&mut self, m: &Q4Model, toks: &[i32], pos0: usize, k: usize, from_res: bool) -> Vec<i32> {
+        let he = m.hp.hc * m.hp.n_embd;
+        let (n, row) = (toks.len(), he * 4);
+        let (h, hprev, res) = (self.lay.mtp_h, self.lay.mtp_hprev, self.lay.res);
+        if from_res {
+            self.copy_act(res, h, n * row);
+            self.copy_act(res + (n - 1) * row, hprev, row);
+        } else {
+            self.copy_act(hprev, h, row);
+        }
+        let argmax = |v: &[f32]| v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32;
+        let mut out = Vec::with_capacity(k);
+        let lg = self.mtp_pass(m, toks, self.at(h), pos0, true);
+        out.push(argmax(&lg));
+        for j in 1..k {
+            // chain: the next row reads this row's MTP residual
+            self.copy_act(res + (self.ntok - 1) * row, h, row);
+            let lg = self.mtp_pass(m, &[out[j - 1]], self.at(h), pos0 + n - 1 + j, true);
+            out.push(argmax(&lg));
+        }
+        out
+    }
+
     /// Run `toks` at positions [pos0, pos0 + n); returns the last token's logits.
     pub fn forward(&mut self, m: &Q4Model, toks: &[i32], pos0: usize) -> Vec<f32> {
+        self.forward_out(m, toks, pos0, 1)
+    }
+
+    /// Speculative verification: run `toks` (at most `MAX_VERIFY`) at positions [pos0, pos0 + n) keeping a snapshot
+    /// of the recurrent state after every token, and return the logits of every token (n x n_vocab).
+    /// `commit(k)` then keeps the first k tokens.
+    pub fn verify(&mut self, m: &Q4Model, toks: &[i32], pos0: usize) -> Vec<f32> {
+        let n = toks.len();
+        if n == 0 || n > MAX_VERIFY || n > self.max_t || pos0 == 0 {
+            die!("qwen4exp: verify needs 1..={} tokens after the prompt", MAX_VERIFY.min(self.max_t));
+        }
+        if n > 1 && self.snap.as_ref().is_none_or(|b| b.size < (n - 1) * self._state.size) {
+            self.snap = None;
+            self.snap = Some(self.vk.alloc((n - 1) * self._state.size, "qwen4 verify snapshots", false));
+        }
+        self.verify_hist = self.history.clone();
+        self.verify_toks = toks.to_vec();
+        self.nsnap = n - 1;
+        let lg = self.forward_out(m, toks, pos0, n);
+        self.nsnap = 0;
+        lg
+    }
+
+    /// Keep the first `k` tokens of the last `verify`: restore the recurrent state after token k - 1.
+    /// QSA caches need no rollback (later tokens overwrite the rejected positions).
+    pub fn commit(&mut self, m: &Q4Model, k: usize) {
+        let n = self.verify_toks.len();
+        if k == 0 || k > n {
+            die!("qwen4exp: commit {k} of {n} verified tokens");
+        }
+        if k < n {
+            let src = self.snap.as_ref().unwrap().buf;
+            let r = vk::BufferCopy { src_offset: ((k - 1) * self._state.size) as u64, dst_offset: 0, size: self._state.size as u64 };
+            self.sync();
+            // SAFETY: recording command buffer, live buffers, in-bounds regions
+            unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, self._state.buf, &[r]) };
+            self.sync();
+            if let Some(p) = m.hp.ple.as_ref() {
+                let mut h = std::mem::take(&mut self.verify_hist);
+                h.extend_from_slice(&self.verify_toks[..k]);
+                let keep = h.len().saturating_sub(p.ngram - 1);
+                h.drain(..keep);
+                self.history = h;
+            }
+        }
+        self.verify_toks.clear();
+    }
+
+    /// `forward` returning the logits of the last `n_out` tokens of the last chunk (n_out x n_vocab)
+    fn forward_out(&mut self, m: &Q4Model, toks: &[i32], pos0: usize, n_out: usize) -> Vec<f32> {
         let hp = &m.hp;
         let (e, hc) = (hp.n_embd, hp.hc);
         let mut logits = Vec::new();
@@ -1142,22 +1465,26 @@ impl Q4Engine {
                 self.ffn(m, il);
                 self.hc_combine(m, il as i32);
             }
-            // head mixer on the last token only (llama.cpp keeps the output row) -> LM head
+            // head mixer -> LM head on the last n_out tokens
             self.hc_mix(m, &m.head_mix, -1);
             self.dump("result_norm", self.lay.mix, e);
-            let last = self.ntok - 1;
-            let (mixq, lg) = (self.at(self.lay.mixq + last * blob(e)), self.at(self.lay.logits));
             let n = self.ntok;
-            self.ntok = 1;
+            let n_out = n_out.min(n);
+            let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
+            self.ntok = n_out;
             self.mv(&m.output, mixq, e, lg, hp.n_vocab);
             self.dump("result_output", self.lay.logits, hp.n_vocab);
             self.ntok = n;
             self.sync();
-            logits = self.read(self.lay.logits, hp.n_vocab);
+            logits = self.read(self.lay.logits, n_out * hp.n_vocab);
             if let Some(p) = hp.ple.as_ref() {
                 self.history.extend_from_slice(chunk);
                 let keep = self.history.len().saturating_sub(p.ngram - 1);
                 self.history.drain(..keep);
+            }
+            // committed tokens also run through the MTP block (keeps its KV cache in step with the trunk)
+            if m.mtp.is_some() && self.verify_toks.is_empty() {
+                self.mtp_ingest(m, chunk, p0);
             }
         }
         logits
