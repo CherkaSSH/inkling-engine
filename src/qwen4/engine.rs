@@ -342,6 +342,10 @@ pub struct Q4Engine {
     pending_cbs: Vec<vk::CommandBuffer>,
     /// --stream-standin BUDGET (opt-in LOSSY): substitute cached expert when weight * logit_gap <= budget
     pub stream_standin: f32,
+    /// opt-in LOSSY verify-pass unique expert cap per layer (0 = off)
+    pub moe_spec_budget: usize,
+    /// opt-in LOSSY router weight tail-skip threshold per token (0 = off)
+    pub route_tail_skip: f32,
     /// previous layer's routed expert IDs (for online transition prefetcher)
     prev_ids: Vec<u32>,
     /// optional routing trace file (--trace-experts)
@@ -482,6 +486,8 @@ impl Q4Engine {
             opt_k: 8,
             pending_cbs: Vec::new(),
             stream_standin: 0.0,
+            moe_spec_budget: 0,
+            route_tail_skip: 0.0,
             prev_ids: Vec::new(),
             trace: None,
             kv_tq4,
@@ -517,7 +523,16 @@ impl Q4Engine {
             s.prefetch_issued,
             s.bytes_io as f64 / 1048576.0,
             s.stream_s,
-            if s.standins > 0 { format!(", sub {} [LOSSY]", s.standins) } else { String::new() },
+            {
+                let mut lossy = String::new();
+                if s.standins > 0 {
+                    lossy.push_str(&format!(", sub {} [LOSSY]", s.standins));
+                }
+                if s.skipped > 0 {
+                    lossy.push_str(&format!(", skip {} [LOSSY]", s.skipped));
+                }
+                lossy
+            },
             if s.released > 0 { format!(", {} cache segments released", s.released) } else { String::new() }
         )
     }
@@ -968,6 +983,128 @@ impl Q4Engine {
                     self.sync();
                 }
                 let mut raw = self.read(self.lay.ids, self.ntok * nu);
+                // Optional LOSSY routing pruning: --route-tail-skip (drop low-weight experts per token) and
+                // --moe-spec-budget (cap unique routed experts per layer during speculative verification).
+                let do_tail = self.route_tail_skip > 0.0;
+                let do_budget = self.moe_spec_budget > 0 && self.ntok > 1 && self.ntok <= MAX_VERIFY;
+                if do_tail || do_budget {
+                    let mut wts_all = self.read(self.lay.wts, self.ntok * nu);
+                    let inv_scale = if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 {
+                        1.0 / hp.expert_weights_scale
+                    } else {
+                        1.0
+                    };
+                    let mut best_k = vec![0usize; self.ntok];
+                    let mut orig_sum = vec![0.0f32; self.ntok];
+                    for t in 0..self.ntok {
+                        let mut bk = 0usize;
+                        let mut bw = -1.0f32;
+                        let mut s = 0.0f32;
+                        for k in 0..nu {
+                            let w = wts_all[t * nu + k];
+                            s += w;
+                            if w > bw {
+                                bw = w;
+                                bk = k;
+                            }
+                        }
+                        best_k[t] = bk;
+                        orig_sum[t] = s;
+                    }
+                    let mut tok_mod = vec![false; self.ntok];
+                    let mut skipped = 0u64;
+                    if do_tail {
+                        for t in 0..self.ntok {
+                            let bk = best_k[t];
+                            let best_raw = raw[t * nu + bk];
+                            for k in 0..nu {
+                                if k == bk {
+                                    continue;
+                                }
+                                let rw = wts_all[t * nu + k] * inv_scale;
+                                if rw < self.route_tail_skip {
+                                    wts_all[t * nu + k] = 0.0;
+                                    raw[t * nu + k] = best_raw;
+                                    tok_mod[t] = true;
+                                    skipped += 1;
+                                }
+                            }
+                        }
+                    }
+                    if do_budget {
+                        let c = self.experts.as_ref().unwrap();
+                        let mut score = vec![0.0f32; ne];
+                        let mut must_keep = vec![false; ne];
+                        for t in 0..self.ntok {
+                            let be = raw[t * nu + best_k[t]].to_bits() as usize;
+                            if be < ne {
+                                must_keep[be] = true;
+                            }
+                            for k in 0..nu {
+                                let w = wts_all[t * nu + k];
+                                if w > 0.0 {
+                                    let e = raw[t * nu + k].to_bits() as usize;
+                                    if e < ne {
+                                        score[e] += w * inv_scale;
+                                    }
+                                }
+                            }
+                        }
+                        let active = score.iter().filter(|&&s| s > 0.0).count();
+                        if active > self.moe_spec_budget {
+                            let mut kept = must_keep.clone();
+                            let must_cnt = kept.iter().filter(|&&k| k).count();
+                            let rem = self.moe_spec_budget.saturating_sub(must_cnt);
+                            if rem > 0 {
+                                let mut cand: Vec<(usize, f32, bool)> = (0..ne)
+                                    .filter(|&e| score[e] > 0.0 && !kept[e])
+                                    .map(|e| (e, score[e], c.is_cached(il, e)))
+                                    .collect();
+                                cand.sort_by(|a, b| {
+                                    b.1.total_cmp(&a.1)
+                                        .then_with(|| b.2.cmp(&a.2))
+                                        .then_with(|| a.0.cmp(&b.0))
+                                });
+                                for &(e, _, _) in cand.iter().take(rem) {
+                                    kept[e] = true;
+                                }
+                            }
+                            for t in 0..self.ntok {
+                                let bk = best_k[t];
+                                let best_raw = raw[t * nu + bk];
+                                for k in 0..nu {
+                                    if wts_all[t * nu + k] == 0.0 {
+                                        continue;
+                                    }
+                                    let e = raw[t * nu + k].to_bits() as usize;
+                                    if e < ne && !kept[e] {
+                                        wts_all[t * nu + k] = 0.0;
+                                        raw[t * nu + k] = best_raw;
+                                        tok_mod[t] = true;
+                                        skipped += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if skipped > 0 {
+                        for t in 0..self.ntok {
+                            if !tok_mod[t] {
+                                continue;
+                            }
+                            let kept_sum: f32 = (0..nu).map(|k| wts_all[t * nu + k]).sum();
+                            if kept_sum > 0.0 {
+                                let renorm = orig_sum[t] / kept_sum;
+                                for k in 0..nu {
+                                    wts_all[t * nu + k] *= renorm;
+                                }
+                            }
+                        }
+                        self.experts.as_mut().unwrap().stats.skipped += skipped;
+                        self.write(self.lay.ids, &raw);
+                        self.write(self.lay.wts, &wts_all);
+                    }
+                }
                 // Optional LOSSY stand-in substitution (Strata-HotRod): replace uncached experts with the
                 // highest-logit ready cached expert when router_weight * logit_gap <= stream_standin.
                 if self.stream_standin > 0.0 && self.ntok <= MAX_VERIFY {
@@ -1778,7 +1915,8 @@ impl Q4Engine {
             // multi-layer hit streaks outweigh skipped-dispatch overhead; otherwise use pipelined per-layer FFN
             // with next-layer prefetch and shared-expert overlap.
             let cache_full = self.experts.as_ref().is_some_and(|c| c.n_slots() * 100 >= hp.n_expert * hp.n_layer * 95);
-            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none();
+            let lossy_route = self.stream_standin > 0.0 || self.route_tail_skip > 0.0 || self.moe_spec_budget > 0;
+            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none() && !lossy_route;
             if optimistic {
                 self.experts.as_mut().unwrap().publish_ready();
                 self.write_u32(self.lay.miss, u32::MAX);

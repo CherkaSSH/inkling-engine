@@ -21,6 +21,8 @@
 //!                    experts fit 8 GiB, else streamed through a cache that fills 22 GiB of GPU memory in total)
 //!   --mem SIZE       cap GPU + RSS memory (e.g. 22.5G, 23000M); sizes expert cache and trims segments to stay under SIZE
 //!   --stream-standin BUDGET  opt-in LOSSY speed tier: substitute cached expert when weight * logit_gap <= BUDGET (default 0)
+//!   --moe-spec-budget N   opt-in LOSSY verify pass: cap unique routed experts per layer to top-N by router weight (default 0 = off)
+//!   --route-tail-skip T   opt-in LOSSY routing: drop per-token routed experts with normalized weight < T (default 0 = off)
 //!   --trace-experts FILE  log routed expert IDs per layer per step (`il: e0 e1 ...`) for prefetcher analysis
 //!   --no-direct      stream experts through the page cache instead of O_DIRECT
 //!   --profile        print per-kernel GPU time of the generation phase (-n)
@@ -46,6 +48,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut opts = Q4Options::default();
     let mut mem_cap_bytes: Option<usize> = None;
     let mut stream_standin: f32 = 0.0;
+    let mut moe_spec_budget: usize = 0;
+    let mut route_tail_skip: f32 = 0.0;
     let mut trace_path = String::new();
     let mut kv_tq4 = false;
     let mut direct_io = true;
@@ -95,6 +99,14 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
                     die!("--stream-standin must be >= 0");
                 }
             }
+            "--moe-spec-budget" => moe_spec_budget = num(next()),
+            "--route-tail-skip" => {
+                let s = next();
+                route_tail_skip = s.parse().unwrap_or_else(|_| die!("--route-tail-skip: bad float {s}"));
+                if !(0.0..1.0).contains(&route_tail_skip) {
+                    die!("--route-tail-skip must be in [0, 1)");
+                }
+            }
             "--trace-experts" => trace_path = next(),
             "--no-direct" => direct_io = false,
             "--profile" => profile = true,
@@ -138,9 +150,17 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     if stream_standin > 0.0 {
         eprintln!("qwen4exp: --stream-standin {stream_standin} enabled (LOSSY: substituting uncached experts within budget)");
     }
+    if moe_spec_budget > 0 {
+        eprintln!("qwen4exp: --moe-spec-budget {moe_spec_budget} enabled (LOSSY: capping verify unique experts/layer)");
+    }
+    if route_tail_skip > 0.0 {
+        eprintln!("qwen4exp: --route-tail-skip {route_tail_skip} enabled (LOSSY: dropping routed experts with weight < {route_tail_skip})");
+    }
     if !chat.is_empty() {
         let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
         e.stream_standin = stream_standin;
+        e.moe_spec_budget = moe_spec_budget;
+        e.route_tail_skip = route_tail_skip;
         if !trace_path.is_empty() {
             e.set_trace(&trace_path);
         }
@@ -165,6 +185,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     }
     let mut e = Q4Engine::new(&m, vk.clone(), ubatch.clamp(1, 4096), n_ctx.max(ids.len() + n_gen), cache_mib, mem_cap_bytes, direct_io, kv_tq4);
     e.stream_standin = stream_standin;
+    e.moe_spec_budget = moe_spec_budget;
+    e.route_tail_skip = route_tail_skip;
     if !trace_path.is_empty() {
         e.set_trace(&trace_path);
     }

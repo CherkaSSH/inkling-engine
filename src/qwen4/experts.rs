@@ -25,6 +25,8 @@ pub struct ExpertStats {
     pub released: u64,
     /// lossy stand-in substitutions (--stream-standin)
     pub standins: u64,
+    /// lossy skipped routing entries (--route-tail-skip / --moe-spec-budget)
+    pub skipped: u64,
     /// streamed MoE layer invocations (for mean unique experts/layer)
     pub layers: u64,
 }
