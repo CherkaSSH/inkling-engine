@@ -415,3 +415,43 @@ Track A is closed: A1, A3 and A4 were accepted; A2 (XMX) and A5 were rejected wi
   - With our int8 activation quantization emulated in the float64 forward, single matvecs agree to 3e-7. Rounding flips then spread through the model: by the end of layer 0 the MoE outputs already differ by 60% because top-2-of-8 expert choices flip.
   - llama.cpp's own F16 vs Q4_K_M runs of the micro model: KL 0.265.
 - Restated gate, the same as B3: every op is exact vs float64 on its inputs, the logits are invariant to the chunk size, and on the micro fixture ours is no further from float64 than llama.cpp is. The real KL / top-k check moves to B7, where real trained weights should make the model far less sensitive to this noise.
+
+### B7: real checkpoint bring-up + expert streaming — gate met (with the RAM cap noted below)
+- Checkpoint: `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` `Q2_0/`, 2 shards, 66.4 GB.
+  - 48 layers, 512 experts, 10 used. Routed experts are all Q2_0 (32.4 GiB). Shard 2 holds only the 28.8 GB IQ4_NL PLE table.
+  - The plan's "256-expert Coder" description does not match this file: it has all 512 experts.
+- Loader:
+  - Opens the `-0000N-of-0000M` shards directly; no merge needed.
+  - New CPU dequant for Q3_K, Q4_0 and IQ4_NL.
+  - Types without a GPU kernel (Q3_K, Q5_K, IQ4_XS, Q4_0, IQ4_NL) are requantized to Q8_0 at load instead of the old F16 upcast: dense weights drop from 7.2 to 4.7 GiB, and KL on p1 went 0.000147 → 0.000108.
+  - Row-stacked pairs whose types differ (attn_k/v, shexp gate/up) become two matrices (`Stacked`).
+  - `--q8-bf16` (BF16 → Q8_0, 4.1 GiB): KL 0.000195.
+  - The last allocation chunk is sized to what is left, which removed 1.5 GiB of chunk slack.
+- Expert streaming (`src/qwen4/experts.rs`):
+  - Slot cache in 1 GiB segments. Gate, up and down are read with io_uring + O_DIRECT through `model::UringReader` straight into the kernels' plane layout. LRU eviction.
+  - A per-call slot table feeds the `SLOT` path of the existing MoE kernels. The engine syncs per MoE layer to read the routing.
+  - Next-layer prefetch: layer L+1's router runs on layer L's FFN input; the guesses are read without waiting. About 60% of prefetches are used. 32-token decode went 3.29 → 4.69 tok/s with identical tokens.
+  - A cache segment is released when MemAvailable drops below 1.5 GiB. This is implemented but did not trigger in any run.
+  - Default cache size: fill 22 GiB of total GPU memory while keeping 2 GiB MemAvailable. That is 16.8 GiB, 53% of all experts. `--moe-cache MiB` overrides it.
+- Prompt processing (> 64 tokens per batch): XMX kernels with f16 activations.
+  - Dense matrices use `mm_dense_*`. Routed experts use the expert-grouped `moe_route` → `moe_gu_xmx_silu_*` (new `-DACT_SILU` variant) → `moe_down_xmx_*` → `q4x_moe_sum`.
+  - 826-token prompt: 21.5 → 40 tok/s. 35K tokens: 18.2 → 52.6 tok/s.
+- Decode fix: `q4x_route` was one thread per token (2 ms per layer at 512 experts); it is now one workgroup per token with subgroup argmax.
+- Results vs llama.cpp CPU (same file):
+  - 29-token code prompt: KL 0.000108, top-10 10/10.
+  - 13 cuts of an 826-token code prompt: top-1 agrees on all 13. KL ranges 7e-6 … 0.014 (DP4A) and 2e-6 … 0.023 (XMX).
+  - The worst cases move unpredictably between activation precisions. On the 450- and 500-token cuts, BF16 matrices with int8 / f16 / f32 activations gave 0.0138 / 0.0034 / 0.008 and 0.004 / — / 0.013, so the spread looks like quantization noise rather than a systematic bug.
+  - An f32-activation BF16 matvec was tried and reverted: no consistent gain, 8% slower decode.
+- B7 gate:
+  - **Coherent multi-turn coding:** `--chat` (ChatML, empty think block). Merge function → type hints + docstring → 3 pytest cases, all correct.
+  - **32K needle retrieval:** a 35,435-token Rust dump with the passphrase at 37%. The answer `purple-elephant-42` is exact, both before and after the XMX change. The model then answers a follow-up coding turn.
+  - **Zero OOMs.**
+  - **Memory:** with the original 12 GiB cache, the 35K run peaked at 19.3 GiB GPU + 3.3 GiB RSS ≈ 22.6 GiB; at 4K, 17.2 + 3.3 = 20.5 GiB. The 22 GiB default chosen afterwards by user request gives 22 + 3.3 ≈ 25.3 GiB with MemAvailable ≈ 5 GiB, above the plan's 22.5 GiB cap. `--moe-cache 12288` restores the capped configuration.
+- Speed (decode, greedy, short context, 22 GiB default): 5.4–7.1 tok/s in the 3-turn chat (3.2–3.6 tok/s with the original 12 GiB, before prefetch).
+  - Decode at 35K context: 3.3–4.2 tok/s (12 GiB cache).
+  - GPU is about 130–180 ms per token. Q8_0 DP4A matvecs reach only about 30 GB/s, against about 85 GB/s achievable. A launch-config sweep (wg 64–256, lpr 8/16, r 1/2) gave at most 5% in-noise differences.
+  - The HC mixers' K=10240 × 320 / 4 matrices are latency-bound (low occupancy).
+- Not done:
+  - The lossy `stream_standin` speed tier.
+  - An mvq bandwidth fix.
+  - Fusing hc_down + hc_inject.

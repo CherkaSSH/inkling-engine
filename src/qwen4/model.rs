@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::die;
-use crate::gguf::{GgufFile, GgufTensor, T_F32, qtype, row_bytes};
+use crate::gguf::{GgufFile, GgufTensor, T_BF16, T_F32, T_Q8_0, qtype, row_bytes};
 use crate::model::{
     Allocator, CHUNK_BYTES, Chunk, GpuMat, align256, dense_alloc, dequant_row, has_gpu_kernel, mat_plane_sizes,
-    upload_mat,
+    upload_mat, upload_mat_q8,
 };
 use crate::util::now_s;
 use crate::vk::VkContext;
@@ -183,7 +183,7 @@ pub struct Gdn {
     pub qkv: GpuMat,
     pub z: GpuMat,
     /// [beta | alpha] rows
-    pub ba: GpuMat,
+    pub ba: Stacked,
     /// f32 [conv_dim][conv_kernel]
     pub conv: u64,
     pub dt_bias: u64,
@@ -192,17 +192,25 @@ pub struct Gdn {
     pub out: GpuMat,
 }
 
+/// Row-stacked weights [a rows | b rows] that read the same input: one matrix when the parts share a type,
+/// else two (`b.m == 0` when merged). Mixed-precision files quantize e.g. attn_k and attn_v differently.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stacked {
+    pub a: GpuMat,
+    pub b: GpuMat,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Qsa {
     /// [q | gate] interleaved per head
     pub wq: GpuMat,
     /// [k | v] rows
-    pub wkv: GpuMat,
+    pub wkv: Stacked,
     pub q_norm: u64,
     pub k_norm: u64,
     pub wo: GpuMat,
     /// [indexer q | indexer k] rows
-    pub idx_qk: GpuMat,
+    pub idx_qk: Stacked,
     pub idx_q_norm: u64,
     pub idx_k_norm: u64,
 }
@@ -227,83 +235,144 @@ pub struct Q4Layer {
     pub ple: Option<Ple>,
     /// f32 [n_expert][n_embd]
     pub router: u64,
-    /// per expert [gate rows | up rows]
+    /// per expert [gate rows | up rows]; when streamed only the plane geometry is set (`q == 0`)
     pub exp_gu: GpuMat,
     pub exp_down: GpuMat,
     /// [gate | up] rows
-    pub sh_gu: GpuMat,
+    pub sh_gu: Stacked,
     pub sh_down: GpuMat,
     /// f32 [n_embd]
     pub sh_gate: u64,
 }
 
+/// File tensors of one layer's routed experts (streamed from the SSD when they do not stay resident).
+#[derive(Clone, Debug)]
+pub struct ExpertSrc {
+    /// index into `Q4Model::files`
+    pub file: usize,
+    pub gate: GgufTensor,
+    pub up: GgufTensor,
+    pub down: GgufTensor,
+}
+
 pub struct Q4Model {
     pub hp: Q4Params,
-    pub file: GgufFile,
+    /// the GGUF and its split shards (`-0000N-of-0000M`), shard 0 first
+    pub files: Vec<GgufFile>,
     pub layers: Vec<Q4Layer>,
     pub head_mix: HcMix,
     pub output: GpuMat,
-    pub tok_embd: GgufTensor,
-    pub ple_table: Option<GgufTensor>,
+    pub tok_embd: (usize, GgufTensor),
+    pub ple_table: Option<(usize, GgufTensor)>,
+    /// routed experts left on the SSD (empty when resident)
+    pub expert_src: Vec<ExpertSrc>,
     /// weight bytes placed on the GPU, and the pre-upload estimate of the same
     pub gpu_bytes: usize,
     pub est_bytes: usize,
     _pool: Vec<Chunk>,
 }
 
-/// Bytes `upload_mat` places for these parts (same plane rules, before any allocation).
-fn mat_bytes(parts: &[&GgufTensor]) -> usize {
+/// Bytes the upload places for these parts (same plane rules, before any allocation); `q8`: requantized to Q8_0.
+fn mat_bytes(parts: &[&GgufTensor], q8: bool) -> usize {
     let p0 = parts[0];
     let (k, e) = (p0.ne[0] as u32, p0.ne[2].max(1) as usize);
     let m: i64 = parts.iter().map(|p| p.ne[1]).sum();
-    if p0.ty == T_F32 || !has_gpu_kernel(p0.ty) {
+    let ty = if q8 { T_Q8_0 } else { p0.ty };
+    if ty == T_F32 || !has_gpu_kernel(ty) {
         return align256(m as usize * k as usize * 2 * e);
     }
-    let (_, q, s, h) = mat_plane_sizes(p0.ty, k, m as u32, &p0.name);
+    let (_, q, s, h) = mat_plane_sizes(ty, k, m as u32, &p0.name);
     [q, s, h].iter().filter(|&&b| b != 0).map(|&b| align256(b as usize * e)).sum()
 }
 
 /// Walks the tensor map; without an allocator it only sums the bytes (the sizing pass).
 struct Loader<'f, 'a> {
-    f: &'f GgufFile,
+    files: &'f [GgufFile],
     al: Option<Allocator<'a>>,
     used: BTreeSet<String>,
     est: usize,
+    /// leave routed experts on the SSD (geometry only)
+    stream_experts: bool,
+    /// also requantize BF16 matrices to Q8_0 (half the bytes); types without a GPU kernel always are
+    q8_bf16: bool,
+    expert_src: Vec<ExpertSrc>,
+    /// bytes the full pass places (from the sizing pass): a new chunk is sized to what is still to come
+    total: usize,
+}
+
+/// The shard holding `name`.
+fn find<'f>(files: &'f [GgufFile], name: &str) -> Option<(usize, &'f GgufFile, &'f GgufTensor)> {
+    files.iter().enumerate().find_map(|(i, f)| f.find(name).map(|t| (i, f, t)))
 }
 
 impl<'f> Loader<'f, '_> {
-    fn t(&mut self, name: &str) -> &'f GgufTensor {
-        let Some(t) = self.f.find(name) else { die!("qwen4exp: missing tensor {name}") };
+    fn t(&mut self, name: &str) -> (usize, &'f GgufFile, &'f GgufTensor) {
+        let Some(r) = find(self.files, name) else { die!("qwen4exp: missing tensor {name}") };
         self.used.insert(name.to_string());
-        t
+        r
     }
 
-    fn opt(&mut self, name: &str) -> Option<&'f GgufTensor> {
-        self.f.find(name).is_some().then(|| self.t(name))
+    fn has(&self, name: &str) -> bool {
+        find(self.files, name).is_some()
+    }
+
+    fn size_next_chunk(&mut self) {
+        let rest = self.total.saturating_sub(self.est).clamp(256, CHUNK_BYTES);
+        if let Some(al) = self.al.as_mut() {
+            al.min_chunk = rest;
+        }
+    }
+
+    /// stored as Q8_0 instead of the file type
+    fn q8(&self, ty: u32) -> bool {
+        ty != T_F32 && (!has_gpu_kernel(ty) || (self.q8_bf16 && ty == T_BF16))
     }
 
     fn mat(&mut self, names: &[&str]) -> GpuMat {
-        let parts: Vec<&GgufTensor> = names.iter().map(|n| self.t(n)).collect();
-        self.est += mat_bytes(&parts);
+        let found: Vec<_> = names.iter().map(|n| self.t(n)).collect();
+        let f = found[0].1;
+        if found.iter().any(|x| x.0 != found[0].0) {
+            die!("qwen4exp: {names:?} span several shards");
+        }
+        let parts: Vec<&GgufTensor> = found.iter().map(|x| x.2).collect();
+        let q8 = parts.iter().all(|p| self.q8(p.ty));
+        if !q8 && parts.iter().any(|p| p.ty != parts[0].ty) {
+            die!("qwen4exp: {names:?}: mixed types");
+        }
+        self.size_next_chunk();
+        self.est += mat_bytes(&parts, q8);
         match self.al.as_mut() {
-            Some(al) => upload_mat(self.f, &parts, false, None, al),
+            Some(al) if q8 => upload_mat_q8(f, &parts, al),
+            Some(al) => upload_mat(f, &parts, false, None, al),
             None => GpuMat::default(),
+        }
+    }
+
+    /// [a | b] rows: one matrix when both parts are stored alike, else two
+    fn stacked(&mut self, a: &str, b: &str) -> Stacked {
+        let ty = |n: &str| find(self.files, n).map_or(u32::MAX, |x| x.2.ty);
+        let (ta, tb) = (ty(a), ty(b));
+        if ta == tb || (self.q8(ta) && self.q8(tb)) {
+            Stacked { a: self.mat(&[a, b]), b: GpuMat::default() }
+        } else {
+            Stacked { a: self.mat(&[a]), b: self.mat(&[b]) }
         }
     }
 
     /// f32 vector or small f32-converted matrix (norm gammas, conv kernels, router), row-major as in the file
     fn f32(&mut self, name: &str) -> u64 {
-        let t = self.t(name);
+        let (_, f, t) = self.t(name);
         let n = (t.ne[0] * t.ne[1].max(1) * t.ne[2].max(1)) as usize;
+        self.size_next_chunk();
         self.est += align256(n * 4);
         let Some(al) = self.al.as_mut() else { return 0 };
         if t.ty == T_F32 {
-            return al.upload_f32(self.f, t);
+            return al.upload_f32(f, t);
         }
         let mut v = vec![0f32; n];
         let rows = n / t.ne[0] as usize;
         let rb = row_bytes(t.ty, t.ne[0]);
-        let data = self.f.tensor_data(t);
+        let data = f.tensor_data(t);
         for r in 0..rows {
             let k = t.ne[0] as usize;
             dequant_row(t.ty, &data[r * rb..(r + 1) * rb], &mut v[r * k..(r + 1) * k], k);
@@ -323,6 +392,38 @@ impl<'f> Loader<'f, '_> {
         }
     }
 
+    /// routed experts of one layer: uploaded, or (streaming) plane geometry only plus their file tensors
+    fn experts(&mut self, il: usize) -> (GpuMat, GpuMat) {
+        let b = |s: &str| format!("blk.{il}.{s}");
+        if !self.stream_experts {
+            return (self.mat(&[&b("ffn_gate_exps.weight"), &b("ffn_up_exps.weight")]), self.mat(&[&b("ffn_down_exps.weight")]));
+        }
+        let (fi, _, g) = self.t(&b("ffn_gate_exps.weight"));
+        let (fu, _, u) = self.t(&b("ffn_up_exps.weight"));
+        let (fd, _, d) = self.t(&b("ffn_down_exps.weight"));
+        if fi != fu || fi != fd || g.ty != u.ty || g.ne != u.ne {
+            die!("qwen4exp: layer {il}: streamed gate/up experts must share a shard and a type");
+        }
+        for t in [g, d] {
+            if !has_gpu_kernel(t.ty) {
+                die!("qwen4exp: {}: streamed experts need a GPU kernel type, got {}", t.name, qtype(t.ty).name);
+            }
+        }
+        let geom = |t: &GgufTensor, m: u32| {
+            let mut x = GpuMat { ty: t.ty, k: t.ne[0] as u32, m, ..Default::default() };
+            (x.blk_row, x.es_q, x.es_s, x.es_h) = mat_plane_sizes(t.ty, x.k, m, &t.name);
+            x
+        };
+        let (gu, dn) = (geom(g, 2 * g.ne[1] as u32), geom(d, d.ne[1] as u32));
+        for x in [&gu, &dn] {
+            if (x.es_q | x.es_s | x.es_h) & 255 != 0 {
+                die!("qwen4exp: layer {il}: expert planes must be 256-byte aligned");
+            }
+        }
+        self.expert_src.push(ExpertSrc { file: fi, gate: g.clone(), up: u.clone(), down: d.clone() });
+        (gu, dn)
+    }
+
     fn layers(&mut self, hp: &Q4Params) -> Vec<Q4Layer> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
@@ -332,7 +433,7 @@ impl<'f> Loader<'f, '_> {
                 l.gdn = Some(Gdn {
                     qkv: self.mat(&[&b("attn_qkv.weight")]),
                     z: self.mat(&[&b("attn_gate.weight")]),
-                    ba: self.mat(&[&b("ssm_beta.weight"), &b("ssm_alpha.weight")]),
+                    ba: self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight")),
                     conv: self.f32(&b("ssm_conv1d.weight")),
                     dt_bias: self.f32(&b("ssm_dt.bias")),
                     a: self.f32(&b("ssm_a")),
@@ -342,11 +443,11 @@ impl<'f> Loader<'f, '_> {
             } else {
                 l.qsa = Some(Qsa {
                     wq: self.mat(&[&b("attn_q.weight")]),
-                    wkv: self.mat(&[&b("attn_k.weight"), &b("attn_v.weight")]),
+                    wkv: self.stacked(&b("attn_k.weight"), &b("attn_v.weight")),
                     q_norm: self.f32(&b("attn_q_norm.weight")),
                     k_norm: self.f32(&b("attn_k_norm.weight")),
                     wo: self.mat(&[&b("attn_output.weight")]),
-                    idx_qk: self.mat(&[&b("indexer.q_proj.weight"), &b("indexer.k_proj.weight")]),
+                    idx_qk: self.stacked(&b("indexer.q_proj.weight"), &b("indexer.k_proj.weight")),
                     idx_q_norm: self.f32(&b("indexer.q_norm.weight")),
                     idx_k_norm: self.f32(&b("indexer.k_norm.weight")),
                 });
@@ -362,10 +463,9 @@ impl<'f> Loader<'f, '_> {
                 });
             }
             l.router = self.f32(&b("ffn_gate_inp.weight"));
-            l.exp_gu = self.mat(&[&b("ffn_gate_exps.weight"), &b("ffn_up_exps.weight")]);
-            l.exp_down = self.mat(&[&b("ffn_down_exps.weight")]);
-            if self.opt(&b("ffn_up_shexp.weight")).is_some() {
-                l.sh_gu = self.mat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")]);
+            (l.exp_gu, l.exp_down) = self.experts(il);
+            if self.has(&b("ffn_up_shexp.weight")) {
+                l.sh_gu = self.stacked(&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight"));
                 l.sh_down = self.mat(&[&b("ffn_down_shexp.weight")]);
                 l.sh_gate = self.f32(&b("ffn_gate_inp_shexp.weight"));
             }
@@ -376,50 +476,132 @@ impl<'f> Loader<'f, '_> {
 
     fn head(&mut self) -> (HcMix, GpuMat) {
         let mix = self.hc_mix("output_hc", false);
-        let output = if self.opt("output.weight").is_some() { self.mat(&["output.weight"]) } else { self.mat(&["token_embd.weight"]) };
+        let output = if self.has("output.weight") { self.mat(&["output.weight"]) } else { self.mat(&["token_embd.weight"]) };
         self.t("token_embd.weight");
-        self.opt("per_layer_token_embd.weight");
+        if self.has("per_layer_token_embd.weight") {
+            self.t("per_layer_token_embd.weight");
+        }
         (mix, output)
     }
 }
 
+/// Open a GGUF and, for a `*-00001-of-0000N.gguf` split, its other shards.
+fn open_shards(path: &str) -> Vec<GgufFile> {
+    let first = GgufFile::open(path);
+    let n = first.get_int_or("split.count", 1) as usize;
+    if n <= 1 {
+        return vec![first];
+    }
+    let tag = format!("-00001-of-{n:05}.gguf");
+    let Some(stem) = path.strip_suffix(&tag) else { die!("{path}: split GGUF, but the name does not end in {tag}") };
+    let mut files = vec![first];
+    for i in 2..=n {
+        let p = format!("{stem}-{i:05}-of-{n:05}.gguf");
+        if !std::path::Path::new(&p).exists() {
+            die!("{path}: missing shard {p}");
+        }
+        files.push(GgufFile::open(&p));
+    }
+    let total: usize = files.iter().map(|f| f.tensors.len()).sum();
+    let want = files[0].get_int_or("split.tensors.count", total as i64) as usize;
+    if total != want {
+        die!("{path}: shards hold {total} tensors, split.tensors.count says {want}");
+    }
+    files
+}
+
+/// Expert placement: resident on the GPU, or streamed from the SSD through a slot cache of this many MiB.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4Options {
+    /// `Some(mib)`: stream routed experts through a cache of `mib` MiB; `None`: stream only when the experts do not
+    /// fit `RESIDENT_EXPERT_MAX`, through a cache sized by `Q4Engine::new`
+    pub moe_cache_mib: Option<usize>,
+    /// store BF16 matrices as Q8_0 (types without a GPU kernel are always Q8_0)
+    pub q8_bf16: bool,
+}
+
+/// Largest routed-expert total kept resident without `--moe-cache`.
+const RESIDENT_EXPERT_MAX: usize = 8 << 30;
+
 impl Q4Model {
-    pub fn load(path: &str, vk: Arc<VkContext>, verbose: bool) -> Self {
+    pub fn load(path: &str, vk: Arc<VkContext>, verbose: bool, opts: Q4Options) -> Self {
         let t0 = now_s();
-        let file = GgufFile::open(path);
-        if Arch::of(&file) != Arch::Qwen4Exp {
+        let files = open_shards(path);
+        if Arch::of(&files[0]) != Arch::Qwen4Exp {
             die!("{path}: not a qwen4exp model");
         }
-        let hp = Q4Params::load(&file);
-        // sizing pass, then one buffer of exactly that size (2 GiB chunks beyond it)
-        let mut dry = Loader { f: &file, al: None, used: BTreeSet::new(), est: 0 };
+        let hp = Q4Params::load(&files[0]);
+        // sizing pass (resident layout), then decide where the experts go
+        let new_loader = |al, stream_experts| Loader {
+            files: &files,
+            al,
+            used: BTreeSet::new(),
+            est: 0,
+            stream_experts,
+            q8_bf16: opts.q8_bf16,
+            expert_src: Vec::new(),
+            total: 0,
+        };
+        let mut dry = new_loader(None, true);
         dry.layers(&hp);
         dry.head();
-        let est = dry.est;
+        let dense_est = dry.est;
+        let expert_bytes: usize = dry
+            .expert_src
+            .iter()
+            .map(|s| [&s.gate, &s.up, &s.down].iter().map(|t| mat_bytes(&[t], false)).sum::<usize>())
+            .sum();
+        let stream = opts.moe_cache_mib.is_some() || expert_bytes > RESIDENT_EXPERT_MAX;
+        let est = if stream { dense_est } else { dense_est + expert_bytes };
         let mut pool = Vec::new();
         let mut gpu_bytes = 0usize;
-        let (layers, head_mix, output, used) = {
-            let mut al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
-            al.min_chunk = est.min(CHUNK_BYTES);
-            let mut ld = Loader { f: &file, al: Some(al), used: BTreeSet::new(), est: 0 };
+        let (layers, head_mix, output, used, expert_src) = {
+            let al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
+            let mut ld = new_loader(Some(al), stream);
+            ld.total = est;
             let layers = ld.layers(&hp);
             let (head_mix, output) = ld.head();
-            (layers, head_mix, output, ld.used)
+            (layers, head_mix, output, ld.used, ld.expert_src)
         };
-        let tok_embd = file.tensor("token_embd.weight").clone();
-        let ple_table = file.find("per_layer_token_embd.weight").cloned();
-        let unmapped: Vec<&str> =
-            file.tensors.iter().map(|t| t.name.as_str()).filter(|n| !used.contains(*n)).collect();
+        if expert_src.iter().any(|s| s.file != expert_src[0].file) {
+            die!("qwen4exp: streamed experts span several shards");
+        }
+        let tensor_of = |name: &str| find(&files, name).map(|(i, _, t)| (i, t.clone()));
+        let tok_embd = tensor_of("token_embd.weight").unwrap();
+        let ple_table = tensor_of("per_layer_token_embd.weight");
+        let unmapped: Vec<&str> = files
+            .iter()
+            .flat_map(|f| f.tensors.iter())
+            .map(|t| t.name.as_str())
+            .filter(|n| !used.contains(*n))
+            .collect();
         if !unmapped.is_empty() {
             die!("qwen4exp: {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
         }
+        // the upload read the dense weights through the page cache; release it, and keep kernel readahead
+        // out of the random PLE row gathers
+        for f in &files {
+            // SAFETY: advisory calls on this file's own descriptor and mapping
+            unsafe {
+                libc::posix_fadvise(f.fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                libc::madvise(f.as_slice().as_ptr() as *mut libc::c_void, f.map_size, libc::MADV_DONTNEED);
+            }
+        }
+        if let Some((fi, t)) = &ple_table {
+            let f = &files[*fi];
+            let pg = 4096usize;
+            let lo = t.file_offset & !(pg - 1);
+            let hi = (t.file_offset + t.nbytes).min(f.map_size);
+            // SAFETY: page-aligned sub-range of the live mapping
+            unsafe { libc::madvise(f.as_slice().as_ptr().add(lo) as *mut libc::c_void, hi - lo, libc::MADV_RANDOM) };
+        }
         if verbose {
             let mut types = std::collections::BTreeMap::new();
-            for t in &file.tensors {
+            for t in files.iter().flat_map(|f| f.tensors.iter()) {
                 *types.entry(qtype(t.ty).name).or_insert(0usize) += 1;
             }
             eprintln!(
-                "qwen4exp: {} layers ({} GDN, {} QSA), embd {}, {} experts ({} used), hc {}x rank {}, {} tensors {:?}",
+                "qwen4exp: {} layers ({} GDN, {} QSA), embd {}, {} experts ({} used), hc {}x rank {}, {} tensors in {} file(s) {:?}",
                 hp.n_layer,
                 hp.is_recurrent.iter().filter(|&&r| r).count(),
                 hp.is_recurrent.iter().filter(|&&r| !r).count(),
@@ -428,24 +610,27 @@ impl Q4Model {
                 hp.n_used,
                 hp.hc,
                 hp.hc_rank,
-                file.tensors.len(),
+                used.len(),
+                files.len(),
                 types
             );
             eprintln!(
-                "qwen4exp: weights {:.1} MiB on GPU (estimate {:.1} MiB), loaded in {:.2} s",
+                "qwen4exp: weights {:.1} MiB on GPU (estimate {:.1} MiB), routed experts {:.1} MiB {}, loaded in {:.2} s",
                 gpu_bytes as f64 / 1048576.0,
                 est as f64 / 1048576.0,
+                expert_bytes as f64 / 1048576.0,
+                if stream { "streamed" } else { "resident" },
                 now_s() - t0
             );
         }
-        Self { hp, file, layers, head_mix, output, tok_embd, ple_table, gpu_bytes, est_bytes: est, _pool: pool }
+        Self { hp, files, layers, head_mix, output, tok_embd, ple_table, expert_src, gpu_bytes, est_bytes: est, _pool: pool }
     }
 
     /// f32 token embedding row (dequantized on the CPU from the mmap)
     pub fn embed(&self, id: i32, out: &mut [f32]) {
-        let t = &self.tok_embd;
+        let (fi, t) = &self.tok_embd;
         let rb = row_bytes(t.ty, t.ne[0]);
-        let data = self.file.tensor_data(t);
+        let data = self.files[*fi].tensor_data(t);
         if id < 0 || id as usize >= self.hp.n_vocab {
             die!("token id {id} out of range");
         }
@@ -455,10 +640,10 @@ impl Q4Model {
     /// PLE n-gram embeddings of `toks` (preceded by `prev`, oldest first), read from the mmap:
     /// `out[t]` = the `n_heads` table rows of token t, head-major. No part of the table lives on the GPU.
     pub fn ple_embed(&self, prev: &[i32], toks: &[i32], out: &mut [f32]) {
-        let (Some(p), Some(t)) = (self.hp.ple.as_ref(), self.ple_table.as_ref()) else { die!("qwen4exp: no PLE table") };
+        let (Some(p), Some((fi, t))) = (self.hp.ple.as_ref(), self.ple_table.as_ref()) else { die!("qwen4exp: no PLE table") };
         let (hd, nh) = (p.head_dim, p.n_heads);
         let rb = row_bytes(t.ty, hd as i64);
-        let data = self.file.tensor_data(t);
+        let data = self.files[*fi].tensor_data(t);
         let n_rows = t.ne[1] as u64;
         let at = |i: usize, s: usize| -> Option<i32> {
             // token s positions before toks[i]

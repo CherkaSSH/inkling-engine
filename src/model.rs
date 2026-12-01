@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 
 use crate::die;
 use crate::gguf::{
-    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q4_K, T_Q5_0, T_Q5_K,
-    T_Q6_K, T_Q8_0,
+    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q3_K, T_Q4_0,
+    T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
     qtype, row_bytes,
 };
 use crate::iq1s_grid::{K_IQ1S_GRID, repack_iq1s_block};
@@ -358,6 +358,66 @@ pub(crate) fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
                 }
             }
         }
+        T_Q4_0 => {
+            for b in 0..k / 32 {
+                let blk = &src[b * 18..b * 18 + 18];
+                let d = fp16_to_f32(rd16(blk, 0));
+                for j in 0..16 {
+                    y[b * 32 + j] = d * ((blk[2 + j] & 0xF) as i32 - 8) as f32;
+                    y[b * 32 + j + 16] = d * ((blk[2 + j] >> 4) as i32 - 8) as f32;
+                }
+            }
+        }
+        T_IQ4_NL => {
+            const KV: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+            for b in 0..k / 32 {
+                let blk = &src[b * 18..b * 18 + 18];
+                let d = fp16_to_f32(rd16(blk, 0));
+                for j in 0..16 {
+                    y[b * 32 + j] = d * KV[(blk[2 + j] & 0xF) as usize] as f32;
+                    y[b * 32 + j + 16] = d * KV[(blk[2 + j] >> 4) as usize] as f32;
+                }
+            }
+        }
+        T_Q3_K => {
+            // ggml dequantize_row_q3_K: hmask[32] | qs[64] | scales[12] (6-bit, packed) | d
+            const M1: u32 = 0x0303_0303;
+            const M2: u32 = 0x0f0f_0f0f;
+            for b in 0..k / 256 {
+                let blk = &src[b * 110..b * 110 + 110];
+                let (hm, qs, sc) = (&blk[..32], &blk[32..96], &blk[96..108]);
+                let d = fp16_to_f32(rd16(blk, 108));
+                let w = |i: usize| u32::from_le_bytes([sc[4 * i], sc[4 * i + 1], sc[4 * i + 2], sc[4 * i + 3]]);
+                let (a0, a1, tmp) = (w(0), w(1), w(2));
+                let aux = [
+                    (a0 & M2) | ((tmp & M1) << 4),
+                    (a1 & M2) | (((tmp >> 2) & M1) << 4),
+                    ((a0 >> 4) & M2) | (((tmp >> 4) & M1) << 4),
+                    ((a1 >> 4) & M2) | (((tmp >> 6) & M1) << 4),
+                ];
+                let scale = |i: usize| ((aux[i / 4] >> (8 * (i % 4))) & 0xFF) as u8 as i8 as i32 - 32;
+                let o = &mut y[b * 256..b * 256 + 256];
+                let (mut is, mut n) = (0usize, 0usize);
+                let mut m = 1u8;
+                for half in 0..2 {
+                    let q = &qs[half * 32..half * 32 + 32];
+                    for j in 0..4 {
+                        let shift = 2 * j;
+                        for part in 0..2 {
+                            let dl = d * scale(is) as f32;
+                            is += 1;
+                            for l in 0..16 {
+                                let i = l + 16 * part;
+                                let v = ((q[i] >> shift) & 3) as i32 - if hm[i] & m != 0 { 0 } else { 4 };
+                                o[n] = dl * v as f32;
+                                n += 1;
+                            }
+                        }
+                        m <<= 1;
+                    }
+                }
+            }
+        }
         _ => die!("type {} not supported on CPU", qtype(ty).name),
     }
 }
@@ -564,7 +624,7 @@ fn is_native_copy_type(ty: u32) -> bool {
     ty == T_BF16 || ty == T_F16 || ty == T_NVFP4 || ty == T_Q4_K
 }
 
-fn is_raw_copy_type(ty: u32, raw_layout: bool) -> bool {
+pub(crate) fn is_raw_copy_type(ty: u32, raw_layout: bool) -> bool {
     is_native_copy_type(ty) || (ty == T_Q8_0 && raw_layout)
 }
 
@@ -847,18 +907,18 @@ unsafe fn uring_enter(rfd: i32, to_submit: u32, min_complete: u32, flags: u32) -
 // ---- async SSD reader ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct IoJob {
-    file_off: u64,
-    nbytes: usize,
-    ty: u32,
-    ne0: i64,
-    rows: i64,
-    blk_row: u32,
-    dst_q: *mut u8,
-    dst_s: *mut u8,
-    dst_h: *mut u8,
-    raw_copy: bool,
-    pending_counter: *const AtomicI32,
+pub(crate) struct IoJob {
+    pub(crate) file_off: u64,
+    pub(crate) nbytes: usize,
+    pub(crate) ty: u32,
+    pub(crate) ne0: i64,
+    pub(crate) rows: i64,
+    pub(crate) blk_row: u32,
+    pub(crate) dst_q: *mut u8,
+    pub(crate) dst_s: *mut u8,
+    pub(crate) dst_h: *mut u8,
+    pub(crate) raw_copy: bool,
+    pub(crate) pending_counter: *const AtomicI32,
 }
 
 // SAFETY: destinations are host-mapped GPU slots kept alive (and drained) by the owning Model.
@@ -1019,10 +1079,10 @@ const MAX_QD: usize = 32;
 /// Persistent async SSD reader: Linux io_uring + O_DIRECT at deep queue depth (QD=12..32),
 /// overlapping CPU copy/repack with remaining in-flight NVMe reads as each CQE completes.
 /// Falls back cleanly to a persistent worker pool if io_uring_setup is unavailable.
-struct UringReader {
+pub(crate) struct UringReader {
     fd: i32,
     direct_io: bool,
-    use_uring: bool,
+    pub(crate) use_uring: bool,
     rfd: i32,
     sq_ptr: *mut u8,
     cq_ptr: *mut u8,
@@ -1065,7 +1125,7 @@ unsafe impl Send for UringReader {}
 unsafe impl Sync for UringReader {}
 
 impl UringReader {
-    fn new(fd: i32, direct_io: bool, max_exp_bytes: usize) -> Box<Self> {
+    pub(crate) fn new(fd: i32, direct_io: bool, max_exp_bytes: usize) -> Box<Self> {
         let buf_bytes = (max_exp_bytes + 8192 + 4095) & !4095usize;
         // Keep staging pool <= 128 MiB while maintaining deep QD=12..32
         let n_bufs = ((128usize << 20) / buf_bytes.max(4096)).clamp(12, MAX_QD);
@@ -1360,7 +1420,7 @@ impl UringReader {
         self.pending_sub = 0;
     }
 
-    fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) {
         if !self.use_uring {
             return;
         }
@@ -1373,7 +1433,7 @@ impl UringReader {
         self.use_uring && (self.io_inflight > 0 || !self.demand_q.is_empty() || !self.prefetch_q.is_empty())
     }
 
-    fn enqueue(&mut self, jobs: &[IoJob], is_prefetch: bool) {
+    pub(crate) fn enqueue(&mut self, jobs: &[IoJob], is_prefetch: bool) {
         if jobs.is_empty() || !self.use_uring {
             return;
         }
@@ -1382,7 +1442,7 @@ impl UringReader {
         self.poll();
     }
 
-    fn wait_for(&mut self, counters: &[*const AtomicI32], out_io_s: &mut f64, out_repack_s: &mut f64) {
+    pub(crate) fn wait_for(&mut self, counters: &[*const AtomicI32], out_io_s: &mut f64, out_repack_s: &mut f64) {
         if counters.is_empty() || !self.use_uring {
             return;
         }
@@ -1427,7 +1487,7 @@ impl UringReader {
         }
     }
 
-    fn drain_all(&mut self) {
+    pub(crate) fn drain_all(&mut self) {
         if !self.use_uring {
             return;
         }
@@ -1447,7 +1507,7 @@ impl UringReader {
         }
     }
 
-    fn run_batch_fallback(&mut self, jobs: &[IoJob], out_io_s: &mut f64, out_repack_s: &mut f64) {
+    pub(crate) fn run_batch_fallback(&mut self, jobs: &[IoJob], out_io_s: &mut f64, out_repack_s: &mut f64) {
         if jobs.is_empty() {
             return;
         }
@@ -1597,6 +1657,53 @@ fn write_cached(path: &Path, data: &[u8]) {
     if std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// Upload a (non-expert) row-stacked matrix requantized to Q8_0 (per-32 int8, fp16 scale; ggml quantize_row_q8_0)
+/// from any CPU-dequantizable type. Used for types without a GPU kernel instead of the 2x larger F16 upcast.
+pub(crate) fn upload_mat_q8(file: &GgufFile, parts: &[&GgufTensor], al: &mut Allocator) -> GpuMat {
+    let p0 = parts[0];
+    let mut m = GpuMat { k: p0.ne[0] as u32, ty: T_Q8_0, ..Default::default() };
+    if parts.iter().any(|p| p.ne[0] != p0.ne[0] || p.ne[2] > 1) || !m.k.is_multiple_of(32) {
+        die!("{}: cannot requantize to Q8_0", p0.name);
+    }
+    m.m = parts.iter().map(|p| p.ne[1]).sum::<i64>() as u32;
+    (m.blk_row, m.es_q, m.es_s, m.es_h) = mat_plane_sizes(T_Q8_0, m.k, m.m, &p0.name);
+    let (qa, qh) = al.alloc(m.es_q as usize);
+    let (sa, sh) = al.alloc(m.es_s as usize);
+    (m.q, m.s) = (qa, sa);
+    let (qp, sp) = (SendPtr(qh), SendPtr(sh));
+    let kk = m.k as usize;
+    let nb = kk / 32;
+    let mut row0 = 0usize;
+    for p in parts {
+        let data = file.tensor_data(p);
+        let rb = row_bytes(p.ty, p.ne[0]);
+        let pty = p.ty;
+        parallel_rows(p.ne[1], |r0, r1| {
+            let mut x = vec![0f32; kk];
+            for r in r0 as usize..r1 as usize {
+                dequant_row(pty, &data[r * rb..(r + 1) * rb], &mut x, kk);
+                let g0 = (row0 + r) * nb;
+                for b in 0..nb {
+                    let v = &x[b * 32..b * 32 + 32];
+                    let amax = v.iter().fold(0f32, |a, &y| a.max(y.abs()));
+                    let d = amax / 127.0;
+                    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                    // SAFETY: block g0 + b lies in this row's disjoint slice of the planes
+                    unsafe {
+                        let q = qp.get().add((g0 + b) * 32) as *mut i8;
+                        for (i, &y) in v.iter().enumerate() {
+                            *q.add(i) = (y * id).round() as i8;
+                        }
+                        ptr::copy_nonoverlapping(f32_to_fp16(d).to_le_bytes().as_ptr(), sp.get().add((g0 + b) * 2), 2);
+                    }
+                }
+            }
+        });
+        row0 += p.ne[1] as usize;
+    }
+    m
 }
 
 pub(crate) fn upload_mat(file: &GgufFile, parts: &[&GgufTensor], force_f16: bool, requant: Option<&RequantQ4k>, al: &mut Allocator) -> GpuMat {

@@ -92,6 +92,7 @@ fn collect_variants() -> Vec<Variant> {
         }
         add(format!("mm_dense_{t}"), "mm_xmx.comp", vec![format!("-DTYPE_{t}")]);
         add(format!("moe_gu_xmx_{t}"), "moe_gu_xmx.comp", vec![format!("-DTYPE_{t}")]);
+        add(format!("moe_gu_xmx_silu_{t}"), "moe_gu_xmx.comp", vec![format!("-DTYPE_{t}"), "-DACT_SILU".into()]);
         add(format!("moe_down_xmx_{t}"), "moe_down_xmx.comp", vec![format!("-DTYPE_{t}")]);
     }
 
@@ -180,7 +181,7 @@ fn collect_variants() -> Vec<Variant> {
     // qwen4exp element-wise kernels
     let q4x_ops = [
         "rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm",
-        "ple_gate", "ple_gated", "ple_conv", "add2",
+        "ple_gate", "ple_gated", "ple_conv", "add2", "moe_sum",
     ];
     for (i, op) in q4x_ops.iter().enumerate() {
         if !op.is_empty() {

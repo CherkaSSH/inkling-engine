@@ -3,7 +3,7 @@
 //! Residual: `hc` streams [T][hc][n_embd]. Each layer: attention mixer -> token mixer (GDN or QSA) -> combine,
 //! FFN mixer -> MoE + shared expert -> combine. The head mixer feeds the LM head.
 //! Matvecs use the DP4A `mvq` kernels on int8 activation blobs; everything else is `q4x.comp`.
-//! Stages not implemented yet can be fed from llama.cpp reference dumps (`--ref DIR`, tools/ref_dump.cpp).
+//! Routed experts are resident or streamed from the SSD through `ExpertCache` (synced per MoE layer).
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,9 +11,10 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::die;
-use crate::engine::{DownPush, GuPush, MV_WG, lpr_for, mvq_name, tname};
+use crate::engine::{DnXmxPush, DownPush, GuPush, GuXmxPush, MV_WG, RoutePush, ToF16Push, XmxPush, lpr_for, mvq_name, tname};
 use crate::model::GpuMat;
-use crate::qwen4::model::{HcMix, Q4Model};
+use crate::qwen4::experts::ExpertCache;
+use crate::qwen4::model::{HcMix, Q4Model, Stacked};
 use crate::shaders::find_shader;
 use crate::util::as_bytes;
 use crate::vk::{VkBuffer, VkContext, VkPipeline};
@@ -63,6 +64,15 @@ struct OpPush {
 
 const fn blob(k: usize) -> usize {
     k + k / 2
+}
+
+/// Batches above this many tokens use the XMX kernels (f16 activations): `mm_dense_*` for dense matrices and
+/// the expert-grouped `moe_*_xmx_*` for the routed experts. Smaller batches use the DP4A int8 kernels.
+const XMX_MIN: usize = 64;
+
+/// Bytes of an int8 activation region for `t` tokens of `k` values plus its f16 copy (see `Q4Engine::x16_of`).
+const fn qregion(t: usize, k: usize) -> usize {
+    t * blob(k) + t * k * 2
 }
 
 /// qsa.comp push constants
@@ -122,6 +132,14 @@ struct Layout {
     ple_g: usize,
     ple_gated: usize,
     ple_norm: usize,
+    // expert-grouped XMX MoE (moe_route.comp worklist), batches > XMX_MIN
+    cnt: usize,
+    eoff: usize,
+    list: usize,
+    tiles: usize,
+    ind: usize,
+    act16: usize,
+    mo: usize,
     logits: usize,
     total: usize,
     /// row stride of `scores`: QSA blocks in the context
@@ -142,20 +160,20 @@ impl Layout {
         let mut l = Layout {
             res: take(t * hc * e * 4),
             xn: take(t * hc * e * 4),
-            xnq: take(t * blob(hc * e)),
+            xnq: take(qregion(t, hc * e)),
             lo: take(t * hp.hc_rank * 4),
-            loq: take(t * blob(hp.hc_rank)),
+            loq: take(qregion(t, hp.hc_rank)),
             inj: take(t * hc * 4),
             gate: take(t * hc * e * 4),
             mix: take(t * e * 4),
-            mixq: take(t * blob(e)),
+            mixq: take(qregion(t, e)),
             out: take(t * e * 4),
             qkv: take(t * hp.conv_dim() * 4),
             conv: take(t * hp.conv_dim() * 4),
             z: take(t * hp.v_dim() * 4),
             ba: take(t * 2 * hp.ssm_v_heads * 4),
             gout: take(t * hp.v_dim() * 4),
-            goutq: take(t * blob(hp.v_dim())),
+            goutq: take(qregion(t, hp.v_dim())),
             rlog: take(t * hp.n_expert * 4),
             ids: take(t * hp.n_used * 4),
             wts: take(t * hp.n_used * 4),
@@ -163,7 +181,7 @@ impl Layout {
             moe: take(t * e * 4),
             sgu: take(t * 2 * hp.n_ff_shexp.max(1) * 4),
             sact: take(t * hp.n_ff_shexp.max(32) * 4),
-            sactq: take(t * blob(hp.n_ff_shexp.max(32))),
+            sactq: take(qregion(t, hp.n_ff_shexp.max(32))),
             sh: take(t * e * 4),
             sg: take(t * 4),
             qfull: take(t * hp.n_head * 2 * hp.head_dim * 4),
@@ -175,14 +193,21 @@ impl Layout {
             scores: take(t * (n_ctx / hp.kpool.max(1)).max(1) * 4),
             thr: take(t * 4),
             aout: take(t * hp.n_head * hp.head_dim * 4),
-            aoutq: take(t * blob(hp.n_head * hp.head_dim)),
+            aoutq: take(qregion(t, hp.n_head * hp.head_dim)),
             ple_emb: take(t * ple_in * 4),
-            ple_embq: take(t * blob(ple_in)),
+            ple_embq: take(qregion(t, ple_in)),
             ple_key: take(t * hc * e * 4),
             ple_val: take(t * e * 4),
             ple_g: take(t * hc * 4),
             ple_gated: take(t * hc * e * 4),
             ple_norm: take(t * hc * e * 4),
+            cnt: take(hp.n_expert * 4),
+            eoff: take(hp.n_expert * 4),
+            list: take(t * hp.n_used * 4),
+            tiles: take((t * hp.n_used / 64 + hp.n_expert) * 4),
+            ind: take(6 * 4),
+            act16: take(if t > XMX_MIN { t * hp.n_used * hp.n_ff_exp * 2 } else { 0 }),
+            mo: take(if t > XMX_MIN { t * hp.n_used * e * 4 } else { 0 }),
             logits: take(hp.n_vocab * 4),
             total: 0,
             n_blocks: (n_ctx / hp.kpool.max(1)).max(1),
@@ -205,6 +230,20 @@ struct QsaCache {
     v: u64,
     raw: u64,
     pooled: u64,
+}
+
+/// Timestamp queries per command buffer (the VkContext query pool size).
+const PROF_QUERIES: usize = 4096;
+
+#[derive(Default)]
+struct Prof {
+    /// kernel of each timestamp written into the current command buffer (timestamp i + 1 ends names[i])
+    names: Vec<String>,
+    /// kernel -> (GPU ms, dispatches)
+    acc: HashMap<String, (f64, u64)>,
+    syncs: u64,
+    /// label for the next dispatch instead of its pipeline name
+    tag: Option<String>,
 }
 
 pub struct Q4Engine {
@@ -232,10 +271,26 @@ pub struct Q4Engine {
     /// dump only names containing one of these (empty: all)
     dump_only: Vec<String>,
     dump_seen: HashMap<String, usize>,
+    /// streamed routed experts (None: resident)
+    experts: Option<ExpertCache>,
+    prof: Option<Prof>,
+}
+
+/// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
+const GPU_TARGET: usize = 22 << 30;
+const MIN_FREE: usize = 2 << 30;
+
+/// /proc/meminfo MemAvailable in bytes
+pub fn mem_available() -> Option<usize> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: usize = s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
 }
 
 impl Q4Engine {
-    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize, n_ctx: usize) -> Self {
+    /// `cache_mib` / `direct_io` apply when the model streams its routed experts; `cache_mib` None sizes the cache
+    /// to fill `GPU_TARGET` of total GPU memory, keeping `MIN_FREE` of MemAvailable.
+    pub fn new(m: &Q4Model, vk: Arc<VkContext>, max_t: usize, n_ctx: usize, cache_mib: Option<usize>, direct_io: bool) -> Self {
         let hp = &m.hp;
         if hp.kpool == 0 || !hp.idx_top_k.is_multiple_of(hp.kpool) || hp.head_dim != 256 || hp.idx_dim > 256 {
             die!("qwen4exp: QSA kernels need kpool > 0 dividing top_k, head_dim 256, indexer dim <= 256");
@@ -283,6 +338,23 @@ impl Q4Engine {
         // SAFETY: fresh host-visible buffer; recurrent state starts at zero
         unsafe { std::ptr::write_bytes(state.host, 0, state.size) };
         let cb = vk.begin(true);
+        let experts = (!m.expert_src.is_empty()).then(|| {
+            let mib = cache_mib.unwrap_or_else(|| {
+                let left = GPU_TARGET.saturating_sub(vk.allocated());
+                let free = mem_available().map_or(usize::MAX, |a| a.saturating_sub(MIN_FREE));
+                left.min(free) >> 20
+            });
+            ExpertCache::new(m, &vk, mib, direct_io)
+        });
+        if let Some(c) = experts.as_ref() {
+            eprintln!(
+                "qwen4exp: expert cache {} slots x {:.2} MiB = {:.2} GiB ({:.1}% of all experts)",
+                c.n_slots(),
+                c.slot_bytes() as f64 / 1048576.0,
+                (c.n_slots() * c.slot_bytes()) as f64 / (1u64 << 30) as f64,
+                100.0 * c.n_slots() as f64 / (hp.n_expert * hp.n_layer) as f64
+            );
+        }
         Self {
             vk,
             _state: state,
@@ -303,6 +375,32 @@ impl Q4Engine {
             dump: None,
             dump_only: Vec::new(),
             dump_seen: HashMap::new(),
+            experts,
+            prof: None,
+        }
+    }
+
+    /// ", experts: hit% (hits/total), prefetch useful/issued, MiB read, stream time" or "" when resident
+    pub fn expert_report(&self) -> String {
+        let Some(c) = self.experts.as_ref() else { return String::new() };
+        let s = c.stats;
+        let tot = (s.hits + s.misses).max(1);
+        format!(
+            ", experts {:.1}% hit ({}/{}), prefetch {}/{} used, {:.0} MiB read, stream wait {:.2} s{}",
+            100.0 * s.hits as f64 / tot as f64,
+            s.hits,
+            tot,
+            s.prefetch_hits,
+            s.prefetch_issued,
+            s.bytes_io as f64 / 1048576.0,
+            s.stream_s,
+            if s.released > 0 { format!(", {} cache segments released", s.released) } else { String::new() }
+        )
+    }
+
+    pub fn reset_expert_stats(&mut self) {
+        if let Some(c) = self.experts.as_mut() {
+            c.stats = Default::default();
         }
     }
 
@@ -337,6 +435,33 @@ impl Q4Engine {
         buf[..src.len()].copy_from_slice(src);
         self.vk.dispatch_bytes(self.cb, &pipe, &buf, g[0], g[1], g[2]);
         self.vk.barrier(self.cb);
+        if let Some(pr) = self.prof.as_mut()
+            && pr.names.len() + 2 < PROF_QUERIES
+        {
+            pr.names.push(pr.tag.take().unwrap_or_else(|| name.to_string()));
+            self.vk.timestamp(self.cb, pr.names.len() as u32, 0);
+        }
+    }
+
+    /// start profiling (GPU timestamps after every dispatch); `profile_report` prints the totals per kernel
+    pub fn enable_profile(&mut self) {
+        self.sync();
+        self.prof = Some(Prof::default());
+        self.vk.timestamp(self.cb, 0, PROF_QUERIES as u32);
+    }
+
+    /// per-kernel GPU ms since `enable_profile`, largest first
+    pub fn profile_report(&mut self) -> String {
+        self.sync();
+        let Some(pr) = self.prof.as_mut() else { return String::new() };
+        let mut v: Vec<(&String, &(f64, u64))> = pr.acc.iter().collect();
+        v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let gpu: f64 = v.iter().map(|x| x.1.0).sum();
+        let mut s = format!("GPU {gpu:.1} ms in {} syncs\n", pr.syncs);
+        for (n, (ms, c)) in v.iter().take(24) {
+            s += &format!("  {ms:9.2} ms {:5.1}%  {c:7}x  {n}\n", 100.0 * ms / gpu.max(1e-9));
+        }
+        s
     }
 
     fn op(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], f: [f32; 2], g: [u32; 3]) {
@@ -350,6 +475,18 @@ impl Q4Engine {
         self.vk.submit_wait(self.cb);
         self.vk.free_cmd(self.cb);
         self.cb = self.vk.begin(true);
+        if let Some(pr) = self.prof.as_mut() {
+            if !pr.names.is_empty() {
+                let ts = self.vk.read_timestamps(pr.names.len() as u32 + 1);
+                for (i, n) in pr.names.drain(..).enumerate() {
+                    let e = pr.acc.entry(n).or_insert((0.0, 0));
+                    e.0 += ts[i + 1] - ts[i];
+                    e.1 += 1;
+                }
+                pr.syncs += 1;
+            }
+            self.vk.timestamp(self.cb, 0, PROF_QUERIES as u32);
+        }
     }
 
     fn read(&mut self, off: usize, n: usize) -> Vec<f32> {
@@ -383,9 +520,41 @@ impl Q4Engine {
         f.write_all(line.as_bytes()).unwrap();
     }
 
-    /// Y[t][0..w.m] = W . blob[t] for the current tokens (ystride floats per token)
+    /// f16 copy of the int8 activation region `q` of `k` values per token (filled by `quant` for XMX batches)
+    fn x16_of(&self, q: u64, k: usize) -> u64 {
+        q + (self.max_t * blob(k)) as u64
+    }
+
+    /// XMX batches: dense matrices of these shapes run on `mm_dense_*` (BK 64, 128 for Q6_K)
+    fn use_xmx(&self, w: &GpuMat) -> bool {
+        self.ntok > XMX_MIN && w.k.is_multiple_of(if w.ty == crate::gguf::T_Q6_K { 128 } else { 64 })
+    }
+
+    /// Y[t][0..w.m] = W . blob[t] for the current tokens (ystride floats per token); `xq` is a region base
     fn mv(&mut self, w: &GpuMat, xq: u64, k: usize, y: u64, ystride: usize) {
         let ntok = self.ntok;
+        if self.use_xmx(w) {
+            let p = XmxPush {
+                wq: w.q,
+                ws: w.s,
+                wh: w.h,
+                x: self.x16_of(xq, k),
+                y,
+                k: w.k,
+                m: w.m,
+                blk_row: w.blk_row,
+                ntok: ntok as u32,
+                xstride: k as u32,
+                ystride: ystride as u32,
+                ..Default::default()
+            };
+            let name = format!("mm_dense_{}", tname(w.ty));
+            if let Some(pr) = self.prof.as_mut() {
+                pr.tag = Some(format!("{name} K{} M{}", w.k, w.m));
+            }
+            self.dispatch(&name, 256, 8, &p, [(ntok as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+            return;
+        }
         let mut p = MvPush {
             wq: w.q,
             ws: w.s,
@@ -411,17 +580,36 @@ impl Q4Engine {
         let lpr = lpr_for(w.ty, w.k);
         let rows = MV_WG / lpr * r;
         let name = mvq_name(w.ty, if ntok == 1 { 1 } else { 8 }, 0, lpr, r);
+        if let Some(pr) = self.prof.as_mut() {
+            pr.tag = Some(format!("{name} K{} M{}", w.k, w.m));
+        }
         let g = p.m.div_ceil(rows);
         self.dispatch(&name, MV_WG, 16, &p, [g, 1, 1]);
     }
 
-    /// blob[t] = int8(X[t][0..k]) for the current tokens
+    /// [a | b] rows of a `Stacked` weight into Y[t][0..a.m + b.m]
+    fn mv_stacked(&mut self, w: &Stacked, xq: u64, k: usize, y: u64, ystride: usize) {
+        self.mv(&w.a, xq, k, y, ystride);
+        if w.b.m != 0 {
+            self.mv(&w.b, xq, k, y + w.a.m as u64 * 4, ystride);
+        }
+    }
+
+    /// blob[t] = int8(X[t][0..k]) for the current tokens; XMX batches also get the f16 copy at `x16_of(q, k)`
     fn quant(&mut self, x: u64, xstride: usize, k: usize, q: u64) {
         if !k.is_multiple_of(32) {
             die!("quant: K={k} is not a multiple of 32");
         }
         let n = [k as u32, xstride as u32, blob(k) as u32, 0];
         self.op("quant", [x, q, 0, 0], n, [0.0; 2], [(k / 32).div_ceil(256) as u32, self.ntok as u32, 1]);
+        if self.ntok > XMX_MIN {
+            if xstride != k {
+                die!("quant: XMX batches need contiguous rows (K={k}, stride {xstride})");
+            }
+            let n = (self.ntok * k) as u32;
+            let p = ToF16Push { x, y: self.x16_of(q, k), n8: n / 8, pad: 0 };
+            self.dispatch("to_f16", 256, 16, &p, [(n / 8).div_ceil(256), 1, 1]);
+        }
     }
 
     /// grouped RMSNorm (groups of `d` within rows of `xstride`), weight index modulo `wmod`
@@ -507,7 +695,7 @@ impl Q4Engine {
         self.mv(&g.qkv, mixq, e, qkv, c);
         self.dump(&format!("linear_attn_qkv_mixed-{il}"), self.lay.qkv, c);
         self.mv(&g.z, mixq, e, z, vd);
-        self.mv(&g.ba, mixq, e, ba, 2 * hv);
+        self.mv_stacked(&g.ba, mixq, e, ba, 2 * hv);
         self.dump(&format!("z-{il}"), self.lay.z, vd);
         self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
         self.op("gdn_conv", [qkv, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, 0], [0.0; 2], [c.div_ceil(256) as u32, 1, 1]);
@@ -545,23 +733,153 @@ impl Q4Engine {
     fn ffn(&mut self, m: &Q4Model, il: usize) {
         let hp = &m.hp;
         let l = m.layers[il];
-        let (e, ne, nu, ff) = (hp.n_embd, hp.n_expert, hp.n_used, hp.n_ff_exp);
+        let (e, ne, nu) = (hp.n_embd, hp.n_expert, hp.n_used);
         let n = self.ntok as u32;
-        let (mix, mixq, rlog, ids, wts, eact, moe, out) = (
-            self.at(self.lay.mix),
-            self.at(self.lay.mixq),
-            self.at(self.lay.rlog),
-            self.at(self.lay.ids),
-            self.at(self.lay.wts),
-            self.at(self.lay.eact),
-            self.at(self.lay.moe),
-            self.at(self.lay.out),
-        );
+        let (mix, rlog, ids, wts) = (self.at(self.lay.mix), self.at(self.lay.rlog), self.at(self.lay.ids), self.at(self.lay.wts));
         self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, n, 1]);
         self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
-        self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n.div_ceil(256), 1, 1]);
+        self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
+        // decode: guess the next layer's experts by running its router on this layer's FFN input; the guesses
+        // land in token slot 1 of the routing buffers (free when ntok == 1)
+        let spec = self.experts.is_some() && self.ntok == 1 && self.max_t >= 2 && il + 1 < hp.n_layer;
+        if spec {
+            let (r2, i2, w2) = (rlog + ne as u64 * 4, ids + nu as u64 * 4, wts + nu as u64 * 4);
+            let next = m.layers[il + 1].router;
+            self.op("mv_f32", [next, mix, r2, 0], [e as u32, ne as u32, e as u32, 0], [0.0; 2], [ne as u32, 1, 1]);
+            self.op("route", [r2, i2, w2, 0], [ne as u32, nu as u32, 1, 0], [hp.expert_weights_scale, 0.0], [1, 1, 1]);
+        }
+        // streamed: wait for the routing, make the experts resident, point the kernels at the slot table
+        let (slot_gu, slot_dn) = match self.experts.is_some() {
+            true => {
+                self.sync();
+                let raw = self.read(self.lay.ids, self.ntok * nu);
+                let mut seen = vec![false; ne];
+                let mut uniq = Vec::with_capacity(ne.min(self.ntok * nu));
+                for v in raw {
+                    let id = v.to_bits() as usize;
+                    if id >= ne {
+                        die!("qwen4exp: layer {il}: routed expert id {id} out of range");
+                    }
+                    if !seen[id] {
+                        seen[id] = true;
+                        uniq.push(id as u32);
+                    }
+                }
+                let guess: Vec<u32> = if spec { self.read(self.lay.ids + nu * 4, nu).iter().map(|v| v.to_bits()).collect() } else { Vec::new() };
+                let c = self.experts.as_mut().unwrap();
+                c.ensure(m, il, &uniq);
+                if spec {
+                    c.prefetch(m, il + 1, &guess, nu);
+                }
+                (c.table_gu(), c.table_dn())
+            }
+            false => (0, 0),
+        };
+        if self.ntok > XMX_MIN {
+            self.moe_xmx(m, il, slot_gu, slot_dn);
+        } else {
+            self.moe_dp4a(m, il, slot_gu, slot_dn);
+        }
+        self.dump(&format!("ffn_moe_out-{il}"), self.lay.moe, e);
+        self.shared_expert(m, il);
+    }
+
+    /// routed experts, expert-grouped on XMX (f16 activations): moe_route worklist -> gate/up -> down -> weighted sum
+    fn moe_xmx(&mut self, m: &Q4Model, il: usize, slot_gu: u64, slot_dn: u64) {
+        let hp = &m.hp;
+        let l = m.layers[il];
+        let (e, ne, nu, ff) = (hp.n_embd, hp.n_expert, hp.n_used, hp.n_ff_exp);
         let (wg, wd) = (l.exp_gu, l.exp_down);
+        let n = self.ntok as u32;
+        let at = |o: usize| self.at(o);
+        let (ids, wts, mixq, moe) = (at(self.lay.ids), at(self.lay.wts), at(self.lay.mixq), at(self.lay.moe));
+        let (cnt, off, list, tiles, ind, act16, mo) =
+            (at(self.lay.cnt), at(self.lay.eoff), at(self.lay.list), at(self.lay.tiles), at(self.lay.ind), at(self.lay.act16), at(self.lay.mo));
+        let r = RoutePush {
+            ids,
+            cnt,
+            off,
+            list,
+            tiles,
+            ind,
+            n_entries: n * nu as u32,
+            n_expert: ne as u32,
+            n_gu_blk: (ff / 64) as u32,
+            n_dn_blk: wd.m.div_ceil(128),
+        };
+        self.dispatch("moe_route", 256, 32, &r, [1, 1, 1]);
+        self.vk.barrier_full(self.cb);
+        let gp = GuXmxPush {
+            wq: wg.q,
+            ws: wg.s,
+            wh: wg.h,
+            x: self.x16_of(mixq, e),
+            act: act16,
+            cnt,
+            off,
+            list,
+            tiles,
+            es_q: wg.es_q,
+            es_s: wg.es_s,
+            es_h: wg.es_h,
+            slot: slot_gu,
+            k: wg.k,
+            n_ff: ff as u32,
+            blk_row: wg.blk_row,
+            n_used: nu as u32,
+            xstride: e as u32,
+            astride: ff as u32,
+            ..Default::default()
+        };
+        self.dispatch_indirect(&format!("moe_gu_xmx_silu_{}", tname(wg.ty)), &gp, self.lay.ind as u64);
+        let dp = DnXmxPush {
+            wq: wd.q,
+            ws: wd.s,
+            wh: wd.h,
+            act: act16,
+            mo,
+            cnt,
+            off,
+            list,
+            tiles,
+            es_q: wd.es_q,
+            es_s: wd.es_s,
+            es_h: wd.es_h,
+            slot: slot_dn,
+            k: wd.k,
+            m: wd.m,
+            blk_row: wd.blk_row,
+            astride: wd.k,
+            ..Default::default()
+        };
+        self.dispatch_indirect(&format!("moe_down_xmx_{}", tname(wd.ty)), &dp, self.lay.ind as u64 + 12);
+        self.op("moe_sum", [mo, wts, moe, 0], [e as u32, nu as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
+    }
+
+    /// indirect dispatch whose group counts an earlier dispatch wrote into the activation buffer at `off`
+    fn dispatch_indirect<T: Copy>(&mut self, name: &str, p: &T, off: u64) {
+        let pipe = self.pipe(name, 256, 8);
+        self.vk.barrier_full(self.cb);
+        self.vk.dispatch_indirect(self.cb, &pipe, p, self.act.buf, off);
+        self.vk.barrier(self.cb);
+        if let Some(pr) = self.prof.as_mut()
+            && pr.names.len() + 2 < PROF_QUERIES
+        {
+            pr.names.push(name.to_string());
+            self.vk.timestamp(self.cb, pr.names.len() as u32, 0);
+        }
+    }
+
+    /// routed experts on DP4A, per (token, slot) for gate/up and in chunks of <= 8 tokens for down
+    fn moe_dp4a(&mut self, m: &Q4Model, il: usize, slot_gu: u64, slot_dn: u64) {
+        let hp = &m.hp;
+        let l = m.layers[il];
+        let (e, nu, ff) = (hp.n_embd, hp.n_used, hp.n_ff_exp);
+        let (wg, wd) = (l.exp_gu, l.exp_down);
+        let n = self.ntok as u32;
+        let (mixq, ids, wts, eact, moe) =
+            (self.at(self.lay.mixq), self.at(self.lay.ids), self.at(self.lay.wts), self.at(self.lay.eact), self.at(self.lay.moe));
         let gp = GuPush {
             wq: wg.q,
             ws: wg.s,
@@ -573,6 +891,7 @@ impl Q4Engine {
             es_s: wg.es_s,
             es_h: wg.es_h,
             k: wg.k,
+            slot: slot_gu,
             n_ff: ff as u32,
             blk_row: wg.blk_row,
             n_used: nu as u32,
@@ -600,6 +919,7 @@ impl Q4Engine {
                 es_s: wd.es_s,
                 es_h: wd.es_h,
                 k: wd.k,
+                slot: slot_dn,
                 m: wd.m,
                 blk_row: wd.blk_row,
                 n_used: nu as u32,
@@ -611,8 +931,16 @@ impl Q4Engine {
             self.dispatch(&name, 16 * nu as u32, 16, &dp, [wd.m.div_ceil(rpw), 1, 1]);
             t0 += c;
         }
-        self.dump(&format!("ffn_moe_out-{il}"), self.lay.moe, e);
-        if l.sh_gu.m == 0 {
+    }
+
+    /// gated shared expert added to the routed output: `moe` -> `out`
+    fn shared_expert(&mut self, m: &Q4Model, il: usize) {
+        let hp = &m.hp;
+        let l = m.layers[il];
+        let e = hp.n_embd;
+        let n = self.ntok as u32;
+        let (mix, mixq, moe, out) = (self.at(self.lay.mix), self.at(self.lay.mixq), self.at(self.lay.moe), self.at(self.lay.out));
+        if l.sh_gu.a.m == 0 {
             let g = [e.div_ceil(256) as u32, n, 1];
             self.op("bcast", [moe, 0, out, 0], [e as u32, 1, 0, 0], [0.0; 2], [g[0], 1, n]);
             return;
@@ -620,7 +948,7 @@ impl Q4Engine {
         let sf = hp.n_ff_shexp;
         let (sgu, sact, sactq, sh, sg) =
             (self.at(self.lay.sgu), self.at(self.lay.sact), self.at(self.lay.sactq), self.at(self.lay.sh), self.at(self.lay.sg));
-        self.mv(&l.sh_gu, mixq, e, sgu, 2 * sf);
+        self.mv_stacked(&l.sh_gu, mixq, e, sgu, 2 * sf);
         self.op("swiglu", [sgu, 0, sact, 0], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
         self.quant(sact, sf, sf, sactq);
         self.mv(&l.sh_down, sactq, sf, sh, e);
@@ -696,8 +1024,8 @@ impl Q4Engine {
         );
         let n = self.ntok as u32;
         self.mv(&a.wq, mixq, e, qfull, nh * 2 * d);
-        self.mv(&a.wkv, mixq, e, kvo, 2 * nkv * d);
-        self.mv(&a.idx_qk, mixq, e, iqk, (nih + 1) * di);
+        self.mv_stacked(&a.wkv, mixq, e, kvo, 2 * nkv * d);
+        self.mv_stacked(&a.idx_qk, mixq, e, iqk, (nih + 1) * di);
         self.dump(&format!("q4_qfull-{il}"), self.lay.qfull, nh * 2 * d);
         self.dump(&format!("q4_kv-{il}"), self.lay.kvo, 2 * nkv * d);
         self.dump(&format!("q4_iqk-{il}"), self.lay.iqk, (nih + 1) * di);

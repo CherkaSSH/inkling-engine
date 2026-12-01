@@ -145,35 +145,59 @@ void main() {
 
 #elif OP == 9
 // MoE routing (llama.cpp build_moe_ffn, softmax gating, normalized weights):
-//   p = softmax(logits); top-N1 experts by p; w = p / max(sum, 6.1e-5) * (F0 != 0 && F0 != 1 ? F0 : 1)
-//   A = logits [t][N0], B = ids u32 [t][N1], C = weights [t][N1]; one thread per token; grid (ceil(T/256)), N2 = T
+//   p = softmax(logits); top-N1 experts by p (ties: lower index); w = p / max(sum, 6.1e-5) * (F0 != 0 && F0 != 1 ? F0 : 1)
+//   A = logits [t][N0], B = ids u32 [t][N1], C = weights [t][N1]; one workgroup per token; grid (T)
+shared float s_bv[32];
+shared uint s_bi[32];
+
+// workgroup argmax: largest v, then smallest index
+uint wg_argmax(float v, uint i, out float best) {
+    const float m = subgroupMax(v);
+    const uint mi = subgroupMin(v == m ? i : 0xffffffffu);
+    if (gl_SubgroupInvocationID == 0u) { s_bv[gl_SubgroupID] = m; s_bi[gl_SubgroupID] = mi; }
+    barrier();
+    float bm = s_bv[0];
+    uint bi = s_bi[0];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s)
+        if (s_bv[s] > bm || (s_bv[s] == bm && s_bi[s] < bi)) { bm = s_bv[s]; bi = s_bi[s]; }
+    barrier();
+    best = bm;
+    return bi;
+}
+
 void main() {
-    const uint t = gl_GlobalInvocationID.x;
-    if (t >= pc.N2) return;
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     const uint ne = pc.N0, nu = pc.N1;
-    float mx = -1e30;
-    for (uint e = 0; e < ne; ++e) mx = max(mx, PF32(pc.A).v[t * ne + e]);
-    float sum = 0.0;
-    for (uint e = 0; e < ne; ++e) sum += exp(PF32(pc.A).v[t * ne + e] - mx);
+    float lm = -1e30;
+    for (uint e = tid; e < ne; e += 256u) lm = max(lm, PF32(pc.A).v[t * ne + e]);
+    float mx;
+    wg_argmax(lm, 0u, mx);
+    float ls = 0.0;
+    for (uint e = tid; e < ne; e += 256u) ls += exp(PF32(pc.A).v[t * ne + e] - mx);
+    const float sum = wg_sum(ls);
     uint ids[16];
     float wsel[16];
     float wsum = 0.0;
     for (uint k = 0; k < nu; ++k) {
-        float best = -1e30; uint bi = 0u;
-        for (uint e = 0; e < ne; ++e) {
+        float lb = -1e30;
+        uint li = 0xffffffffu;
+        for (uint e = tid; e < ne; e += 256u) {
             bool taken = false;
             for (uint j = 0; j < k; ++j) taken = taken || ids[j] == e;
             const float v = PF32(pc.A).v[t * ne + e];
-            if (!taken && v > best) { best = v; bi = e; }
+            if (!taken && v > lb) { lb = v; li = e; }
         }
-        ids[k] = bi;
+        float best;
+        ids[k] = wg_argmax(lb, li, best);
         wsel[k] = exp(best - mx) / sum;
         wsum += wsel[k];
     }
-    const float scale = (pc.F0 != 0.0 && pc.F0 != 1.0) ? pc.F0 : 1.0;
-    for (uint k = 0; k < nu; ++k) {
-        PU32(pc.B).v[t * nu + k] = ids[k];
-        PF32(pc.C).v[t * nu + k] = wsel[k] / max(wsum, 6.103515625e-5) * scale;
+    if (tid == 0u) {
+        const float scale = (pc.F0 != 0.0 && pc.F0 != 1.0) ? pc.F0 : 1.0;
+        for (uint k = 0; k < nu; ++k) {
+            PU32(pc.B).v[t * nu + k] = ids[k];
+            PF32(pc.C).v[t * nu + k] = wsel[k] / max(wsum, 6.103515625e-5) * scale;
+        }
     }
 }
 
@@ -263,6 +287,21 @@ void main() {
     const uint o = t * pc.N0 + i;
     precise const float r = PF32(pc.C).v[o] + (PF32(pc.A).v[o] + PF32(pc.B).v[o]);
     PF32(pc.C).v[o] = r;
+}
+
+#elif OP == 17
+// routed MoE sum over the expert-grouped outputs: Y[t][c] = sum_k W[t][k] * MO[t * N1 + k][c] (slot order)
+//   A = MO [t * N1][N0], B = W [t][N1], C = Y [t][N0]; grid (ceil(N0/256), tokens)
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (c >= pc.N0) return;
+    float s = 0.0;
+    for (uint k = 0; k < pc.N1; ++k) {
+        precise const float p = PF32(pc.B).v[t * pc.N1 + k] * PF32(pc.A).v[(t * pc.N1 + k) * pc.N0 + c];
+        precise const float a = s + p;
+        s = a;
+    }
+    PF32(pc.C).v[t * pc.N0 + c] = s;
 }
 
 #else
