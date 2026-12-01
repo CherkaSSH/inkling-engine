@@ -1,19 +1,28 @@
 #version 460
 // DFlash2 2-tap grouped dynamic depthwise convolution across one block of B=8 tokens.
-// X: [8][2304] f32, DELTA: [8][576] f32 ([8][2 side][2 tap][144 group]), BASE: [2][2][2304] f32.
+// X: [8][N_EMBD] f32, DELTA: [8][4*GROUPS] f32 ([8][2 side][2 tap][GROUPS]), BASE: [2][2][N_EMBD] f32.
 // side = pc.side (0 = input conv, 1 = output conv).
-// Writes optional O ([8][2304] f32) and/or OQ ([8] q8_1 blobs, K=2304, stride 3456 B).
-// grid: (8, 1), local_size = 576, subgroup = 16.
+// Writes optional O ([8][N_EMBD] f32) and/or OQ ([8] q8_1 blobs, K=N_EMBD, stride EM_BLOB B).
+// grid: (8, 1), local_size = N_EMBD / 4, subgroup = 16.
 #include "common.glsl"
 
-layout(local_size_x = 576) in;
+#ifndef N_EMBD
+#define N_EMBD 2304u
+#endif
+#define VEC4S (N_EMBD / 4u)
+#define GROUPS (N_EMBD / 16u)
+#define DELTA_SIDE (2u * GROUPS)
+#define DELTA_STRIDE (4u * GROUPS)
+#define EM_BLOB (N_EMBD + N_EMBD / 2u)
+
+layout(local_size_x = VEC4S) in;
 
 layout(push_constant) uniform PC {
-    uint64_t X;       // [8][2304] f32
-    uint64_t DELTA;   // [8][576] f32
-    uint64_t BASE;    // [2][2][2304] f32
-    uint64_t O;       // [8][2304] f32, or 0
-    uint64_t OQ;      // [8] q8_1 blobs (stride 3456 B), or 0
+    uint64_t X;       // [8][N_EMBD] f32
+    uint64_t DELTA;   // [8][DELTA_STRIDE] f32
+    uint64_t BASE;    // [2][2][N_EMBD] f32
+    uint64_t O;       // [8][N_EMBD] f32, or 0
+    uint64_t OQ;      // [8] q8_1 blobs (stride EM_BLOB B), or 0
     uint side;        // 0 = input conv, 1 = output conv
     uint pad0;
 } pc;
@@ -23,30 +32,30 @@ void main() {
     const uint t = gl_WorkGroupID.x;         // 0..7
     const uint g = tid >> 2;                 // group 0..143 (group_size = 16 = 4 vec4s)
 
-    const uint base_off = pc.side * (2u * 576u);
+    const uint base_off = pc.side * (2u * VEC4S);
     const vec4 b0 = PF32x4(pc.BASE).v[base_off + tid];
-    const vec4 b1 = PF32x4(pc.BASE).v[base_off + 576u + tid];
+    const vec4 b1 = PF32x4(pc.BASE).v[base_off + VEC4S + tid];
 
-    const uint d_off = t * 576u + pc.side * 288u;
+    const uint d_off = t * DELTA_STRIDE + pc.side * DELTA_SIDE;
     const float d0 = PF32(pc.DELTA).v[d_off + g];
-    const float d1 = PF32(pc.DELTA).v[d_off + 144u + g];
+    const float d1 = PF32(pc.DELTA).v[d_off + GROUPS + g];
 
-    vec4 outv = (b0 + vec4(d0)) * PF32x4(pc.X).v[t * 576u + tid];
+    vec4 outv = (b0 + vec4(d0)) * PF32x4(pc.X).v[t * VEC4S + tid];
     if (t > 0u) {
-        outv += (b1 + vec4(d1)) * PF32x4(pc.X).v[(t - 1u) * 576u + tid];
+        outv += (b1 + vec4(d1)) * PF32x4(pc.X).v[(t - 1u) * VEC4S + tid];
     }
 
-    if (pc.O != 0ul) PF32x4(pc.O).v[t * 576u + tid] = outv;
+    if (pc.O != 0ul) PF32x4(pc.O).v[t * VEC4S + tid] = outv;
     if (pc.OQ != 0ul) {
         const vec4 av = abs(outv);
         const float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), 8u);
         const float d = amax / 127.0;
         const float id = d > 0.0 ? 1.0 / d : 0.0;
         const ivec4 qi = ivec4(round(outv * id));
-        const uint64_t ob = pc.OQ + uint64_t(t) * 3456ul;
+        const uint64_t ob = pc.OQ + uint64_t(t) * uint64_t(EM_BLOB);
         PU32(ob).v[tid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8)
                         | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
         const int s16 = subgroupClusteredAdd(qi.x + qi.y + qi.z + qi.w, 4u);
-        if ((tid & 3u) == 0u) PF32x2(ob + 2304ul).v[tid >> 2] = vec2(d, d * float(s16));
+        if ((tid & 3u) == 0u) PF32x2(ob + uint64_t(N_EMBD)).v[tid >> 2] = vec2(d, d * float(s16));
     }
 }

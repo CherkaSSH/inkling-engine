@@ -9,19 +9,24 @@
 #include "common.glsl"
 
 #if OP == 0
-layout(local_size_x = 576) in;
+#ifndef N_EMBD
+#define N_EMBD 2304u
+#endif
+#define VEC4S (N_EMBD / 4u)
+#define EM_BLOB (N_EMBD + N_EMBD / 2u)
+layout(local_size_x = VEC4S) in;
 
 layout(push_constant) uniform PC {
-    uint64_t X;       // [ntok][2304] f32 (updated in-place if ADD != 0)
-    uint64_t ADD;     // [ntok][2304] f32, or 0
-    uint64_t NW;      // [2304] f32
-    uint64_t O;       // [ntok][2304] f32, or 0
-    uint64_t OQ;      // [ntok] q8_1 blobs (stride 3456 B), or 0
+    uint64_t X;       // [ntok][N_EMBD] f32 (updated in-place if ADD != 0)
+    uint64_t ADD;     // [ntok][N_EMBD] f32, or 0
+    uint64_t NW;      // [N_EMBD] f32
+    uint64_t O;       // [ntok][N_EMBD] f32, or 0
+    uint64_t OQ;      // [ntok] q8_1 blobs (stride EM_BLOB B), or 0
     uint x_off;       // starting token offset in X / ADD (e.g. 1 for final norm slots 1..n_draft)
     uint pad0;
 } pc;
 
-shared float red[36];
+shared float red[64];
 shared float s_inv;
 
 void main() {
@@ -29,10 +34,10 @@ void main() {
     const uint t = gl_WorkGroupID.x;
     const uint st = pc.x_off + t;
 
-    vec4 x = PF32x4(pc.X).v[st * 576u + tid];
+    vec4 x = PF32x4(pc.X).v[st * VEC4S + tid];
     if (pc.ADD != 0ul) {
-        x += PF32x4(pc.ADD).v[st * 576u + tid];
-        PF32x4(pc.X).v[st * 576u + tid] = x;
+        x += PF32x4(pc.ADD).v[st * VEC4S + tid];
+        PF32x4(pc.X).v[st * VEC4S + tid] = x;
     }
 
     const float ss = subgroupAdd(dot(x, x));
@@ -41,23 +46,23 @@ void main() {
     if (tid == 0u) {
         float tot = 0.0;
         for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += red[i];
-        s_inv = inversesqrt(tot / 2304.0 + 1e-6);
+        s_inv = inversesqrt(tot / float(N_EMBD) + 1e-6);
     }
     barrier();
 
     x *= s_inv * PF32x4(pc.NW).v[tid];
-    if (pc.O != 0ul) PF32x4(pc.O).v[t * 576u + tid] = x;
+    if (pc.O != 0ul) PF32x4(pc.O).v[t * VEC4S + tid] = x;
     if (pc.OQ != 0ul) {
         const vec4 av = abs(x);
         const float amax = subgroupClusteredMax(max(max(av.x, av.y), max(av.z, av.w)), 8u);
         const float d = amax / 127.0;
         const float id = d > 0.0 ? 1.0 / d : 0.0;
         const ivec4 qi = ivec4(round(x * id));
-        const uint64_t ob = pc.OQ + uint64_t(t) * 3456ul;
+        const uint64_t ob = pc.OQ + uint64_t(t) * uint64_t(EM_BLOB);
         PU32(ob).v[tid] = uint(qi.x & 0xFF) | (uint(qi.y & 0xFF) << 8)
                         | (uint(qi.z & 0xFF) << 16) | (uint(qi.w & 0xFF) << 24);
         const int s16 = subgroupClusteredAdd(qi.x + qi.y + qi.z + qi.w, 4u);
-        if ((tid & 3u) == 0u) PF32x2(ob + 2304ul).v[tid >> 2] = vec2(d, d * float(s16));
+        if ((tid & 3u) == 0u) PF32x2(ob + uint64_t(N_EMBD)).v[tid >> 2] = vec2(d, d * float(s16));
     }
 }
 

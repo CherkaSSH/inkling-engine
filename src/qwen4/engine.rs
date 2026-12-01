@@ -357,6 +357,9 @@ pub struct Q4Engine {
     pub commit_s: f64,
     /// O_DIRECT + io_uring reader for the 51B PLE N-gram table (None if no PLE table)
     ple_io: Option<crate::model::DirectGather>,
+    /// DFlash2 target hidden-state taps: [n_taps][max_t][n_embd] f32 (HC-averaged completed layer outputs)
+    taps: Option<VkBuffer>,
+    tap_layers: Vec<usize>,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -497,7 +500,24 @@ impl Q4Engine {
                 let rb = crate::gguf::row_bytes(t.ty, m.hp.ple.as_ref()?.head_dim as i64);
                 crate::model::DirectGather::new(&m.files[*fi].path, direct_io, rb)
             }),
+            taps: None,
+            tap_layers: Vec::new(),
         }
+    }
+
+    /// Allocate GPU buffer to capture HC-averaged completed layer outputs for DFlash2.
+    pub fn enable_taps(&mut self, n_embd: usize, layers: &[usize]) {
+        let bytes = layers.len() * self.max_t * n_embd * 4;
+        self.taps = Some(self.vk.alloc(bytes, "qwen4 dflash taps", false));
+        self.tap_layers = layers.to_vec();
+    }
+
+    pub fn taps_addr(&self) -> u64 {
+        self.taps.as_ref().expect("qwen4: taps not enabled").addr
+    }
+
+    pub fn tap_stride(&self, n_embd: usize) -> u32 {
+        (self.max_t * n_embd) as u32
     }
 
     /// Enable routing trace logging (`il: e0 e1 ...` per layer per forward step) to `path`.
@@ -557,7 +577,7 @@ impl Q4Engine {
         self.act.addr + off as u64
     }
 
-    fn pipe(&mut self, name: &str, wg: u32, subgroup: u32) -> Arc<VkPipeline> {
+    pub fn pipe(&mut self, name: &str, wg: u32, subgroup: u32) -> Arc<VkPipeline> {
         let key = format!("{name}/{wg}");
         if let Some(p) = self.pipes.get(&key) {
             return Arc::clone(p);
@@ -1916,7 +1936,7 @@ impl Q4Engine {
             // with next-layer prefetch and shared-expert overlap.
             let cache_full = self.experts.as_ref().is_some_and(|c| c.n_slots() * 100 >= hp.n_expert * hp.n_layer * 95);
             let lossy_route = self.stream_standin > 0.0 || self.route_tail_skip > 0.0 || self.moe_spec_budget > 0;
-            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none() && !lossy_route;
+            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none() && !lossy_route && self.taps.is_none();
             if optimistic {
                 self.experts.as_mut().unwrap().publish_ready();
                 self.write_u32(self.lay.miss, u32::MAX);
@@ -2007,6 +2027,11 @@ impl Q4Engine {
                     self.hc_mix(m, &l.ffn_mix, il as i32);
                     self.ffn(m, il);
                     self.hc_combine(m, il as i32);
+                    if let Some(ti) = self.tap_layers.iter().position(|&l| l == il) {
+                        let dst = self.taps.as_ref().unwrap().addr + (ti * self.max_t * e * 4) as u64;
+                        let res = self.at(self.lay.res);
+                        self.op("hc_mean", [res, 0, dst, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, self.ntok as u32, 1]);
+                    }
                 }
                 // head mixer -> LM head on the last n_out tokens
                 self.hc_mix(m, &m.head_mix, -1);

@@ -181,7 +181,7 @@ fn collect_variants() -> Vec<Variant> {
     // qwen4exp element-wise kernels
     let q4x_ops = [
         "rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm",
-        "ple_gate", "ple_gated", "ple_conv", "add2", "moe_sum", "cat2",
+        "ple_gate", "ple_gated", "ple_conv", "add2", "moe_sum", "cat2", "hc_mean",
     ];
     for (i, op) in q4x_ops.iter().enumerate() {
         if !op.is_empty() {
@@ -202,7 +202,11 @@ fn collect_variants() -> Vec<Variant> {
     add("dflash_attn".into(), "dspark_attn.comp", vec!["-DN_HEAD=32u".into()]);
     add("dflash_attn_combine".into(), "dspark_attn_combine.comp", vec!["-DN_HEAD=32u".into()]);
     add("dflash_elem_swiglu".into(), "dspark_elem.comp", vec!["-DOP=1".into(), "-DN_FF=6912u".into()]);
-
+    // Qwen3.8-Flash-Next DFlash2 variants (N_EMBD=2560, N_FF=7680, N_TAPS=5)
+    add("dflash_concat_q8_q4".into(), "dflash_concat_q8.comp", vec!["-DN_EMBD=2560u".into(), "-DN_TAPS=5u".into()]);
+    add("dflash_conv_q4".into(), "dflash_conv.comp", vec!["-DN_EMBD=2560u".into()]);
+    add("dflash_elem_norm_q4".into(), "dspark_elem.comp", vec!["-DOP=0".into(), "-DN_EMBD=2560u".into()]);
+    add("dflash_elem_swiglu_q4".into(), "dspark_elem.comp", vec!["-DOP=1".into(), "-DN_FF=7680u".into()]);
     // 2DSD tree runner and loop-context DSpark drafter shaders
     add("tree_gather_f32".into(), "tree_ops.comp", vec!["-DOP=0".into()]);
     add("tree_scatter_f32".into(), "tree_ops.comp", vec!["-DOP=1".into()]);
