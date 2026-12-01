@@ -147,7 +147,7 @@ The inkling path is untouched; `main.rs` dispatches on `general.architecture`.
    - That exceeds the plan's 22.5/23.5 GiB caps. The user asked for the 22 GiB default.
    - At 35K context with 2048-token batches, activations add about 1 GiB.
 8. Prompt speed: 35K tokens in 673 s (52.6 tok/s), dominated by streaming nearly every expert once per 2048-token chunk.
-9. Inkling Plan blacklist (still respected): no OpenCL/NPU, no small-kernel fusion *as a general approach*, no target LM-head requant, no XMX NTH=256/sg16 acc[2][4]. New XMX shaders must show 0:0 spills. The HC merge is a matvec row-stack, not kernel fusion; the Q4_K head is draft-only.
+9. Inkling Plan blacklist (still respected): no OpenCL/NPU, no small-kernel fusion *as a general approach*, no target LM-head requant, no XMX `NTH=256/sg16 acc[2][4]`. New XMX shaders must show 0:0 spills. The HC merge is a matvec row-stack, not kernel fusion; the Q4_K head is draft-only.
 
 ## 6. Open TODOs (priority order)
 
