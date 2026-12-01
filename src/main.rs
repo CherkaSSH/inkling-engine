@@ -31,13 +31,14 @@ const K_DEFAULT_2DSD_HUB: &str =
     "~/.cache/huggingface/hub/models--minseo25--2dsd-inkling-2-mini-varloop-dspark-drafter/snapshots";
 const K_DEFAULT_DFLASH_HUB: &str =
     "~/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots";
-
 fn usage() {
     eprint!(
         "usage: inkling [options]\n\
-  -m PATH         model GGUF (default {K_DEFAULT_MODEL})\n\
-  -p TEXT         prompt (chat-formatted unless --raw)\n\
-  -f FILE         read prompt from file\n\
+  -P, --preset N       apply named preset from presets.toml (--presets to list)\n\
+  --preset-file FILE   load presets from FILE instead of presets.toml\n\
+  -m PATH              model GGUF (auto-detects Inkling-2-Mini or Qwen3.8-Flash-Next; default {K_DEFAULT_MODEL})\n\
+  -p TEXT              prompt (chat-formatted unless --raw)\n\
+  -f FILE              read prompt from file\n\
   -i              interactive chat\n\
   -n N            max new tokens (default: rest of the context)\n\
   -c N            context size (default 16384)\n\
@@ -273,8 +274,11 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let argv: Vec<String> = std::env::args().collect();
-    if let Some(i) = argv.iter().position(|a| a == "-m")
+    let raw_argv: Vec<String> = std::env::args().collect();
+    let Some(argv) = inkling::presets::expand_argv(&raw_argv) else {
+        return 0;
+    };
+    if let Some(i) = argv.iter().rposition(|a| a == "-m")
         && let Some(p) = argv.get(i + 1)
     {
         let path = expand(p);

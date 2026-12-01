@@ -15,11 +15,20 @@ use crate::dspark::Dspark;
 use crate::engine::Engine;
 use crate::generate::{Drafter, decode_tokens, warmup_engine};
 use crate::model::Model;
+use crate::qwen4::dflash::Q4DFlash;
+use crate::qwen4::engine::{MAX_VERIFY, Q4Engine};
+use crate::qwen4::model::{Arch, Q4Model};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::suffix::SuffixProposer;
 use crate::tokenizer::Tokenizer;
 use crate::util::{Mt19937_64, now_s, unix_now_s};
 
+#[derive(Clone, Debug, Default)]
+pub struct Q4ServerConfig {
+    pub draft_k: usize,
+    pub draft_conf: f32,
+    pub use_suffix: bool,
+}
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub host: String,
@@ -188,7 +197,7 @@ struct Checkpoint {
 //    whose full-attention cells are still intact, i.e. the usual follow-up chat turn where the client re-sends the
 //    conversation without the reasoning, or an edited / regenerated last message;
 //  - otherwise start over.
-struct Session {
+struct InklingSession {
     m: Model,
     e: Engine,
     d: Option<Dspark>,
@@ -217,7 +226,7 @@ fn set_cell(cell_toks: &mut Vec<i32>, p: usize, t: i32) {
     cell_toks[p] = t;
 }
 
-impl Session {
+impl InklingSession {
     #[allow(clippy::too_many_arguments)]
     fn new(
         m: Model,
@@ -447,6 +456,304 @@ impl Session {
     }
 }
 
+fn q4_argmax(v: &[f32]) -> i32 {
+    v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32
+}
+
+fn q4_suffix_draft(hist: &[i32], max_k: usize, min_pat: usize) -> Option<Vec<i32>> {
+    let n = hist.len();
+    if n <= min_pat || max_k == 0 {
+        return None;
+    }
+    for pat_len in (min_pat..=5.min(n - 1)).rev() {
+        let pat = &hist[n - pat_len..n];
+        let max_start = n - pat_len - 1;
+        for s in (0..=max_start).rev() {
+            if &hist[s..s + pat_len] == pat {
+                let start = s + pat_len;
+                let end = (start + max_k).min(n);
+                if end > start {
+                    return Some(hist[start..end].to_vec());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct Q4Session {
+    m: Q4Model,
+    e: Q4Engine,
+    df: Option<Q4DFlash>,
+    im_end: i32,
+    eos: i32,
+    draft_k: usize,
+    draft_conf: f32,
+    use_suffix: bool,
+    toks: Vec<i32>,
+    last_logits: Vec<f32>,
+}
+
+impl Q4Session {
+    fn new(m: Q4Model, e: Q4Engine, df: Option<Q4DFlash>, tok: &Tokenizer, cfg: Q4ServerConfig) -> Self {
+        let im_end = tok.find("<|im_end|>");
+        let eos = m.files[0].get_int_or("tokenizer.ggml.eos_token_id", im_end as i64) as i32;
+        Self {
+            m,
+            e,
+            df,
+            im_end,
+            eos,
+            draft_k: cfg.draft_k,
+            draft_conf: cfg.draft_conf,
+            use_suffix: cfg.use_suffix,
+            toks: Vec::new(),
+            last_logits: Vec::new(),
+        }
+    }
+
+    fn forward_chunks(&mut self, ids: &[i32], pos0: usize) -> Vec<f32> {
+        let Some(df) = self.df.as_mut() else {
+            return self.e.forward(&self.m, ids, pos0);
+        };
+        let mut logits = Vec::new();
+        let mut p = pos0;
+        for chunk in ids.chunks(self.e.max_t) {
+            logits = self.e.forward(&self.m, chunk, p);
+            df.inject(&mut self.e, p, chunk.len());
+            p += chunk.len();
+        }
+        logits
+    }
+
+    fn eval_prompt(&mut self, req: &[i32], cached: &mut usize) -> Vec<f32> {
+        let l = lcp(&self.toks, req);
+        if l == req.len() && l == self.toks.len() && !self.last_logits.is_empty() {
+            *cached = l;
+            return self.last_logits.clone();
+        }
+        let start = if l == self.toks.len() && l > 0 { l } else { 0 };
+        *cached = start;
+        let lg = self.forward_chunks(&req[start..], start);
+        self.toks = req.to_vec();
+        self.last_logits = lg.clone();
+        lg
+    }
+
+    fn generate<F: FnMut(i32, &[f32]) -> bool>(&mut self, ids: &[i32], g: &GenParams, mut on_token: F) -> GenStats {
+        let mut st = GenStats { prompt_tokens: ids.len(), ..Default::default() };
+        let t0 = now_s();
+        let mut lg = self.eval_prompt(ids, &mut st.cached_tokens);
+        let t1 = now_s();
+        let nv = self.m.hp.n_vocab;
+        let (im_end, eos) = (self.im_end, self.eos);
+        let is_stop = |t: i32| t == im_end || t == eos;
+        let k = self.draft_k.min(MAX_VERIFY - 1);
+        let use_spec = g.sp.temp <= 0.0 && k > 0 && (self.df.is_some() || self.m.mtp.is_some() || self.use_suffix);
+        let max_new = g.max_tokens.min(self.e.n_ctx.saturating_sub(ids.len()));
+        let mut pos = ids.len();
+
+        if !use_spec || max_new == 0 {
+            let mut sm = Sampler::new(g.sp);
+            while st.completion_tokens < max_new {
+                let next = sm.sample(&lg[..nv]);
+                if is_stop(next) {
+                    break;
+                }
+                st.completion_tokens += 1;
+                let keep_going = on_token(next, &lg[..nv]);
+                lg = self.forward_chunks(&[next], pos);
+                self.toks.push(next);
+                pos += 1;
+                if !keep_going {
+                    break;
+                }
+                if st.completion_tokens == max_new {
+                    st.finish = "length".to_string();
+                    break;
+                }
+            }
+            self.last_logits = lg;
+        } else {
+            let mut x = q4_argmax(&lg[..nv]);
+            if !is_stop(x) {
+                st.completion_tokens = 1;
+                let mut keep_going = on_token(x, &lg[..nv]);
+                if !keep_going || st.completion_tokens == max_new {
+                    if st.completion_tokens == max_new && keep_going {
+                        st.finish = "length".to_string();
+                    }
+                    let tail = self.forward_chunks(&[x], pos);
+                    self.toks.push(x);
+                    self.last_logits = tail;
+                } else {
+                    let mut hist = self.toks.clone();
+                    hist.push(x);
+                    let mut kc = k;
+                    let mut mtp_toks = vec![x];
+                    let mut mtp_pos = pos;
+                    let mut from_res = false;
+                    loop {
+                        let drafts: Vec<i32> = if self.use_suffix
+                            && let Some(d) = q4_suffix_draft(&hist, kc, if self.df.is_some() || self.m.mtp.is_some() { 5 } else { 3 })
+                        {
+                            if self.df.is_none() && self.m.mtp.is_some() {
+                                self.e.mtp_advance(&self.m, &mtp_toks, mtp_pos, from_res);
+                            }
+                            d
+                        } else if let Some(df) = self.df.as_mut() {
+                            df.draft(&self.m, &mut self.e, x, pos, kc)
+                        } else if self.m.mtp.is_some() {
+                            self.e.draft(&self.m, &mtp_toks, mtp_pos, kc, from_res, self.draft_conf)
+                        } else {
+                            Vec::new()
+                        };
+                        let kd = drafts.len();
+                        if kd == 0 {
+                            let nlg = self.forward_chunks(&[x], pos);
+                            self.toks.push(x);
+                            pos += 1;
+                            st.spec_steps += 1;
+                            let next = q4_argmax(&nlg[..nv]);
+                            self.last_logits = nlg;
+                            if is_stop(next) {
+                                break;
+                            }
+                            st.completion_tokens += 1;
+                            keep_going = on_token(next, &self.last_logits[..nv]);
+                            hist.push(next);
+                            if !keep_going || st.completion_tokens == max_new {
+                                if st.completion_tokens == max_new && keep_going {
+                                    st.finish = "length".to_string();
+                                }
+                                let tail = self.forward_chunks(&[next], pos);
+                                self.toks.push(next);
+                                self.last_logits = tail;
+                                break;
+                            }
+                            x = next;
+                            mtp_toks = vec![x];
+                            mtp_pos = pos;
+                            from_res = false;
+                            kc = k;
+                            continue;
+                        }
+                        let mut batch = vec![x];
+                        batch.extend_from_slice(&drafts);
+                        let vlg = self.e.verify(&self.m, &batch, pos);
+                        let mut a = 0usize;
+                        while a < kd && q4_argmax(&vlg[a * nv..(a + 1) * nv]) == drafts[a] {
+                            a += 1;
+                        }
+                        let bonus = q4_argmax(&vlg[a * nv..(a + 1) * nv]);
+                        let mut cand = drafts[..a].to_vec();
+                        cand.push(bonus);
+                        let mut emit_n = 0usize;
+                        let mut hit_stop_or_cancel = false;
+                        let mut hit_len = false;
+                        for (idx, &tok_id) in cand.iter().enumerate() {
+                            if is_stop(tok_id) {
+                                hit_stop_or_cancel = true;
+                                break;
+                            }
+                            if st.completion_tokens >= max_new {
+                                hit_len = true;
+                                break;
+                            }
+                            st.completion_tokens += 1;
+                            emit_n += 1;
+                            hist.push(tok_id);
+                            if !on_token(tok_id, &vlg[idx * nv..(idx + 1) * nv]) {
+                                hit_stop_or_cancel = true;
+                                break;
+                            }
+                        }
+                        st.spec_steps += 1;
+                        st.draft_proposed += kd;
+                        st.draft_accepted += a.min(emit_n);
+                        let keep = 1 + emit_n.min(a);
+                        self.e.commit(&self.m, keep);
+                        let p0 = pos;
+                        if let Some(df) = self.df.as_mut() {
+                            df.inject(&mut self.e, p0, keep);
+                        }
+                        self.toks.extend_from_slice(&batch[..keep]);
+                        pos += keep;
+                        self.last_logits = vlg[(keep - 1) * nv..keep * nv].to_vec();
+                        if hit_stop_or_cancel || emit_n < cand.len() {
+                            if hit_len {
+                                st.finish = "length".to_string();
+                            }
+                            break;
+                        }
+                        if st.completion_tokens == max_new {
+                            st.finish = "length".to_string();
+                            let tail = self.forward_chunks(&[bonus], pos);
+                            self.toks.push(bonus);
+                            self.last_logits = tail;
+                            break;
+                        }
+                        x = bonus;
+                        kc = if a == kd { (kd + 1).min(k) } else { (a + 1).min(k) };
+                        mtp_toks = cand;
+                        mtp_pos = p0 + 1;
+                        from_res = true;
+                    }
+                }
+            }
+        }
+
+        st.t_prompt = t1 - t0;
+        st.t_gen = now_s() - t1;
+        let pps = (st.prompt_tokens - st.cached_tokens) as f64 / st.t_prompt.max(1e-9);
+        let gps = st.completion_tokens as f64 / st.t_gen.max(1e-9);
+        if st.spec_steps > 0 {
+            eprintln!(
+                "[request] prompt {} tok ({} cached), {:.1} tok/s | gen {} tok, {:.2} tok/s (spec {:.2} tok/step, {:.1}% acc) | {}",
+                st.prompt_tokens,
+                st.cached_tokens,
+                pps,
+                st.completion_tokens,
+                gps,
+                (st.draft_accepted + st.spec_steps) as f64 / st.spec_steps as f64,
+                100.0 * st.draft_accepted as f64 / st.draft_proposed.max(1) as f64,
+                st.finish
+            );
+        } else {
+            eprintln!(
+                "[request] prompt {} tok ({} cached), {:.1} tok/s | gen {} tok, {:.2} tok/s | {}",
+                st.prompt_tokens, st.cached_tokens, pps, st.completion_tokens, gps, st.finish
+            );
+        }
+        st
+    }
+}
+
+enum Session {
+    Inkling(Box<InklingSession>),
+    Qwen4(Box<Q4Session>),
+}
+
+impl Session {
+    fn check_idle(&mut self, timeout_s: i32) {
+        if let Session::Inkling(s) = self {
+            s.check_idle(timeout_s);
+        }
+    }
+
+    fn warmup(&mut self) {
+        if let Session::Inkling(s) = self {
+            s.warmup();
+        }
+    }
+
+    fn generate<F: FnMut(i32, &[f32]) -> bool>(&mut self, ids: &[i32], g: &GenParams, on_token: F) -> GenStats {
+        match self {
+            Session::Inkling(s) => s.generate(ids, g, on_token),
+            Session::Qwen4(s) => s.generate(ids, g, on_token),
+        }
+    }
+}
 // Holds back content that could be the start of a stop sequence; reports a match.
 struct StopFilter {
     stops: Vec<String>,
@@ -707,10 +1014,44 @@ struct Ctx {
     opt: ServerOptions,
     n_ctx: usize,
     n_vocab: usize,
+    arch: Arch,
 }
 
-// chat request -> prompt text (the GGUF chat template)
-fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<String> {
+fn render_qwen4_chat(messages: &Value, think: bool) -> ReqResult<String> {
+    let Some(arr) = messages.as_array() else {
+        return bad("'messages' must be an array");
+    };
+    let mut out = String::new();
+    for (idx, m) in arr.iter().enumerate() {
+        let role = m.get("role").and_then(|v| v.as_str()).ok_or_else(|| ReqError::Bad("message missing 'role'".into()))?;
+        let content = match m.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(""),
+            Some(Value::Null) | None => String::new(),
+            _ => return bad("message 'content' must be string or array"),
+        };
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>"));
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if think {
+        out.push_str("<|im_start|>assistant\n<think>\n");
+    } else {
+        out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+    Ok(out)
+}
+
+// chat request -> (prompt text, opened_think_block)
+fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<(String, bool)> {
     let mut effort = ctx.opt.effort;
     let ce = |e: crate::chat::ChatError| ReqError::Bad(e.0);
     if let Some(v) = b.get("reasoning_effort") {
@@ -721,8 +1062,12 @@ fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<String> {
         effort = parse_effort(v).map_err(ce)?;
     }
     let messages = b.get("messages").cloned().unwrap_or(Value::Null);
+    if ctx.arch == Arch::Qwen4Exp {
+        let think = effort > 0.0;
+        return Ok((render_qwen4_chat(&messages, think)?, think));
+    }
     let tools = b.get("tools").cloned().unwrap_or(Value::Null);
-    render_chat(&messages, &tools, effort).map_err(ce)
+    Ok((render_chat(&messages, &tools, effort).map_err(ce)?, false))
 }
 
 struct ChatAcc {
@@ -779,6 +1124,59 @@ impl ChatAcc {
     }
 }
 
+struct Q4OutputParser<'a> {
+    tok: &'a Tokenizer,
+    end_think: i32,
+    in_think: bool,
+    trim_after_think: bool,
+    pending: Vec<u8>,
+}
+
+impl<'a> Q4OutputParser<'a> {
+    fn new(tok: &'a Tokenizer, in_think: bool) -> Self {
+        Self { tok, end_think: tok.find("</think>"), in_think, trim_after_think: false, pending: Vec::new() }
+    }
+
+    fn push(&mut self, t: i32) -> OutputDelta {
+        if self.in_think && self.end_think >= 0 && t == self.end_think {
+            let mut d = OutputDelta::default();
+            if !self.pending.is_empty() {
+                d.reasoning = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+            }
+            self.in_think = false;
+            self.trim_after_think = true;
+            return d;
+        }
+        self.pending.extend_from_slice(self.tok.decode(t).as_bytes());
+        let mut s = take_utf8(&mut self.pending);
+        if self.trim_after_think && !s.is_empty() {
+            s = s.trim_start_matches('\n').to_string();
+            if !s.is_empty() {
+                self.trim_after_think = false;
+            }
+        }
+        if self.in_think {
+            OutputDelta { reasoning: s, ..Default::default() }
+        } else {
+            OutputDelta { content: s, content_token: true, ..Default::default() }
+        }
+    }
+
+    fn flush(&mut self) -> OutputDelta {
+        if self.pending.is_empty() {
+            return OutputDelta::default();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        if self.in_think {
+            OutputDelta { reasoning: s, ..Default::default() }
+        } else {
+            OutputDelta { content: s, content_token: true, ..Default::default() }
+        }
+    }
+}
+
 struct ChatJob {
     session: Arc<Mutex<Session>>,
     tok: Arc<Tokenizer>,
@@ -787,13 +1185,14 @@ struct ChatJob {
     want_lp: bool,
     top_lp: usize,
     n_vocab: usize,
+    arch: Arch,
+    think: bool,
 }
 
 impl ChatJob {
     // runs the request; emit(delta, logprobs) streams a chunk (returns false if the client went away)
     fn run(&self, emit: &mut dyn FnMut(&Value, &Value) -> bool) -> (GenStats, ChatAcc) {
         let mut s = lock_session(&self.session);
-        let mut parser = OutputParser::new(&self.tok);
         let mut acc = ChatAcc {
             want_lp: self.want_lp,
             stops: StopFilter::new(&self.g.stop),
@@ -805,14 +1204,29 @@ impl ChatJob {
             calls: Vec::new(),
             lp_all: Vec::new(),
         };
-        let mut st = s.generate(&self.ids, &self.g, |t, lg| {
-            let d = parser.push(t);
-            let lp = (self.want_lp && d.content_token && !acc.stop_hit)
-                .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
-            acc.handle(d, false, lp, emit);
-            acc.alive && !acc.stop_hit
-        });
-        acc.handle(parser.flush(), true, None, emit);
+        let mut st = if self.arch == Arch::Qwen4Exp {
+            let mut parser = Q4OutputParser::new(&self.tok, self.think);
+            let st = s.generate(&self.ids, &self.g, |t, lg| {
+                let d = parser.push(t);
+                let lp = (self.want_lp && d.content_token && !acc.stop_hit)
+                    .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
+                acc.handle(d, false, lp, emit);
+                acc.alive && !acc.stop_hit
+            });
+            acc.handle(parser.flush(), true, None, emit);
+            st
+        } else {
+            let mut parser = OutputParser::new(&self.tok);
+            let st = s.generate(&self.ids, &self.g, |t, lg| {
+                let d = parser.push(t);
+                let lp = (self.want_lp && d.content_token && !acc.stop_hit)
+                    .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
+                acc.handle(d, false, lp, emit);
+                acc.alive && !acc.stop_hit
+            });
+            acc.handle(parser.flush(), true, None, emit);
+            st
+        };
         if !acc.calls.is_empty() {
             st.finish = "tool_calls".to_string();
         }
@@ -822,7 +1236,7 @@ impl ChatJob {
 
 fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
     let b = parse_body(body)?;
-    let prompt = chat_prompt(ctx, &b)?;
+    let (prompt, think) = chat_prompt(ctx, &b)?;
     let ids = ctx.tok.encode(&prompt, true);
     if ids.len() >= ctx.n_ctx {
         return bad(format!("prompt is {} tokens; context is {}", ids.len(), ctx.n_ctx));
@@ -855,6 +1269,8 @@ fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
         want_lp,
         top_lp: top_lp as usize,
         n_vocab: ctx.n_vocab,
+        arch: ctx.arch,
+        think,
     };
 
     if !stream {
@@ -1141,51 +1557,20 @@ fn handle_request(ctx: &Ctx, mut req: Request) {
     respond(req, reply);
 }
 
-pub fn run_server(
-    m: Model,
-    e: Engine,
-    tok: Tokenizer,
+fn serve_loop(
+    session: Arc<Mutex<Session>>,
+    tok: Arc<Tokenizer>,
     opt: ServerOptions,
-    draft: Option<Dspark>,
-    dflash: Option<DFlash>,
+    n_ctx: usize,
+    n_vocab: usize,
+    arch: Arch,
+    idle_s: i32,
 ) -> i32 {
-    let ckpt_bytes = e.state_bytes()
-        + draft.as_ref().map_or(0, |d| d.state_bytes())
-        + dflash.as_ref().map_or(0, |df| df.state_bytes());
-    let n_ctx = e.n_ctx;
-    let n_vocab = m.hp.n_vocab;
-    let has_streamed = m.has_streamed();
-    let tok = Arc::new(tok);
-    let suffix = (opt.suffix && draft.is_none() && dflash.is_none()).then(|| SuffixProposer::new(opt.draft_n));
-    let session = Arc::new(Mutex::new(Session::new(
-        m,
-        e,
-        draft,
-        dflash,
-        suffix,
-        opt.draft_n,
-        tok.clone(),
-        opt.cache_slots,
-    )));
-    eprintln!(
-        "prompt cache: {} checkpoint slot(s) x {:.0} MiB (allocated on first use)",
-        opt.cache_slots,
-        ckpt_bytes as f64 / 1048576.0
-    );
-    if opt.warmup {
-        eprint!("warming up...");
-        let _ = std::io::stderr().flush();
-        let t0 = now_s();
-        lock_session(&session).warmup();
-        eprintln!(" done ({:.2} s)", now_s() - t0);
-    }
-
     let addr = format!("{}:{}", opt.host, opt.port);
     let server = match tiny_http::Server::http(&addr) {
         Ok(s) => Arc::new(s),
         Err(_) => die!("cannot listen on {}:{}", opt.host, opt.port),
     };
-    let idle_s = if opt.idle_unload_s >= 0 { opt.idle_unload_s } else if has_streamed { 300 } else { 0 };
     if idle_s > 0 {
         eprintln!(
             "listening on http://{}:{} (model id '{}', idle expert unload {}s)",
@@ -1214,7 +1599,7 @@ pub fn run_server(
         })
     });
 
-    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab });
+    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch });
     for req in server.incoming_requests() {
         let ctx = ctx.clone();
         thread::spawn(move || handle_request(&ctx, req));
@@ -1226,6 +1611,63 @@ pub fn run_server(
         let _ = wd.join();
     }
     0
+}
+
+pub fn run_server(
+    m: Model,
+    e: Engine,
+    tok: Tokenizer,
+    opt: ServerOptions,
+    draft: Option<Dspark>,
+    dflash: Option<DFlash>,
+) -> i32 {
+    let ckpt_bytes = e.state_bytes()
+        + draft.as_ref().map_or(0, |d| d.state_bytes())
+        + dflash.as_ref().map_or(0, |df| df.state_bytes());
+    let n_ctx = e.n_ctx;
+    let n_vocab = m.hp.n_vocab;
+    let has_streamed = m.has_streamed();
+    let tok = Arc::new(tok);
+    let suffix = (opt.suffix && draft.is_none() && dflash.is_none()).then(|| SuffixProposer::new(opt.draft_n));
+    let session = Arc::new(Mutex::new(Session::Inkling(Box::new(InklingSession::new(
+        m,
+        e,
+        draft,
+        dflash,
+        suffix,
+        opt.draft_n,
+        tok.clone(),
+        opt.cache_slots,
+    )))));
+    eprintln!(
+        "prompt cache: {} checkpoint slot(s) x {:.0} MiB (allocated on first use)",
+        opt.cache_slots,
+        ckpt_bytes as f64 / 1048576.0
+    );
+    if opt.warmup {
+        eprint!("warming up...");
+        let _ = std::io::stderr().flush();
+        let t0 = now_s();
+        lock_session(&session).warmup();
+        eprintln!(" done ({:.2} s)", now_s() - t0);
+    }
+    let idle_s = if opt.idle_unload_s >= 0 { opt.idle_unload_s } else if has_streamed { 300 } else { 0 };
+    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Inkling2Loop, idle_s)
+}
+
+pub fn run_server_qwen4(
+    m: Q4Model,
+    e: Q4Engine,
+    dflash: Option<Q4DFlash>,
+    tok: Tokenizer,
+    opt: ServerOptions,
+    qcfg: Q4ServerConfig,
+) -> i32 {
+    let n_ctx = e.n_ctx;
+    let n_vocab = m.hp.n_vocab;
+    let tok = Arc::new(tok);
+    let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, qcfg)))));
+    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Qwen4Exp, 0)
 }
 
 #[cfg(test)]

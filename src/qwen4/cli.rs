@@ -36,10 +36,11 @@ use crate::die;
 use crate::qwen4::dflash::Q4DFlash;
 use crate::qwen4::engine::Q4Engine;
 use crate::qwen4::model::{Q4Model, Q4Options};
+use crate::sampler::SamplerParams;
+use crate::server::{Q4ServerConfig, ServerOptions, run_server_qwen4};
 use crate::tokenizer::Tokenizer;
 use crate::util::now_s;
 use crate::vk::VkContext;
-
 pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut load_only = false;
     let (mut ids_path, mut prompt, mut logits_path, mut dump) = (String::new(), String::new(), String::new(), String::new());
@@ -59,7 +60,10 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut profile = false;
     let mut kbench = false;
     let mut chat = String::new();
+    let mut serve = String::new();
     let mut think = false;
+    let mut effort: f64 = 0.0;
+    let mut sp = SamplerParams { temp: 0.0, ..Default::default() };
     let mut spec_k = 0usize;
     let mut draft_conf: f32 = 0.0;
     let mut dflash_dir = String::new();
@@ -80,6 +84,11 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             }
             "--ids" => ids_path = next(),
             "-p" => prompt = next(),
+            "-f" => {
+                let f = expand_tilde(&next());
+                prompt = std::fs::read_to_string(&f).unwrap_or_else(|e| die!("-f {f}: {e}"));
+            }
+            "--raw" => {}
             "--logits" => logits_path = next(),
             "--kv" => {
                 let v = next();
@@ -119,18 +128,49 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "--q8-bf16" => opts.q8_bf16 = true,
             "--load-only" => load_only = true,
             "--chat" => chat = next(),
-            "--think" => think = true,
+            "-i" => chat = "-".into(),
+            "--serve" => serve = next(),
+            "--think" => {
+                think = true;
+                effort = 0.9;
+            }
+            "--effort" => {
+                let s = next();
+                effort = s.parse().unwrap_or_else(|_| die!("--effort: bad float {s}"));
+                think = effort > 0.0;
+            }
+            "--temp" => {
+                let s = next();
+                sp.temp = s.parse().unwrap_or_else(|_| die!("--temp: bad float {s}"));
+            }
+            "--top-k" => {
+                let s = next();
+                sp.top_k = s.parse().unwrap_or_else(|_| die!("--top-k: bad int {s}"));
+            }
+            "--top-p" => {
+                let s = next();
+                sp.top_p = s.parse().unwrap_or_else(|_| die!("--top-p: bad float {s}"));
+            }
+            "--min-p" => {
+                let s = next();
+                sp.min_p = s.parse().unwrap_or_else(|_| die!("--min-p: bad float {s}"));
+            }
+            "--seed" => {
+                let s = next();
+                sp.seed = s.parse().unwrap_or_else(|_| die!("--seed: bad uint {s}"));
+            }
             "--spec-selftest" => spec_k = num(next()),
-            "--mtp" => opts.mtp = Some(next()),
-            "--dflash" => dflash_dir = next(),
+            "--mtp" => opts.mtp = Some(expand_tilde(&next())),
+            "--dflash" => dflash_dir = expand_tilde(&next()),
             "--dflash-q4" => dflash_q4 = true,
-            "--draft" => draft_k = num(next()),
+            "--draft" | "--draft-n" => draft_k = num(next()),
             "--draft-conf" => {
                 let s = next();
                 draft_conf = s.parse().unwrap_or_else(|_| die!("--draft-conf: bad float {s}"));
             }
             "--suffix" => use_suffix = true,
             "--draft-full-head" => opts.draft_full_head = true,
+            "-v" | "--no-warmup" => {}
             _ => die!("qwen4exp: unknown option {a}"),
         }
         i += 1;
@@ -162,6 +202,47 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     }
     if route_tail_skip > 0.0 {
         eprintln!("qwen4exp: --route-tail-skip {route_tail_skip} enabled (LOSSY: dropping routed experts with weight < {route_tail_skip})");
+    }
+    if !serve.is_empty() {
+        let (host, port_s) = match serve.rsplit_once(':') {
+            Some((h, p)) => (if h.is_empty() { "127.0.0.1" } else { h }, p),
+            None => ("127.0.0.1", serve.as_str()),
+        };
+        let port: u16 = port_s.parse().unwrap_or_else(|_| die!("--serve: bad port '{port_s}'"));
+        let ub = ubatch.clamp(1, 4096);
+        let dflash = (!dflash_dir.is_empty()).then(|| Q4DFlash::new(&dflash_dir, &m, vk.clone(), ub, n_ctx, dflash_q4));
+        let mut e = Q4Engine::new(&m, vk.clone(), ub, n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
+        if let Some(df) = dflash.as_ref() {
+            e.enable_taps(m.hp.n_embd, df.tap_layers());
+        }
+        e.stream_standin = stream_standin;
+        e.moe_spec_budget = moe_spec_budget;
+        e.route_tail_skip = route_tail_skip;
+        if !trace_path.is_empty() {
+            e.set_trace(&trace_path);
+        }
+        eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
+        let tok = Tokenizer::load(&m.files[0]);
+        let model_id = std::path::Path::new(model_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("qwen4exp")
+            .to_string();
+        let sopt = ServerOptions {
+            host: host.to_string(),
+            port,
+            model_id,
+            effort,
+            sp,
+            max_tokens: n_gen,
+            draft_n: draft_k,
+            suffix: use_suffix,
+            cache_slots: 0,
+            idle_unload_s: 0,
+            warmup: false,
+        };
+        let qcfg = Q4ServerConfig { draft_k, draft_conf, use_suffix };
+        return run_server_qwen4(m, e, dflash, tok, sopt, qcfg);
     }
     if !chat.is_empty() {
         let ub = ubatch.clamp(1, 4096);
@@ -254,6 +335,13 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         }
     }
     0
+}
+
+fn expand_tilde(p: &str) -> String {
+    match p.strip_prefix('~') {
+        Some(rest) => format!("{}{}", std::env::var("HOME").unwrap_or_default(), rest),
+        None => p.to_string(),
+    }
 }
 
 fn argmax(v: &[f32]) -> i32 {
