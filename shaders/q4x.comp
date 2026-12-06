@@ -3,7 +3,11 @@
 // Push constants: four buffer addresses A..D, four uints N0..N3, two floats F0, F1.
 #include "common.glsl"
 
+#if OP == 9
+layout(local_size_x = 64) in;
+#else
 layout(local_size_x = 256) in;
+#endif
 layout(push_constant) uniform PC {
     uint64_t A, B, C, D;
     uint N0, N1, N2, N3;
@@ -13,26 +17,39 @@ layout(push_constant) uniform PC {
     uint snap_stride, nsnap;
     // optimistic multi-layer decode guard: skip when GUARD != 0 && *GUARD != 0xffffffff
     uint64_t GUARD;
+    // extra buffer addresses for fused ops (e.g. hc_post_rms: E = XN, F = XNQ)
+    uint64_t E, F;
 } pc;
 
-shared float s_v[256];
+shared float s_red[32];
 
-// Quantize one 32-element block starting at s_v[s0] into int8 activation blob at `ob` (row K, block index `blk`).
-void quant_blk_shared(uint64_t ob, uint K, uint blk, uint s0) {
-    float amax = 0.0;
-    [[unroll]] for (uint i = 0; i < 32u; ++i) amax = max(amax, abs(s_v[s0 + i]));
+// Subgroup-parallel int8 quantization of 256 contiguous floats (8 blocks of 32, 2x 16-lane subgroups per block).
+// Requires subgroup size == 16; uses s_red[red_off .. red_off + 15] with a single barrier.
+void quant_256(uint64_t ob, uint K, uint blk0, float y, bool valid_blk, uint red_off) {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const float am = subgroupMax(abs(y));
+    if (lane == 0u) s_red[red_off + sg] = am;
+    barrier();
+    const float amax = max(s_red[red_off + (sg & ~1u)], s_red[red_off + (sg | 1u)]);
     const float d = amax / 127.0;
     const float id = d > 0.0 ? 1.0 / d : 0.0;
-    int s16[2] = int[2](0, 0);
-    [[unroll]] for (uint w = 0; w < 8u; ++w) {
-        int q[4];
-        [[unroll]] for (uint k = 0; k < 4u; ++k) { q[k] = int(round(s_v[s0 + 4u * w + k] * id)); s16[w / 4u] += q[k]; }
-        PU32(ob).v[blk * 8u + w] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
+    const int q = int(round(y * id));
+    const int s16 = subgroupAdd(q);
+    const uint q0 = uint(q & 0xFF);
+    const uint q1 = uint(subgroupShuffle(q, lane | 1u) & 0xFF);
+    const uint q2 = uint(subgroupShuffle(q, lane | 2u) & 0xFF);
+    const uint q3 = uint(subgroupShuffle(q, lane | 3u) & 0xFF);
+    if (valid_blk) {
+        const uint blk = blk0 + (sg >> 1);
+        const uint hf = sg & 1u;
+        if ((lane & 3u) == 0u) {
+            PU32(ob).v[blk * 8u + hf * 4u + (lane >> 2)] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        if (lane == 0u) {
+            PF32x2(ob + K).v[blk * 2u + hf] = vec2(d, d * float(s16));
+        }
     }
-    PF32x2(ob + K).v[blk * 2u] = vec2(d, d * float(s16[0]));
-    PF32x2(ob + K).v[blk * 2u + 1u] = vec2(d, d * float(s16[1]));
 }
-shared float s_red[32];
 
 // sum over the workgroup (256 threads, any subgroup size)
 float wg_sum(float v) {
@@ -54,6 +71,37 @@ void main() {
     const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint x0 = t * pc.N1 + g * pc.N0, y0 = t * pc.N2 + g * pc.N0;
     float ss = 0.0;
+    if (pc.N0 <= 2560u) {
+        float xv[10];
+        const uint nb = (pc.N0 + 255u) >> 8;
+        for (uint b = 0u; b < nb; ++b) {
+            const uint i = b * 256u + tid;
+            const float v = i < pc.N0 ? PF32(pc.A).v[x0 + i] : 0.0;
+            xv[b] = v;
+            ss += v * v;
+        }
+        const float inv = 1.0 / sqrt(wg_sum(ss) / float(pc.N0) + pc.F0);
+        if (pc.D == 0ul) {
+            for (uint b = 0u; b < nb; ++b) {
+                const uint i = b * 256u + tid;
+                if (i < pc.N0) PF32(pc.C).v[y0 + i] = xv[b] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
+            }
+        } else {
+            const uint K = gl_NumWorkGroups.x * pc.N0;
+            const uint64_t ob = pc.D + uint64_t(t) * (K + (K >> 1));
+            for (uint b = 0u; b < nb; ++b) {
+                const uint base = b * 256u;
+                const uint i = base + tid;
+                float y = 0.0;
+                if (i < pc.N0) {
+                    y = xv[b] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
+                    PF32(pc.C).v[y0 + i] = y;
+                }
+                quant_256(ob, K, (g * pc.N0 + base) >> 5, y, base + ((gl_SubgroupID >> 1) << 5) < pc.N0, (b & 1u) * 16u);
+            }
+        }
+        return;
+    }
     for (uint i = tid; i < pc.N0; i += 256u) { const float v = PF32(pc.A).v[x0 + i]; ss += v * v; }
     const float inv = 1.0 / sqrt(wg_sum(ss) / float(pc.N0) + pc.F0);
     if (pc.D == 0ul) {
@@ -62,19 +110,15 @@ void main() {
     } else {
         const uint K = gl_NumWorkGroups.x * pc.N0;
         const uint64_t ob = pc.D + uint64_t(t) * (K + (K >> 1));
-        for (uint base = 0u; base < pc.N0; base += 256u) {
+        uint b = 0u;
+        for (uint base = 0u; base < pc.N0; base += 256u, ++b) {
             const uint i = base + tid;
             float y = 0.0;
             if (i < pc.N0) {
                 y = PF32(pc.A).v[x0 + i] * inv * (pc.B != 0ul ? PF32(pc.B).v[(g * pc.N0 + i) % pc.N3] : pc.F1);
                 PF32(pc.C).v[y0 + i] = y;
             }
-            s_v[tid] = y;
-            barrier();
-            if (tid < 8u && base + tid * 32u < pc.N0) {
-                quant_blk_shared(ob, K, (g * pc.N0 + base) / 32u + tid, tid * 32u);
-            }
-            barrier();
+            quant_256(ob, K, (g * pc.N0 + base) >> 5, y, base + ((gl_SubgroupID >> 1) << 5) < pc.N0, (b & 1u) * 16u);
         }
     }
 }
@@ -118,13 +162,9 @@ void main() {
         if (pc.C != 0ul) PF32(pc.C).v[t * pc.N2 + i] = y;
     }
     if (pc.D != 0ul) {
-        s_v[tid] = y;
-        barrier();
-        const uint blk = gl_WorkGroupID.x * 8u + tid;
-        if (tid < 8u && blk * 32u < pc.N0) {
-            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
-            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
-        }
+        const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+        const uint blk0 = gl_WorkGroupID.x * 8u;
+        quant_256(ob, pc.N0, blk0, y, (blk0 + (gl_SubgroupID >> 1)) * 32u < pc.N0, 0u);
     }
 }
 
@@ -149,13 +189,9 @@ void main() {
         PF32(pc.C).v[t * pc.N0 + i] = y;
     }
     if (pc.D != 0ul) {
-        s_v[tid] = y;
-        barrier();
-        const uint blk = gl_WorkGroupID.x * 8u + tid;
-        if (tid < 8u && blk * 32u < pc.N0) {
-            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
-            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
-        }
+        const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+        const uint blk0 = gl_WorkGroupID.x * 8u;
+        quant_256(ob, pc.N0, blk0, y, (blk0 + (gl_SubgroupID >> 1)) * 32u < pc.N0, 0u);
     }
 }
 
@@ -285,57 +321,98 @@ void main() {
 // MoE routing (llama.cpp build_moe_ffn, softmax gating, normalized weights):
 //   p = softmax(logits); top-N1 experts by p (ties: lower index); w = p / max(sum, 6.1e-5) * (F0 != 0 && F0 != 1 ? F0 : 1)
 //   A = logits [t][N0], B = ids u32 [t][N1], C = weights [t][N1]; one workgroup per token; grid (T)
-shared float s_bv[32];
-shared uint s_bi[32];
-
-// workgroup argmax: largest v, then smallest index
-uint wg_argmax(float v, uint i, out float best) {
-    const float m = subgroupMax(v);
-    const uint mi = subgroupMin(v == m ? i : 0xffffffffu);
-    if (gl_SubgroupInvocationID == 0u) { s_bv[gl_SubgroupID] = m; s_bi[gl_SubgroupID] = mi; }
-    barrier();
-    float bm = s_bv[0];
-    uint bi = s_bi[0];
-    for (uint s = 1u; s < gl_NumSubgroups; ++s)
-        if (s_bv[s] > bm || (s_bv[s] == bm && s_bi[s] < bi)) { bm = s_bv[s]; bi = s_bi[s]; }
-    barrier();
-    best = bm;
-    return bi;
-}
+shared float s_bv[8];
+shared uint s_bi[8];
+shared uint s_ids[16];
+shared float s_wsel[16];
 
 void main() {
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint ne = pc.N0, nu = pc.N1;
-    // ne <= 512: hold the entire logit row in 2 registers per thread (zero global re-reads)
-    float rv0 = tid < ne ? PF32(pc.A).v[t * ne + tid] : -1e30;
-    float rv1 = (tid + 256u) < ne ? PF32(pc.A).v[t * ne + tid + 256u] : -1e30;
-    float mx;
-    wg_argmax(max(rv0, rv1), 0u, mx);
-    float ls = (tid < ne ? exp(rv0 - mx) : 0.0) + ((tid + 256u) < ne ? exp(rv1 - mx) : 0.0);
-    const float sum = wg_sum(ls);
-    uint ids[16];
-    float wsel[16];
+    const uint row = t * ne;
+    const bool big = ne > 256u;
+    float r0 = (tid        < ne) ? PF32(pc.A).v[row + tid       ] : -1e30;
+    float r1 = (tid +  64u < ne) ? PF32(pc.A).v[row + tid +  64u] : -1e30;
+    float r2 = (tid + 128u < ne) ? PF32(pc.A).v[row + tid + 128u] : -1e30;
+    float r3 = (tid + 192u < ne) ? PF32(pc.A).v[row + tid + 192u] : -1e30;
+    float r4 = -1e30, r5 = -1e30, r6 = -1e30, r7 = -1e30;
+    if (big) {
+        r4 = (tid + 256u < ne) ? PF32(pc.A).v[row + tid + 256u] : -1e30;
+        r5 = (tid + 320u < ne) ? PF32(pc.A).v[row + tid + 320u] : -1e30;
+        r6 = (tid + 384u < ne) ? PF32(pc.A).v[row + tid + 384u] : -1e30;
+        r7 = (tid + 448u < ne) ? PF32(pc.A).v[row + tid + 448u] : -1e30;
+    }
+    float lmx = max(max(r0, r1), max(r2, r3));
+    if (big) lmx = max(lmx, max(max(r4, r5), max(r6, r7)));
+    const float smx = subgroupMax(lmx);
+    if (lane == 0u) s_bv[sg] = smx;
+    barrier();
+    const float mx = max(max(s_bv[0], s_bv[1]), max(s_bv[2], s_bv[3]));
+    float ls = (tid < ne ? exp(r0 - mx) : 0.0)
+             + (tid +  64u < ne ? exp(r1 - mx) : 0.0)
+             + (tid + 128u < ne ? exp(r2 - mx) : 0.0)
+             + (tid + 192u < ne ? exp(r3 - mx) : 0.0);
+    if (big) {
+        ls += (tid + 256u < ne ? exp(r4 - mx) : 0.0)
+            + (tid + 320u < ne ? exp(r5 - mx) : 0.0)
+            + (tid + 384u < ne ? exp(r6 - mx) : 0.0)
+            + (tid + 448u < ne ? exp(r7 - mx) : 0.0);
+    }
+    const float ssum = subgroupAdd(ls);
+    if (lane == 0u) s_bv[4u + sg] = ssum;
+    barrier();
+    const float sum = s_bv[4] + s_bv[5] + s_bv[6] + s_bv[7];
     float wsum = 0.0;
-    for (uint k = 0; k < nu; ++k) {
-        float lb = rv0;
-        uint li = tid;
-        if (rv1 > lb) { lb = rv1; li = tid + 256u; }
-        float best;
-        const uint chosen = wg_argmax(lb, li, best);
-        ids[k] = chosen;
-        wsel[k] = exp(best - mx) / sum;
-        wsum += wsel[k];
-        if (chosen == tid) rv0 = -1e30;
-        else if (chosen == tid + 256u) rv1 = -1e30;
+    for (uint k = 0u; k < nu; ++k) {
+        float lb = r0; uint li = tid;
+        if (r1 > lb) { lb = r1; li = tid +  64u; }
+        if (r2 > lb) { lb = r2; li = tid + 128u; }
+        if (r3 > lb) { lb = r3; li = tid + 192u; }
+        if (big) {
+            if (r4 > lb) { lb = r4; li = tid + 256u; }
+            if (r5 > lb) { lb = r5; li = tid + 320u; }
+            if (r6 > lb) { lb = r6; li = tid + 384u; }
+            if (r7 > lb) { lb = r7; li = tid + 448u; }
+        }
+        const float sm = subgroupMax(lb);
+        const uint si = subgroupMin(lb == sm ? li : 0xffffffffu);
+        const uint bo = (k & 1u) << 2;
+        if (lane == 0u) { s_bv[bo + sg] = sm; s_bi[bo + sg] = si; }
+        barrier();
+        float best = s_bv[bo];
+        uint chosen = s_bi[bo];
+        [[unroll]] for (uint s = 1u; s < 4u; ++s) {
+            const float v = s_bv[bo + s];
+            const uint idx = s_bi[bo + s];
+            if (v > best || (v == best && idx < chosen)) { best = v; chosen = idx; }
+        }
+        if (tid == 0u) {
+            s_ids[k] = chosen;
+            const float w = exp(best - mx) / sum;
+            s_wsel[k] = w;
+            wsum += w;
+        }
+        if (chosen == tid) r0 = -1e30;
+        else if (chosen == tid +  64u) r1 = -1e30;
+        else if (chosen == tid + 128u) r2 = -1e30;
+        else if (chosen == tid + 192u) r3 = -1e30;
+        else if (big) {
+            if (chosen == tid + 256u) r4 = -1e30;
+            else if (chosen == tid + 320u) r5 = -1e30;
+            else if (chosen == tid + 384u) r6 = -1e30;
+            else if (chosen == tid + 448u) r7 = -1e30;
+        }
     }
     if (tid == 0u) {
         const float scale = (pc.F0 != 0.0 && pc.F0 != 1.0) ? pc.F0 : 1.0;
         bool miss = false;
-        for (uint k = 0; k < nu; ++k) {
-            PU32(pc.B).v[t * nu + k] = ids[k];
-            PF32(pc.C).v[t * nu + k] = wsel[k] / max(wsum, 6.103515625e-5) * scale;
-            if (pc.D != 0ul && PU64(pc.D).v[ids[k]] == 0ul) miss = true;
+        for (uint k = 0u; k < nu; ++k) {
+            const uint id = s_ids[k];
+            PU32(pc.B).v[t * nu + k] = id;
+            PF32(pc.C).v[t * nu + k] = s_wsel[k] / max(wsum, 6.103515625e-5) * scale;
+            if (pc.D != 0ul && PU64(pc.D).v[id] == 0ul) miss = true;
         }
         if (miss && pc.GUARD != 0ul) atomicMin(PCU32(pc.GUARD).v[0], pc.N3);
     }
@@ -354,13 +431,9 @@ void main() {
         if (pc.C != 0ul) PF32(pc.C).v[t * pc.N0 + i] = y;
     }
     if (pc.D != 0ul) {
-        s_v[tid] = y;
-        barrier();
-        const uint blk = gl_WorkGroupID.x * 8u + tid;
-        if (tid < 8u && blk * 32u < pc.N0) {
-            const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
-            quant_blk_shared(ob, pc.N0, blk, tid * 32u);
-        }
+        const uint64_t ob = pc.D + uint64_t(t) * (pc.N0 + (pc.N0 >> 1));
+        const uint blk0 = gl_WorkGroupID.x * 8u;
+        quant_256(ob, pc.N0, blk0, y, (blk0 + (gl_SubgroupID >> 1)) * 32u < pc.N0, 0u);
     }
 }
 
@@ -398,14 +471,10 @@ void main() {
             const float z = PF32(pc.D).v[zo + tid];
             y = PF32(pc.A).v[o + tid] * inv * PF32(pc.B).v[tid] * (1.0 / (1.0 + exp(-z)));
         }
-        s_v[tid] = y;
-        barrier();
         const uint nblk = pc.N0 >> 5;
-        if (tid < nblk) {
-            const uint K = pc.N1 * pc.N0;
-            const uint64_t ob = pc.C + uint64_t(t) * pc.N3;
-            quant_blk_shared(ob, K, g * nblk + tid, tid * 32u);
-        }
+        const uint K = pc.N1 * pc.N0;
+        const uint64_t ob = pc.C + uint64_t(t) * pc.N3;
+        quant_256(ob, K, g * nblk, y, (gl_SubgroupID >> 1) < nblk, 0u);
     }
 }
 
@@ -508,6 +577,65 @@ void main() {
     float s = 0.0;
     for (uint k = 0; k < pc.N1; ++k) s += PF32(pc.A).v[(t * pc.N1 + k) * pc.N0 + i];
     PF32(pc.C).v[t * pc.N0 + i] = s / float(pc.N1);
+}
+
+#elif OP == 20
+// Fused hc_post + hc_mix RMSNorm + subgroup-parallel int8 blob quantization:
+//   A = RES [t][N1][N0], B = OUT [t][N0], C = INJ [t][N2 stride], D = NORM_W [N1*N0],
+//   E = XN [t][N1*N0], F = XNQ int8 blob; N0 = e, N1 = hc, N2 = ld, F0 = eps, F1 = 1/hc; grid (hc, tokens)
+void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint e = pc.N0, hc = pc.N1, he = hc * e;
+    const uint ro = (t * hc + s) * e, oo = t * e;
+    const float inj = PF32(pc.C).v[t * pc.N2 + s] * pc.F1;
+    const float w = (1.0 / (1.0 + exp(-inj))) * 2.0;
+    float ss = 0.0;
+    if (e <= 2560u) {
+        float xv[10];
+        const uint nb = (e + 255u) >> 8;
+        for (uint b = 0u; b < nb; ++b) {
+            const uint i = b * 256u + tid;
+            float r = 0.0;
+            if (i < e) {
+                precise const float rv = PF32(pc.A).v[ro + i] + PF32(pc.B).v[oo + i] * w;
+                r = rv;
+                PF32(pc.A).v[ro + i] = r;
+            }
+            xv[b] = r;
+            ss += r * r;
+        }
+        const float inv = 1.0 / sqrt(wg_sum(ss) / float(e) + pc.F0);
+        const uint64_t ob = pc.F + uint64_t(t) * (he + (he >> 1));
+        for (uint b = 0u; b < nb; ++b) {
+            const uint base = b * 256u;
+            const uint i = base + tid;
+            float y = 0.0;
+            if (i < e) {
+                y = xv[b] * inv * PF32(pc.D).v[s * e + i];
+                PF32(pc.E).v[ro + i] = y;
+            }
+            quant_256(ob, he, (s * e + base) >> 5, y, base + ((gl_SubgroupID >> 1) << 5) < e, (b & 1u) * 16u);
+        }
+        return;
+    }
+    for (uint i = tid; i < e; i += 256u) {
+        precise const float rv = PF32(pc.A).v[ro + i] + PF32(pc.B).v[oo + i] * w;
+        PF32(pc.A).v[ro + i] = rv;
+        ss += rv * rv;
+    }
+    const float inv = 1.0 / sqrt(wg_sum(ss) / float(e) + pc.F0);
+    const uint64_t ob = pc.F + uint64_t(t) * (he + (he >> 1));
+    uint b = 0u;
+    for (uint base = 0u; base < e; base += 256u, ++b) {
+        const uint i = base + tid;
+        float y = 0.0;
+        if (i < e) {
+            y = PF32(pc.A).v[ro + i] * inv * PF32(pc.D).v[s * e + i];
+            PF32(pc.E).v[ro + i] = y;
+        }
+        quant_256(ob, he, (s * e + base) >> 5, y, base + ((gl_SubgroupID >> 1) << 5) < e, (b & 1u) * 16u);
+    }
 }
 
 #else

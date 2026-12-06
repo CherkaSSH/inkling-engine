@@ -456,10 +456,6 @@ impl InklingSession {
     }
 }
 
-fn q4_argmax(v: &[f32]) -> i32 {
-    v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32
-}
-
 fn q4_suffix_draft(hist: &[i32], max_k: usize, min_pat: usize) -> Option<Vec<i32>> {
     let n = hist.len();
     if n <= min_pat || max_k == 0 {
@@ -549,12 +545,12 @@ impl Q4Session {
         let (im_end, eos) = (self.im_end, self.eos);
         let is_stop = |t: i32| t == im_end || t == eos;
         let k = self.draft_k.min(MAX_VERIFY - 1);
-        let use_spec = g.sp.temp <= 0.0 && k > 0 && (self.df.is_some() || self.m.mtp.is_some() || self.use_suffix);
+        let use_spec = k > 0 && (self.df.is_some() || self.m.mtp.is_some() || self.use_suffix);
         let max_new = g.max_tokens.min(self.e.n_ctx.saturating_sub(ids.len()));
         let mut pos = ids.len();
+        let mut sm = Sampler::new(g.sp);
 
         if !use_spec || max_new == 0 {
-            let mut sm = Sampler::new(g.sp);
             while st.completion_tokens < max_new {
                 let next = sm.sample(&lg[..nv]);
                 if is_stop(next) {
@@ -575,7 +571,7 @@ impl Q4Session {
             }
             self.last_logits = lg;
         } else {
-            let mut x = q4_argmax(&lg[..nv]);
+            let mut x = sm.sample(&lg[..nv]);
             if !is_stop(x) {
                 st.completion_tokens = 1;
                 let mut keep_going = on_token(x, &lg[..nv]);
@@ -621,7 +617,7 @@ impl Q4Session {
                             self.toks.push(x);
                             pos += 1;
                             st.spec_steps += 1;
-                            let next = q4_argmax(&nlg[..nv]);
+                            let next = sm.sample(&nlg[..nv]);
                             self.last_logits = nlg;
                             if is_stop(next) {
                                 break;
@@ -648,11 +644,7 @@ impl Q4Session {
                         let mut batch = vec![x];
                         batch.extend_from_slice(&drafts);
                         let vlg = self.e.verify(&self.m, &batch, pos);
-                        let mut a = 0usize;
-                        while a < kd && q4_argmax(&vlg[a * nv..(a + 1) * nv]) == drafts[a] {
-                            a += 1;
-                        }
-                        let bonus = q4_argmax(&vlg[a * nv..(a + 1) * nv]);
+                        let (a, bonus) = sm.verify_draft(&vlg, nv, &drafts, None);
                         let mut cand = drafts[..a].to_vec();
                         cand.push(bonus);
                         let mut emit_n = 0usize;

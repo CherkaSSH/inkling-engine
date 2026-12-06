@@ -798,10 +798,11 @@ fn real_main() -> i32 {
             let mut dt: Vec<i32> = Vec::new();
             let mut vt: Vec<i32> = Vec::new();
             let (mut generated, mut total_draft, mut total_acc, mut steps) = (0usize, 0usize, 0usize, 0usize);
+            let mut pend_inj: Option<(u64, u32, i32, i32)> = None;
             while generated < tg_u {
                 let k = draft_n.min(tg_u - generated);
                 let p0 = e.pos;
-                dfl.draft(&m, &mut e, next, p0 as i32, k as i32, 0.0, None, &mut dt, None);
+                dfl.inject_and_draft(&m, &mut e, pend_inj.take(), next, p0 as i32, k as i32, 0.0, None, &mut dt, None);
                 vt.clear();
                 vt.push(next);
                 vt.extend_from_slice(&dt[..k]);
@@ -813,12 +814,15 @@ fn real_main() -> i32 {
                 e.pos = p0 + n_commit;
                 let taps = e.taps_addr();
                 let stride = e.tap_stride();
-                dfl.inject(&mut e, taps, stride, p0 as i32, n_commit as i32);
+                pend_inj = Some((taps, stride, p0 as i32, n_commit as i32));
                 total_draft += k;
                 total_acc += n_acc;
                 generated += n_commit;
                 steps += 1;
                 next = bonus;
+            }
+            if let Some((taps, stride, ip, n_commit)) = pend_inj.take() {
+                dfl.inject(&mut e, taps, stride, ip, n_commit);
             }
             let t3 = now_s();
             let gf = generated as f64;

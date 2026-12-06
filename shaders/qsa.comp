@@ -196,10 +196,26 @@ void main() {
     float score = -1e30;
     if (b < nv) {
         score = 0.0;
-        for (uint h = 0; h < nih; ++h) {
-            float dot = 0.0;
-            for (uint i = 0; i < d; ++i) dot += PF32(pc.E).v[(t * nih + h) * d + i] * float(PF16(pc.H).v[b * d + i]);
-            score += max(dot, 0.0) * pc.F0;
+        if ((d & 7u) == 0u) {
+            const uint d8 = d >> 3, d4 = d >> 2;
+            for (uint h = 0u; h < nih; ++h) {
+                float acc = 0.0;
+                const uint qb = (t * nih + h) * d4;
+                const uint kb = b * d8;
+                for (uint j = 0u; j < d8; ++j) {
+                    const uvec4 kv = PU32x4(pc.H).v[kb + j];
+                    const vec4 k0 = vec4(unpackHalf2x16(kv.x), unpackHalf2x16(kv.y));
+                    const vec4 k1 = vec4(unpackHalf2x16(kv.z), unpackHalf2x16(kv.w));
+                    acc += dot(PF32x4(pc.E).v[qb + 2u * j], k0) + dot(PF32x4(pc.E).v[qb + 2u * j + 1u], k1);
+                }
+                score += max(acc, 0.0) * pc.F0;
+            }
+        } else {
+            for (uint h = 0u; h < nih; ++h) {
+                float acc = 0.0;
+                for (uint i = 0u; i < d; ++i) acc += PF32(pc.E).v[(t * nih + h) * d + i] * float(PF16(pc.H).v[b * d + i]);
+                score += max(acc, 0.0) * pc.F0;
+            }
         }
     }
     PF32(pc.A).v[t * pc.N6 + b] = score;
@@ -282,14 +298,15 @@ void main() {
     const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, kp = pc.N5;
     const uint p = pc.N3 + t, kvh = h / (nh / nkv);
     const uint nv = (p + 1u) / kp, tail0 = nv * kp;
-    const float thr = PF32(pc.B).v[t];
+    const bool sparse = pc.N7 != 0u;
+    const float thr = sparse ? PF32(pc.B).v[t] : -1e30;
     float q[16];
     [[unroll]] for (uint r = 0; r < 16u; ++r) q[r] = PF32(pc.E).v[(t * nh + h) * d + lane * 16u + r];
     float m = -1e30, l = 0.0;
     float acc[16];
     [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = 0.0;
     for (uint c = sg; c <= p; c += 16u) {
-        if (c < tail0 && PF32(pc.A).v[t * pc.N6 + c / kp] < thr) continue;
+        if (sparse && c < tail0 && PF32(pc.A).v[t * pc.N6 + c / kp] < thr) continue;
         float s = 0.0;
         if (pc.N4 == 1u) {
             const uint r34 = (c * nkv + kvh) * 34u;
@@ -309,13 +326,29 @@ void main() {
             [[unroll]] for (uint r = 0; r < 8u; ++r) acc[8u + r] = acc[8u + r] * corr + ev * TQ4_CB[(vw1 >> (r * 4u)) & 15u];
             m = mn;
         } else {
-            const uint ko = (c * nkv + kvh) * d + lane * 16u;
-            [[unroll]] for (uint r = 0; r < 16u; ++r) s += q[r] * float(PF16(pc.G).v[ko + r]);
+            const uint ko8 = ((c * nkv + kvh) * d + lane * 16u) >> 3;
+            const uvec4 kv0 = PU32x4(pc.G).v[ko8];
+            const uvec4 kv1 = PU32x4(pc.G).v[ko8 + 1u];
+            const vec2 ka = unpackHalf2x16(kv0.x), kb = unpackHalf2x16(kv0.y), kc = unpackHalf2x16(kv0.z), kd = unpackHalf2x16(kv0.w);
+            const vec2 ke = unpackHalf2x16(kv1.x), kf = unpackHalf2x16(kv1.y), kg = unpackHalf2x16(kv1.z), kh = unpackHalf2x16(kv1.w);
+            s = q[0]*ka.x + q[1]*ka.y + q[2]*kb.x + q[3]*kb.y + q[4]*kc.x + q[5]*kc.y + q[6]*kd.x + q[7]*kd.y
+              + q[8]*ke.x + q[9]*ke.y + q[10]*kf.x + q[11]*kf.y + q[12]*kg.x + q[13]*kg.y + q[14]*kh.x + q[15]*kh.y;
             s = subgroupAdd(s) * pc.F0;
             const float mn = max(m, s);
             const float corr = exp(m - mn), e = exp(s - mn);
             l = l * corr + e;
-            [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = acc[r] * corr + e * float(PF16(pc.H).v[ko + r]);
+            const uvec4 vv0 = PU32x4(pc.H).v[ko8];
+            const uvec4 vv1 = PU32x4(pc.H).v[ko8 + 1u];
+            const vec2 va = unpackHalf2x16(vv0.x), vb = unpackHalf2x16(vv0.y), vc = unpackHalf2x16(vv0.z), vd = unpackHalf2x16(vv0.w);
+            const vec2 ve = unpackHalf2x16(vv1.x), vf = unpackHalf2x16(vv1.y), vg = unpackHalf2x16(vv1.z), vh = unpackHalf2x16(vv1.w);
+            acc[0]  = acc[0]  * corr + e * va.x; acc[1]  = acc[1]  * corr + e * va.y;
+            acc[2]  = acc[2]  * corr + e * vb.x; acc[3]  = acc[3]  * corr + e * vb.y;
+            acc[4]  = acc[4]  * corr + e * vc.x; acc[5]  = acc[5]  * corr + e * vc.y;
+            acc[6]  = acc[6]  * corr + e * vd.x; acc[7]  = acc[7]  * corr + e * vd.y;
+            acc[8]  = acc[8]  * corr + e * ve.x; acc[9]  = acc[9]  * corr + e * ve.y;
+            acc[10] = acc[10] * corr + e * vf.x; acc[11] = acc[11] * corr + e * vf.y;
+            acc[12] = acc[12] * corr + e * vg.x; acc[13] = acc[13] * corr + e * vg.y;
+            acc[14] = acc[14] * corr + e * vh.x; acc[15] = acc[15] * corr + e * vh.y;
             m = mn;
         }
     }

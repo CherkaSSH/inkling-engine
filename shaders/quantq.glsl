@@ -7,11 +7,7 @@
 //   XQ(t, g) -> uvec4 : quants of 16-group g of token t;   XM(t, g) -> vec2 : (scale, sum) of group g
 // UNIT = elements per unit. R, NT, LPR are macros in the including kernels; do not use them here.
 
-#if defined(TYPE_BF16)
-struct WU { vec4 f0; vec4 f1; vec4 f2; vec4 f3; };
-#else
 struct WU { uvec4 a; uvec4 b; vec4 f; };
-#endif
 struct XU { uvec4 a; uvec4 b; vec4 m; };
 
 #if defined(TYPE_Q4_K)
@@ -307,17 +303,10 @@ float wdot(WU w, XU x) {
 #elif defined(TYPE_BF16)
 #define UNIT 16u
 WU wload(rowp P, uint64_t Wg, uint u) {
-    const uvec4 a = PU32x4(P.q).v[2u * u];
-    const uvec4 b = PU32x4(P.q).v[2u * u + 1u];
     WU w;
-    w.f0 = vec4(uintBitsToFloat(a.x << 16), uintBitsToFloat(a.x & 0xFFFF0000u),
-                uintBitsToFloat(a.y << 16), uintBitsToFloat(a.y & 0xFFFF0000u));
-    w.f1 = vec4(uintBitsToFloat(a.z << 16), uintBitsToFloat(a.z & 0xFFFF0000u),
-                uintBitsToFloat(a.w << 16), uintBitsToFloat(a.w & 0xFFFF0000u));
-    w.f2 = vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.x & 0xFFFF0000u),
-                uintBitsToFloat(b.y << 16), uintBitsToFloat(b.y & 0xFFFF0000u));
-    w.f3 = vec4(uintBitsToFloat(b.z << 16), uintBitsToFloat(b.z & 0xFFFF0000u),
-                uintBitsToFloat(b.w << 16), uintBitsToFloat(b.w & 0xFFFF0000u));
+    w.a = PU32x4(P.q).v[2u * u];
+    w.b = PU32x4(P.q).v[2u * u + 1u];
+    w.f = vec4(0.0);
     return w;
 }
 XU xload(uint t, uint u) {
@@ -327,13 +316,15 @@ XU xload(uint t, uint u) {
     x.m = vec4(XM(t, u).x, 0.0, 0.0, 0.0);
     return x;
 }
-float bf16_dot4(vec4 wf, uint xq) {
+float bf16_dot4(uint w01, uint w23, uint xq) {
+    const vec4 wf = vec4(uintBitsToFloat(w01 << 16), uintBitsToFloat(w01 & 0xFFFF0000u),
+                         uintBitsToFloat(w23 << 16), uintBitsToFloat(w23 & 0xFFFF0000u));
     const vec4 xf = vec4(ivec4(int(xq << 24), int(xq << 16), int(xq << 8), int(xq)) >> 24);
     return dot(wf, xf);
 }
 float wdot(WU w, XU x) {
-    const float s = bf16_dot4(w.f0, x.a.x) + bf16_dot4(w.f1, x.a.y)
-                  + bf16_dot4(w.f2, x.a.z) + bf16_dot4(w.f3, x.a.w);
+    const float s = bf16_dot4(w.a.x, w.a.y, x.a.x) + bf16_dot4(w.a.z, w.a.w, x.a.y)
+                  + bf16_dot4(w.b.x, w.b.y, x.a.z) + bf16_dot4(w.b.z, w.b.w, x.a.w);
     return x.m.x * s;
 }
 #elif defined(TYPE_F16)
@@ -414,8 +405,11 @@ uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * c], w.a[2u * c + 1u], tru
 #define WRUNLEN 2u
 uint wpos(uint u, uint r) { return 16u * u; }
 uvec4 wexp(WU w, uint r, uint c) {
-    const vec4 lo = c == 0u ? w.f0 : w.f2;
-    const vec4 hi = c == 0u ? w.f1 : w.f3;
+    const uvec4 v = c == 0u ? w.a : w.b;
+    const vec4 lo = vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xFFFF0000u),
+                         uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xFFFF0000u));
+    const vec4 hi = vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xFFFF0000u),
+                         uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xFFFF0000u));
     return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw), packHalf2x16(hi.xy), packHalf2x16(hi.zw));
 }
 #elif defined(TYPE_F16)

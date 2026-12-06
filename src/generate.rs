@@ -108,7 +108,7 @@ where
     let mut vt: Vec<i32> = Vec::with_capacity(Dspark::MAX_DRAFT.max(Engine::NT) + 1);
     let mut draws: Vec<DsparkDraw> = Vec::with_capacity(Dspark::MAX_DRAFT);
     let mut uniforms = [0.0f32; Dspark::MAX_DRAFT];
-
+    let mut pend_dflash_inj: Option<(u64, u32, i32, i32)> = None;
     loop {
         let room_ctx = e.n_ctx.saturating_sub(e.pos + 1);
         let room_gen = max_tokens.saturating_sub(r.generated);
@@ -125,6 +125,11 @@ where
         let p0 = e.pos;
         let t_step = now_s();
         if k == 0 {
+            if let Some((taps, stride, ip, n_commit)) = pend_dflash_inj.take()
+                && let Drafter::Dflash(d) = &mut drafter
+            {
+                d.inject(e, taps, stride, ip, n_commit);
+            }
             let new_lg = e.forward(m, &[anchor], false);
             lg.copy_from_slice(&new_lg[..n_vocab]);
             match &mut drafter {
@@ -190,9 +195,10 @@ where
                         *u = sm.next_uniform();
                     }
                 }
-                d.draft(
+                d.inject_and_draft(
                     m,
                     e,
+                    pend_dflash_inj.take(),
                     anchor,
                     p0 as i32,
                     k as i32,
@@ -251,7 +257,7 @@ where
             Drafter::Dflash(d) => {
                 let taps = e.taps_addr();
                 let stride = e.tap_stride();
-                d.inject(e, taps, stride, p0 as i32, n_commit as i32);
+                pend_dflash_inj = Some((taps, stride, p0 as i32, n_commit as i32));
                 d.record(k, n_acc, now_s() - t_step);
             }
             Drafter::Suffix(sp) => {
@@ -285,6 +291,11 @@ where
             break;
         }
         anchor = bonus;
+    }
+    if let Some((taps, stride, ip, n_commit)) = pend_dflash_inj.take()
+        && let Drafter::Dflash(d) = &mut drafter
+    {
+        d.inject(e, taps, stride, ip, n_commit);
     }
 
     r.last_logits = lg;

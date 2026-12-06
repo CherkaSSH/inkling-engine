@@ -136,6 +136,17 @@ struct ConvPush {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Topk16Push {
+    in_val: u64,
+    in_idx: u64,
+    out_val: u64,
+    out_idx: u64,
+    n_items: u32,
+    n_blocks: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 struct LayerW {
     attn_norm: u64,
@@ -233,15 +244,20 @@ pub struct DFlash {
     b_gu: u64,
     b_actq: u64,
     b_hid_q: u64,
+    b_base_logits: u64,
+    b_topk_val: u64,
+    b_topk_idx: u64,
+    topk_blocks: u32,
     o_x: usize,
 
-    /// host-visible readback: selector hidden projections [MAX_DRAFT][rank] + base logits [MAX_DRAFT][n_vocab]
+    /// host-visible readback: selector hidden projections [MAX_DRAFT][rank] + GPU top-16 (val, idx)
     read_buf: VkBuffer,
     b_hproj: u64,
-    b_base_logits: u64,
+    b_top_val: u64,
+    b_top_idx: u64,
     o_hproj: usize,
-    o_base_logits: usize,
-
+    o_top_val: usize,
+    o_top_idx: usize,
     pub t_inject_s: f64,
     pub t_draft_s: f64,
     /// part of t_draft_s spent recording + running the GPU block forward and heads (rest: CPU selector)
@@ -457,13 +473,18 @@ impl DFlash {
         let o_gu = take(bl * 2 * n_ff * 4);
         let o_actq = take(bl * blob(n_ff as u32) as usize);
         let o_hid_q = take(bl * be);
+        let topk_blocks = n_vocab.div_ceil(4096);
+        let o_base_logits = take(Self::MAX_DRAFT * n_vocab * 4);
+        let o_topk_val = take(Self::MAX_DRAFT * topk_blocks * Self::TOP_K * 4);
+        let o_topk_idx = take(Self::MAX_DRAFT * topk_blocks * Self::TOP_K * 4);
         let act_buf = vk.alloc(off, "dflash act", false);
         let at = |o: usize| act_buf.addr + o as u64;
 
         let o_hproj = 0usize;
-        let o_base_logits = align256(Self::MAX_DRAFT * selector_rank * 4);
+        let o_top_val = align256(Self::MAX_DRAFT * selector_rank * 4);
+        let o_top_idx = o_top_val + align256(Self::MAX_DRAFT * Self::TOP_K * 4);
         let read_buf =
-            vk.alloc(o_base_logits + align256(Self::MAX_DRAFT * n_vocab * 4), "dflash readback", true);
+            vk.alloc(o_top_idx + align256(Self::MAX_DRAFT * Self::TOP_K * 4), "dflash readback", true);
 
         e.enable_taps();
 
@@ -522,12 +543,18 @@ impl DFlash {
             b_gu: at(o_gu),
             b_actq: at(o_actq),
             b_hid_q: at(o_hid_q),
+            b_base_logits: at(o_base_logits),
+            b_topk_val: at(o_topk_val),
+            b_topk_idx: at(o_topk_idx),
+            topk_blocks: topk_blocks as u32,
             o_x,
             act_buf,
             b_hproj: read_buf.addr + o_hproj as u64,
-            b_base_logits: read_buf.addr + o_base_logits as u64,
+            b_top_val: read_buf.addr + o_top_val as u64,
+            b_top_idx: read_buf.addr + o_top_idx as u64,
             o_hproj,
-            o_base_logits,
+            o_top_val,
+            o_top_idx,
             read_buf,
             t_inject_s: 0.0,
             t_draft_s: 0.0,
@@ -700,32 +727,19 @@ impl DFlash {
         self.vk.free_cmd(cb);
     }
 
-    /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
-    pub fn inject(&mut self, e: &mut Engine, taps_addr: u64, tap_stride: u32, pos0: i32, n: i32) {
-        if n <= 0 {
-            return;
-        }
-        if n as usize > e.max_t {
-            die!("dflash::inject: n={n} > max_t {}", e.max_t);
-        }
-        let t0 = now_s();
-        let cb = self.vk.begin(true);
+    fn record_inject(&self, e: &mut Engine, cb: vk::CommandBuffer, taps_addr: u64, tap_stride: u32, pos0: i32, n: i32) {
         let nu = n as u32;
         let ne = self.n_embd as u32;
-
-        // 1. concat the 4 taps -> q8_1 [n][4 * n_embd]
         let cp = ConcatQ8Push { taps: taps_addr, outq: self.b_concat_q, tap_stride, pad0: 0 };
         let pipe = e.pipe("dflash_concat_q8", 0, 32, &[]);
         self.dispatch(cb, &pipe, &cp, 4 * ne / 256, nu, 1, true);
 
-        // 2. fc -> hidden_norm -> q8_1 context hidden [n][n_embd]
         let fc = self.fc;
         self.mvq_run(e, cb, &fc, self.b_concat_q, blob(4 * ne), self.b_ctx_f32, ne, n as usize, true);
         let np = ElemNormPush { x: self.b_ctx_f32, nw: self.b_hidden_norm, oq: self.b_ctx_q, ..Default::default() };
         let pipe = e.pipe("dspark_elem_norm", 0, 16, &[]);
         self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
 
-        // 3. per layer: K/V projection of the context hidden, k_norm + RoPE, store
         let kv_dim = (2 * self.n_head_kv * self.head_dim) as u32;
         for l in 0..self.n_layer {
             let lw = self.layers[l];
@@ -743,7 +757,19 @@ impl DFlash {
             let pipe = e.pipe("dspark_kv_store", 0, 16, &[]);
             self.dispatch(cb, &pipe, &ksp, nu, self.n_head_kv as u32, 1, true);
         }
+    }
 
+    /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
+    pub fn inject(&mut self, e: &mut Engine, taps_addr: u64, tap_stride: u32, pos0: i32, n: i32) {
+        if n <= 0 {
+            return;
+        }
+        if n as usize > e.max_t {
+            die!("dflash::inject: n={n} > max_t {}", e.max_t);
+        }
+        let t0 = now_s();
+        let cb = self.vk.begin(true);
+        self.record_inject(e, cb, taps_addr, tap_stride, pos0, n);
         self.submit(cb);
         self.t_inject_s += now_s() - t0;
     }
@@ -756,6 +782,25 @@ impl DFlash {
         &mut self,
         m: &Model,
         e: &mut Engine,
+        anchor: i32,
+        pos0: i32,
+        n_draft: i32,
+        temp: f32,
+        uniforms: Option<&[f32]>,
+        out_toks: &mut Vec<i32>,
+        out_draws: Option<&mut Vec<DsparkDraw>>,
+    ) {
+        self.inject_and_draft(m, e, None, anchor, pos0, n_draft, temp, uniforms, out_toks, out_draws);
+    }
+
+    /// Optionally inject committed target taps `(taps_addr, tap_stride, inj_pos0, inj_n)` and immediately draft
+    /// `n_draft` tokens in one GPU submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_and_draft(
+        &mut self,
+        m: &Model,
+        e: &mut Engine,
+        pending_inj: Option<(u64, u32, i32, i32)>,
         anchor: i32,
         pos0: i32,
         n_draft: i32,
@@ -787,6 +832,14 @@ impl DFlash {
         }
 
         let cb = self.vk.begin(true);
+        if let Some((taps_addr, tap_stride, inj_pos0, inj_n)) = pending_inj
+            && inj_n > 0
+        {
+            if inj_n as usize > e.max_t {
+                die!("dflash::inject: n={inj_n} > max_t {}", e.max_t);
+            }
+            self.record_inject(e, cb, taps_addr, tap_stride, inj_pos0, inj_n);
+        }
         let q_dim = (self.n_head * self.head_dim) as u32;
         let qkv_dim = q_dim + (2 * self.n_head_kv * self.head_dim) as u32;
         let kp_dim = 4 * ne / 16;
@@ -880,18 +933,41 @@ impl DFlash {
         let sel = self.sel_proj;
         self.mvq_run(e, cb, &sel, self.b_hid_q, be, self.b_hproj, self.selector_rank as u32, nd, false);
         let head = self.head;
-        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, false);
+        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, true);
+        let tk0 = Topk16Push {
+            in_val: self.b_base_logits,
+            in_idx: 0,
+            out_val: self.b_topk_val,
+            out_idx: self.b_topk_idx,
+            n_items: self.n_vocab as u32,
+            n_blocks: self.topk_blocks,
+        };
+        let pipe = e.pipe("dflash_topk16_p0", 0, 16, &[]);
+        self.dispatch(cb, &pipe, &tk0, self.topk_blocks, nd as u32, 1, true);
+        let tk1 = Topk16Push {
+            in_val: self.b_topk_val,
+            in_idx: self.b_topk_idx,
+            out_val: self.b_top_val,
+            out_idx: self.b_top_idx,
+            n_items: self.topk_blocks * Self::TOP_K as u32,
+            n_blocks: self.topk_blocks,
+        };
+        let pipe = e.pipe("dflash_topk16_p1", 0, 16, &[]);
+        self.dispatch(cb, &pipe, &tk1, 1, nd as u32, 1, false);
         self.submit(cb);
         self.t_draft_gpu_s += now_s() - t0;
 
-        // CPU: top-K candidates per slot, then walk the selector path (only the realized predecessor matters)
+        // CPU: walk the selector path over GPU-extracted top-16 candidates per slot
         let k = self.selector_top_k;
         let rank = self.selector_rank;
-        let nv = self.n_vocab;
         // SAFETY: read_buf is host-visible and the GPU has finished; regions sized in new()
         let h_proj = unsafe { std::slice::from_raw_parts(self.read_buf.host.add(self.o_hproj) as *const f32, nd * rank) };
-        let logits =
-            unsafe { std::slice::from_raw_parts(self.read_buf.host.add(self.o_base_logits) as *const f32, nd * nv) };
+        let top_val = unsafe {
+            std::slice::from_raw_parts(self.read_buf.host.add(self.o_top_val) as *const f32, nd * Self::TOP_K)
+        };
+        let top_idx = unsafe {
+            std::slice::from_raw_parts(self.read_buf.host.add(self.o_top_idx) as *const u32, nd * Self::TOP_K)
+        };
         let pred = self.st.get(CODEBOOK_PRED).data;
         let succ = self.st.get(CODEBOOK_SUCC).data;
         let row = |cb: &[u8], tok: u32, r: usize| -> f32 {
@@ -907,22 +983,8 @@ impl DFlash {
         let mut prev_tok = anchor as u32;
         let mut ph = vec![0.0f32; rank];
         for slot in 0..nd {
-            // top-K of the raw base logits
-            let lrow = &logits[slot * nv..(slot + 1) * nv];
-            let mut top = [(f32::NEG_INFINITY, 0u32); Self::TOP_K];
-            let (mut min_v, mut min_i) = (f32::NEG_INFINITY, 0usize);
-            for (idx, &v) in lrow.iter().enumerate() {
-                if v > min_v {
-                    top[min_i] = (v, idx as u32);
-                    (min_v, min_i) = (top[0].0, 0);
-                    for (j, &(tv, _)) in top.iter().enumerate().skip(1) {
-                        if tv < min_v {
-                            (min_v, min_i) = (tv, j);
-                        }
-                    }
-                }
-            }
-            top.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let tvals = &top_val[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
+            let tidxs = &top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
 
             // score[c] = softcap(unary[c] + <A[prev] * P h, B[cand c]>)
             let hp = &h_proj[slot * rank..(slot + 1) * rank];
@@ -931,11 +993,10 @@ impl DFlash {
             }
             let mut scores = [0.0f32; Self::TOP_K];
             for (c, sc) in scores.iter_mut().enumerate().take(k) {
-                let dot: f32 = ph.iter().enumerate().map(|(r, &v)| v * row(succ, top[c].1, r)).sum();
-                let s = top[c].0 + dot;
+                let dot: f32 = ph.iter().enumerate().map(|(r, &v)| v * row(succ, tidxs[c], r)).sum();
+                let s = tvals[c] + dot;
                 *sc = if self.softcap > 0.0 { self.softcap * (s / self.softcap).tanh() } else { s };
             }
-
             let mut probs = [0.0f32; Self::TOP_K];
             let chosen = if temp <= 0.0 {
                 let best = (1..k).fold(0, |b, c| if scores[c] > scores[b] { c } else { b });
@@ -966,13 +1027,11 @@ impl DFlash {
             };
             if let Some(d) = draws_out.as_deref_mut() {
                 let mut dr = DsparkDraw { k: k as u32, ..Default::default() };
-                for c in 0..k {
-                    dr.ids[c] = top[c].1;
-                    dr.probs[c] = probs[c];
-                }
+                dr.ids[..k].copy_from_slice(&tidxs[..k]);
+                dr.probs[..k].copy_from_slice(&probs[..k]);
                 d.push(dr);
             }
-            prev_tok = top[chosen].1;
+            prev_tok = tidxs[chosen];
             out_toks.push(prev_tok as i32);
         }
 

@@ -108,6 +108,27 @@ void main() {
                 }
             }
         }
+#elif defined(TYPE_NVFP4)
+        {
+            // BM=128 x (BK=64 = 1 NVFP4 block) -> 2 threads/row, each expands 2 sub-blocks (32 elems), zero SLM reads
+            const uint i = tid >> 1, hf = tid & 1u;
+            const uint wrow = i < 64u ? (r0 + i) : (r0 + (i - 64u) + pc.n_ff);
+            const rowp P = row_base(Wq, Ws, Wh, wrow, pc.blk_row);
+            const uint64_t a = P.q + uint64_t(k0 >> 6) * 36ul;
+            const uint d4 = PU32(a).v[0];
+            const uint row_base_a = i * STR_A;
+            [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+                const uint s = hf * 2u + p;
+                const float sc = ue4m3_to_f32((d4 >> (8u * s)) & 0xFFu);
+                const uint q0 = PU32(a).v[1u + 2u * s];
+                const uint q1 = PU32(a).v[2u + 2u * s];
+                const uvec4 pk0 = pk8(fp4_nib4(q0), fp4_nib4(q1), true, sc, 0.0);
+                const uvec4 pk1 = pk8(fp4_nib4(q0 >> 4), fp4_nib4(q1 >> 4), true, sc, 0.0);
+                const uint base = row_base_a + 8u * s;
+                s_a[base     ] = pk0.x; s_a[base + 1u] = pk0.y; s_a[base + 2u] = pk0.z; s_a[base + 3u] = pk0.w;
+                s_a[base + 4u] = pk1.x; s_a[base + 5u] = pk1.y; s_a[base + 6u] = pk1.z; s_a[base + 7u] = pk1.w;
+            }
+        }
 #else
         for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
             const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;

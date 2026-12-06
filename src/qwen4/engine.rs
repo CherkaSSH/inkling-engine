@@ -66,6 +66,9 @@ struct OpPush {
     nsnap: u32,
     /// optimistic multi-layer decode guard: skip when != 0 && *guard != 0xffffffff
     guard: u64,
+    /// extra buffer addresses for fused ops
+    e: u64,
+    f2: u64,
 }
 
 /// moe_gu_q.comp (ACT_SILU) push constants: GuPush + guard
@@ -699,7 +702,7 @@ impl Q4Engine {
     /// recurrent-state op (convolution histories) that also snapshots its state per verified token
     fn op_state(&mut self, op: &str, abcd: [u64; 4], n: [u32; 4], g: [u32; 3]) {
         let (snap, snap_stride, nsnap) = self.snap_of(abcd[3]);
-        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f: [0.0; 2], snap, snap_stride, nsnap, guard: self.guard };
+        let p = OpPush { a: abcd[0], b: abcd[1], c: abcd[2], d: abcd[3], n, f: [0.0; 2], snap, snap_stride, nsnap, guard: self.guard, ..Default::default() };
         self.dispatch(&format!("q4x_{op}"), 0, 16, &p, g);
     }
 
@@ -787,6 +790,10 @@ impl Q4Engine {
 
     /// Y[t][0..w.m] = W . blob[t] for the current tokens (ystride floats per token); `xq` is a region base
     fn mv(&mut self, w: &GpuMat, xq: u64, k: usize, y: u64, ystride: usize) {
+        self.mv_bar(w, xq, k, y, ystride, true);
+    }
+
+    fn mv_bar(&mut self, w: &GpuMat, xq: u64, k: usize, y: u64, ystride: usize, bar: bool) {
         let ntok = self.ntok;
         if self.use_xmx(w) {
             let p = XmxPush {
@@ -807,7 +814,11 @@ impl Q4Engine {
             if let Some(pr) = self.prof.as_mut() {
                 pr.tag = Some(format!("{name} K{} M{}", w.k, w.m));
             }
-            self.dispatch(&name, 256, 8, &p, [(ntok as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+            if bar || self.prof.is_some() {
+                self.dispatch(&name, 256, 8, &p, [(ntok as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+            } else {
+                self.dispatch_nobar(&name, 256, 8, &p, [(ntok as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+            }
             return;
         }
         let mut p = MvPush {
@@ -832,7 +843,7 @@ impl Q4Engine {
         }
         p.b1 = p.m;
         p.b2 = p.m;
-        let r = if ntok == 1 { 2 } else { 1 };
+        let r = if ntok == 1 && !(w.ty == crate::gguf::T_BF16 && p.m <= 512) { 2 } else { 1 };
         let mut lpr = lpr_for(w.ty, w.k);
         let mut wg = MV_WG;
         if p.m <= 512 && (w.k / unit_of(w.ty)).is_multiple_of(16) {
@@ -848,14 +859,24 @@ impl Q4Engine {
             pr.tag = Some(format!("{name} K{} M{}", w.k, w.m));
         }
         let g = p.m.div_ceil(rows);
-        self.dispatch(&name, wg, 16, &p, [g, 1, 1]);
+        if bar || self.prof.is_some() {
+            self.dispatch(&name, wg, 16, &p, [g, 1, 1]);
+        } else {
+            self.dispatch_nobar(&name, wg, 16, &p, [g, 1, 1]);
+        }
     }
 
     /// [a | b] rows of a `Stacked` weight into Y[t][0..a.m + b.m]
     fn mv_stacked(&mut self, w: &Stacked, xq: u64, k: usize, y: u64, ystride: usize) {
-        self.mv(&w.a, xq, k, y, ystride);
+        self.mv_stacked_bar(w, xq, k, y, ystride, true);
+    }
+
+    fn mv_stacked_bar(&mut self, w: &Stacked, xq: u64, k: usize, y: u64, ystride: usize, bar: bool) {
         if w.b.m != 0 {
-            self.mv(&w.b, xq, k, y + w.a.m as u64 * 4, ystride);
+            self.mv_bar(&w.a, xq, k, y, ystride, false);
+            self.mv_bar(&w.b, xq, k, y + w.a.m as u64 * 4, ystride, bar);
+        } else {
+            self.mv_bar(&w.a, xq, k, y, ystride, bar);
         }
     }
 
@@ -886,10 +907,53 @@ impl Q4Engine {
     /// hyper-connection mixer over `res`: writes the mixed stream to `mix` (+ blob); the raw inject stays in `lodi`
     fn hc_mix(&mut self, m: &Q4Model, mx: &HcMix, il: i32) {
         let hp = &m.hp;
+        let (e, hc) = (hp.n_embd, hp.hc);
+        let he = hc * e;
+        let (res, xn, xnq) = (self.at(self.lay.res), self.at(self.lay.xn), self.at(self.lay.xnq));
+        let tag = |s: &str| if il >= 0 { format!("{s}-{il}") } else { s.to_string() };
+        let fuse = self.ntok <= XMX_MIN && self.dump.is_none();
+        if fuse {
+            let n = [e as u32, he as u32, he as u32, he as u32];
+            self.op("rms", [res, mx.norm, xn, xnq], n, [hp.eps, 0.0], [hc as u32, self.ntok as u32, 1]);
+        } else {
+            self.rms(res, he, mx.norm, he, xn, he, e, hc, hp.eps);
+            self.dump(&tag("hc_norm"), self.lay.xn, he);
+            self.quant(xn, he, he, xnq);
+        }
+        self.hc_mix_tail(m, mx, il);
+    }
+
+    /// Fused `hc_combine` + next `hc_mix` (single pass over `res` for `ntok <= XMX_MIN`).
+    fn hc_combine_mix(&mut self, m: &Q4Model, mx: &HcMix, il_comb: i32, il_mix: i32) {
+        if self.ntok <= XMX_MIN && self.dump.is_none() {
+            let hp = &m.hp;
+            let (e, hc, lr) = (hp.n_embd, hp.hc, hp.hc_rank);
+            let ld = lr + hc;
+            let p = OpPush {
+                a: self.at(self.lay.res),
+                b: self.at(self.lay.out),
+                c: self.at(self.lay.lodi + lr * 4),
+                d: mx.norm,
+                n: [e as u32, hc as u32, ld as u32, 0],
+                f: [hp.eps, 1.0 / hc as f32],
+                guard: self.guard,
+                e: self.at(self.lay.xn),
+                f2: self.at(self.lay.xnq),
+                ..Default::default()
+            };
+            self.dispatch("q4x_hc_post_rms", 0, 16, &p, [hc as u32, self.ntok as u32, 1]);
+            self.hc_mix_tail(m, mx, il_mix);
+        } else {
+            self.hc_combine(m, il_comb);
+            self.hc_mix(m, mx, il_mix);
+        }
+    }
+
+    fn hc_mix_tail(&mut self, m: &Q4Model, mx: &HcMix, il: i32) {
+        let hp = &m.hp;
         let (e, hc, lr) = (hp.n_embd, hp.hc, hp.hc_rank);
         let (he, ld) = (hc * e, lr + hc);
-        let (res, xn, xnq, lo, loq, lodi, gate, mix, mixq) = (
-            self.at(self.lay.res),
+        let (xn, xnq, lo, loq, lodi, gate, mix, mixq) = (
             self.at(self.lay.xn),
             self.at(self.lay.xnq),
             self.at(self.lay.lo),
@@ -901,14 +965,6 @@ impl Q4Engine {
         );
         let tag = |s: &str| if il >= 0 { format!("{s}-{il}") } else { s.to_string() };
         let fuse = self.ntok <= XMX_MIN && self.dump.is_none();
-        if fuse {
-            let n = [e as u32, he as u32, he as u32, he as u32];
-            self.op("rms", [res, mx.norm, xn, xnq], n, [hp.eps, 0.0], [hc as u32, self.ntok as u32, 1]);
-        } else {
-            self.rms(res, he, mx.norm, he, xn, he, e, hc, hp.eps);
-            self.dump(&tag("hc_norm"), self.lay.xn, he);
-            self.quant(xn, he, he, xnq);
-        }
         self.mv_stacked(&mx.down, xnq, he, lodi, ld);
         let g = [lr.div_ceil(256) as u32, self.ntok as u32, 1];
         if fuse {
@@ -974,7 +1030,7 @@ impl Q4Engine {
         let z = qkvz + (c * 4) as u64;
         let n = self.ntok as u32;
         let cv = c + vd;
-        self.mv_stacked(&g.qkvz, mixq, e, qkvz, cv);
+        self.mv_stacked_bar(&g.qkvz, mixq, e, qkvz, cv, false);
         self.mv_stacked(&g.ba, mixq, e, ba, 2 * hv);
         if self.nsnap == 0 {
             self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
@@ -1590,7 +1646,7 @@ impl Q4Engine {
             self.op("swiglu", [sgu, 0, sact, 0], [sf as u32, 0, 0, 0], [0.0; 2], [sf.div_ceil(256) as u32, n, 1]);
             self.quant(sact, sf, sf, sactq);
         }
-        self.mv(&l.sh_down, sactq, sf, sh, e);
+        self.mv_bar(&l.sh_down, sactq, sf, sh, e, self.dump.is_some());
         self.dump(&format!("ffn_shexp-{il}"), self.lay.sh, e);
         self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, n], [0.0; 2], [1, n.div_ceil(8), 1]);
     }
@@ -1684,8 +1740,9 @@ impl Q4Engine {
             self.at(self.lay.out),
         );
         let n = self.ntok as u32;
-        self.mv(&a.wq, mixq, e, qfull, nh * 2 * d);
-        self.mv_stacked(&a.wkv, mixq, e, kvo, 2 * nkv * d);
+        let dump = self.dump.is_some();
+        self.mv_bar(&a.wq, mixq, e, qfull, nh * 2 * d, dump);
+        self.mv_stacked_bar(&a.wkv, mixq, e, kvo, 2 * nkv * d, dump);
         self.mv_stacked(&a.idx_qk, mixq, e, iqk, (nih + 1) * di);
         self.dump(&format!("q4_qfull-{il}"), self.lay.qfull, nh * 2 * d);
         self.dump(&format!("q4_kv-{il}"), self.lay.kvo, 2 * nkv * d);
@@ -1696,7 +1753,11 @@ impl Q4Engine {
         let qp = |addr: [u64; 8], n: [u32; 8], f: [f32; 4]| QsaPush { addr, n, f, guard };
         let (p0, nr, tq) = (pos0 as u32, hp.n_rot as u32, u32::from(self.kv_tq4));
         let p = qp([qfull, kvo, a.q_norm, a.k_norm, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, nr, tq, 0, 0], [hp.eps, base, 0.0, 0.0]);
-        self.dispatch("qsa_qk", 0, 16, &p, [(nh + nkv) as u32, n, 1]);
+        if self.prof.is_none() && self.dump.is_none() {
+            self.dispatch_nobar("qsa_qk", 0, 16, &p, [(nh + nkv) as u32, n, 1]);
+        } else {
+            self.dispatch("qsa_qk", 0, 16, &p, [(nh + nkv) as u32, n, 1]);
+        }
         self.dump(&format!("Qcur-{il}"), self.lay.q, nh * d);
         let p = qp([iqk, 0, a.idx_q_norm, 0, iq, 0, c.2, 0], [nih as u32, 0, di as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
         self.dispatch("qsa_idx", 0, 16, &p, [nih as u32 + 1, n, 1]);
@@ -1708,14 +1769,17 @@ impl Q4Engine {
             self.dispatch("qsa_pool", 0, 16, &p, [(b1 - b0) as u32, 1, 1]);
         }
         let topn = (hp.idx_top_k / kp) as u32;
-        let nblk = ((pos0 + self.ntok) / kp).max(1) as u32;
-        let p = qp([scores, 0, 0, 0, iq, 0, 0, c.3], [nih as u32, 0, di as u32, p0, 0, kp as u32, nb, topn], [1.0 / (di as f32).sqrt(), 0.0, 0.0, 0.0]);
-        self.dispatch("qsa_score", 0, 16, &p, [nblk.div_ceil(256), n, 1]);
-        self.dump(&format!("q4_score-{il}"), self.lay.scores, nb as usize);
-        let p = qp([scores, thr, 0, 0, 0, 0, 0, 0], [0, 0, 0, p0, n, kp as u32, nb, topn], [0.0; 4]);
-        self.dispatch("qsa_select", 0, 16, &p, [n, 1, 1]);
-        self.dump(&format!("q4_sel-{il}"), self.lay.scores, nb as usize);
-        let p = qp([scores, thr, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, tq, kp as u32, nb, topn], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
+        let need_sparse = pos0 + self.ntok > hp.idx_top_k || self.dump.is_some();
+        if need_sparse {
+            let nblk = ((pos0 + self.ntok) / kp).max(1) as u32;
+            let p = qp([scores, 0, 0, 0, iq, 0, 0, c.3], [nih as u32, 0, di as u32, p0, 0, kp as u32, nb, topn], [1.0 / (di as f32).sqrt(), 0.0, 0.0, 0.0]);
+            self.dispatch("qsa_score", 0, 16, &p, [nblk.div_ceil(256), n, 1]);
+            self.dump(&format!("q4_score-{il}"), self.lay.scores, nb as usize);
+            let p = qp([scores, thr, 0, 0, 0, 0, 0, 0], [0, 0, 0, p0, n, kp as u32, nb, topn], [0.0; 4]);
+            self.dispatch("qsa_select", 0, 16, &p, [n, 1, 1]);
+            self.dump(&format!("q4_sel-{il}"), self.lay.scores, nb as usize);
+        }
+        let p = qp([scores, thr, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, tq, kp as u32, nb, if need_sparse { topn } else { 0 }], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
         self.dispatch("qsa_attn", 0, 16, &p, [nh as u32, n, 1]);
         self.dump(&format!("attn_gated-{il}"), self.lay.aout, nh * d);
         self.quant(aout, nh * d, nh * d, aoutq);
@@ -2229,28 +2293,42 @@ impl Q4Engine {
                 }
                 logits = self.read(self.lay.logits, n_out * hp.n_vocab);
             } else {
+                let mut pend_combine: Option<i32> = None;
                 for il in 0..hp.n_layer {
                     let l = m.layers[il];
-                    self.ple(m, il);
-                    self.hc_mix(m, &l.attn_mix, il as i32);
+                    if l.ple.is_some() {
+                        if let Some(prev) = pend_combine.take() {
+                            self.hc_combine(m, prev);
+                        }
+                        self.ple(m, il);
+                    }
+                    if let Some(prev) = pend_combine.take() {
+                        self.hc_combine_mix(m, &l.attn_mix, prev, il as i32);
+                    } else {
+                        self.hc_mix(m, &l.attn_mix, il as i32);
+                    }
                     if l.gdn.is_some() {
                         self.gdn(m, il);
                     } else {
                         self.qsa(m, il, p0);
                     }
-                    self.hc_combine(m, il as i32);
-                    self.hc_mix(m, &l.ffn_mix, il as i32);
+                    self.hc_combine_mix(m, &l.ffn_mix, il as i32, il as i32);
                     self.ffn(m, il);
-                    self.hc_combine(m, il as i32);
-                    if let Some(ti) = self.tap_layers.iter().position(|&l| l == il) {
+                    if let Some(ti) = self.tap_layers.iter().position(|&tl| tl == il) {
+                        self.hc_combine(m, il as i32);
                         let dst = self.taps.as_ref().unwrap().addr + (ti * self.max_t * e * 4) as u64;
                         let res = self.at(self.lay.res);
                         self.op("hc_mean", [res, 0, dst, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, self.ntok as u32, 1]);
+                    } else {
+                        pend_combine = Some(il as i32);
                     }
                 }
                 // head mixer -> LM head on the last n_out tokens
-                self.hc_mix(m, &m.head_mix, -1);
-                self.dump("result_norm", self.lay.mix, e);
+                if let Some(prev) = pend_combine.take() {
+                    self.hc_combine_mix(m, &m.head_mix, prev, -1);
+                } else {
+                    self.hc_mix(m, &m.head_mix, -1);
+                }
                 let (mixq, lg) = (self.at(self.lay.mixq + (n - n_out) * blob(e)), self.at(self.lay.logits));
                 self.ntok = n_out;
                 self.mv(&m.output, mixq, e, lg, hp.n_vocab);

@@ -28,7 +28,6 @@ uint64_t g_x;   // input blob of the current token
 #include "quantq.glsl"
 
 shared float s_act[32];
-shared float s_d;
 
 void main() {
 #ifdef ACT_SILU
@@ -68,20 +67,17 @@ void main() {
         s_act[grp * 2u + 1u] = GLU(gb, ub);
     }
     barrier();
-    if (tid == 0u) {
-        float amax = 0.0;
-        for (uint i = 0; i < 32u; ++i) amax = max(amax, abs(s_act[i]));
-        s_d = amax / 127.0;
-    }
-    barrier();
-    const uint64_t ab = pc.ACT + (t * pc.n_used + slot) * pc.astride;
-    const float d = s_d, id = d > 0.0 ? 1.0 / d : 0.0;
-    if (tid < 8u) {   // thread i packs elements 4i..4i+3 of the block
-        int q[4];
-        [[unroll]] for (uint k = 0; k < 4u; ++k) q[k] = int(round(s_act[4u * tid + k] * id));
-        PU32(ab).v[blk * 8u + tid] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
-        const int s4 = q[0] + q[1] + q[2] + q[3];
-        const int s16 = subgroupClusteredAdd(s4, 4u);
-        if ((tid & 3u) == 0u) PF32x2(ab + pc.n_ff).v[blk * 2u + tid / 4u] = vec2(d, d * float(s16));
+    if (tid < 16u) {
+        const float amax = subgroupMax(max(abs(s_act[2u * tid]), abs(s_act[2u * tid + 1u])));
+        const float d = amax / 127.0, id = d > 0.0 ? 1.0 / d : 0.0;
+        if (tid < 8u) {   // thread i packs elements 4i..4i+3 of the block
+            const uint64_t ab = pc.ACT + (t * pc.n_used + slot) * pc.astride;
+            int q[4];
+            [[unroll]] for (uint k = 0; k < 4u; ++k) q[k] = int(round(s_act[4u * tid + k] * id));
+            PU32(ab).v[blk * 8u + tid] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
+            const int s4 = q[0] + q[1] + q[2] + q[3];
+            const int s16 = subgroupClusteredAdd(s4, 4u);
+            if ((tid & 3u) == 0u) PF32x2(ab + pc.n_ff).v[blk * 2u + tid / 4u] = vec2(d, d * float(s16));
+        }
     }
 }
