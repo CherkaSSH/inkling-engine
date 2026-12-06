@@ -25,6 +25,7 @@ layout(push_constant) uniform PC {
 uint64_t g_x;   // input blob of the current token
 #define XQ(t, g) PU32x4(g_x).v[g]
 #define XM(t, g) PF32x2(g_x + pc.K).v[g]
+#define IQ_SLM_LUT 8192
 #include "quantq.glsl"
 
 shared float s_act[32];
@@ -33,6 +34,7 @@ void main() {
 #ifdef ACT_SILU
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
 #endif
+    wload_init(pc.Wg);
     const uint tid = gl_LocalInvocationID.x;
     const uint grp = tid / LPR, lane = tid % LPR;
     const uint blk = gl_WorkGroupID.x, slot = gl_WorkGroupID.y, t = gl_WorkGroupID.z;

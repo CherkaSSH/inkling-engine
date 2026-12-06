@@ -5,6 +5,7 @@ pub mod engine;
 pub mod generate;
 pub mod gguf;
 pub mod iq1s_grid;
+pub mod iq_grids;
 pub mod model;
 pub mod presets;
 pub mod qwen4;

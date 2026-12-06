@@ -13,7 +13,7 @@ import argparse, fcntl, json, os, re, signal, socket, statistics, subprocess, sy
 
 LOCK_PATH = "/tmp/inference-hillclimb.lock"
 MODEL_IQ1S = os.path.expanduser("~/.lmstudio/models/AtomicChat/Inkling-2-Mini-GGUF/Inkling-2-Mini-AD-IQ1_S.gguf")
-DRAFTER_2DSD = os.path.expanduser("~/.cache/huggingface/hub/models--minseo25--2dsd-inkling-2-mini-varloop-dspark-drafter/snapshots/57f09bbe7bc67a1643f541a7e568de34f65b5762")
+DRAFTER_2DSD = os.path.expanduser("~/models/Inkling-2-Mini-2DSD-Drafter")
 BIN = os.path.abspath("target/release/inkling")
 
 PANEL = [

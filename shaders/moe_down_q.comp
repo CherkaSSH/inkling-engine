@@ -24,6 +24,7 @@ layout(push_constant) uniform PC {
 uint64_t g_x;   // activation blob of the current (token, slot)
 #define XQ(t, g) PU32x4(g_x).v[g]
 #define XM(t, g) PF32x2(g_x + pc.K).v[g]
+#define IQ_SLM_LUT 4096
 #include "quantq.glsl"
 
 const uint RPW = (16u / LPR) * R;
@@ -33,6 +34,7 @@ void main() {
 #ifdef PLAIN
     if (pc.RING != 0ul && PU32(pc.RING).v[0] != 0xffffffffu) return;
 #endif
+    wload_init(pc.Wg);
     const uint tid = gl_LocalInvocationID.x;
     const uint slot = gl_SubgroupID, l16 = gl_SubgroupInvocationID;
     const uint rg = l16 / LPR, lane = l16 % LPR;

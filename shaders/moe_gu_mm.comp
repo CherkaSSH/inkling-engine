@@ -22,6 +22,7 @@ shared uint s_ent[NT];
 shared uint s_tok[NT];
 #define XQ(t, g) PU32x4(pc.X).v[s_tok[t] * (pc.xstride >> 4) + (g)]
 #define XM(t, g) PF32x2(pc.X).v[s_tok[t] * (pc.xstride >> 3) + (pc.K >> 3) + (g)]
+#define IQ_SLM_LUT 8192
 #include "quantq.glsl"
 
 shared float s_act[NT][32];
@@ -34,6 +35,7 @@ void main() {
     const uint e = PU32(pc.TILES).v[gl_WorkGroupID.y] >> 16;
     const uint n_e = PU32(pc.CNT).v[e];
     if (n_e == 0u) return;
+    wload_init(pc.Wg);
     const uint off = PU32(pc.OFF).v[e];
     const uint row = blk * 32u + grp;
     uint64_t Wq, Ws, Wh;

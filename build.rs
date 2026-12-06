@@ -18,7 +18,10 @@ fn collect_variants() -> Vec<Variant> {
         out.push(Variant { name, src, defines });
     };
 
-    let qtypes = ["Q4_K", "Q6_K", "Q8_0", "Q5_0", "Q2_0", "Q2_K", "IQ1_S", "NVFP4", "BF16", "F16"];
+    let qtypes = [
+        "Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q5_0", "Q2_0", "Q2_K", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+        "IQ3_XXS", "IQ3_S", "IQ4_XS", "NVFP4", "BF16", "F16",
+    ];
     for t in qtypes {
         for lpr in [4u32, 8, 16] {
             for r in [1u32, 2] {

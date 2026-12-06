@@ -12,11 +12,12 @@ use std::thread::JoinHandle;
 
 use crate::die;
 use crate::gguf::{
-    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q2_K, T_Q3_K,
-    T_Q4_0, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
+    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_M, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S,
+    T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q2_K, T_Q3_K, T_Q4_0, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
     qtype, row_bytes,
 };
 use crate::iq1s_grid::{K_IQ1S_GRID, repack_iq1s_block};
+use crate::iq_grids::{K_IQ2S_GRID, K_IQ2XS_GRID, K_IQ2XXS_GRID, K_IQ3S_GRID, K_IQ3XXS_GRID, K_SIGNS_IQ2XS, pack_iq_grids};
 use crate::util::{bf16_to_f32, f32_to_fp16, fp16_to_f32, now_s};
 use crate::vk::{VkBuffer, VkContext};
 
@@ -448,13 +449,163 @@ pub(crate) fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
                 }
             }
         }
+        T_IQ1_M => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 56..b * 56 + 56];
+                let (qs, qh, sc_b) = (&blk[..32], &blk[32..48], &blk[48..56]);
+                let sc = [rd16(sc_b, 0), rd16(sc_b, 2), rd16(sc_b, 4), rd16(sc_b, 6)];
+                let d_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+                let d = fp16_to_f32(d_bits);
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib in 0..8 {
+                    let dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1) as f32;
+                    let dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1) as f32;
+                    let q = &qs[4 * ib..4 * ib + 4];
+                    let h = &qh[2 * ib..2 * ib + 2];
+                    let idx = [
+                        q[0] as usize | (((h[0] as usize) << 8) & 0x700),
+                        q[1] as usize | (((h[0] as usize) << 4) & 0x700),
+                        q[2] as usize | (((h[1] as usize) << 8) & 0x700),
+                        q[3] as usize | (((h[1] as usize) << 4) & 0x700),
+                    ];
+                    let delta = [
+                        if h[0] & 0x08 != 0 { -0.125f32 } else { 0.125f32 },
+                        if h[0] & 0x80 != 0 { -0.125f32 } else { 0.125f32 },
+                        if h[1] & 0x08 != 0 { -0.125f32 } else { 0.125f32 },
+                        if h[1] & 0x80 != 0 { -0.125f32 } else { 0.125f32 },
+                    ];
+                    for l in 0..4 {
+                        let dl = if l < 2 { dl1 } else { dl2 };
+                        let g = K_IQ1S_GRID[idx[l]].to_le_bytes();
+                        for j in 0..8 {
+                            o[ib * 32 + l * 8 + j] = dl * (g[j] as i8 as f32 + delta[l]);
+                        }
+                    }
+                }
+            }
+        }
+        T_IQ2_XXS => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 66..b * 66 + 66];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib32 in 0..8 {
+                    let off = 2 + ib32 * 8;
+                    let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
+                    let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+                    for l in 0..4 {
+                        let g = K_IQ2XXS_GRID[blk[off + l] as usize].to_le_bytes();
+                        let signs = K_SIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                        for j in 0..8 {
+                            let s = if signs & (1u8 << j) != 0 { -1.0f32 } else { 1.0f32 };
+                            o[ib32 * 32 + l * 8 + j] = db * g[j] as f32 * s;
+                        }
+                    }
+                }
+            }
+        }
+        T_IQ2_XS => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 74..b * 74 + 74];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let scales = &blk[66..74];
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib32 in 0..8 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f32) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let q = rd16(blk, 2 + (4 * ib32 + l) * 2);
+                        let g = K_IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                        let signs = K_SIGNS_IQ2XS[(q >> 9) as usize];
+                        let dl = db[l / 2];
+                        for j in 0..8 {
+                            let s = if signs & (1u8 << j) != 0 { -1.0f32 } else { 1.0f32 };
+                            o[ib32 * 32 + l * 8 + j] = dl * g[j] as f32 * s;
+                        }
+                    }
+                }
+            }
+        }
+        T_IQ2_S => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 82..b * 82 + 82];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let (qs, signs, qh, scales) = (&blk[2..34], &blk[34..66], &blk[66..74], &blk[74..82]);
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib32 in 0..8 {
+                    let db = [
+                        d * (0.5 + (scales[ib32] & 0xf) as f32) * 0.25,
+                        d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let dl = db[l / 2];
+                        let idx = qs[4 * ib32 + l] as usize | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                        let g = K_IQ2S_GRID[idx].to_le_bytes();
+                        let sg = signs[4 * ib32 + l];
+                        for j in 0..8 {
+                            let s = if sg & (1u8 << j) != 0 { -1.0f32 } else { 1.0f32 };
+                            o[ib32 * 32 + l * 8 + j] = dl * g[j] as f32 * s;
+                        }
+                    }
+                }
+            }
+        }
+        T_IQ3_XXS => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 98..b * 98 + 98];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let (qs, sc_sg) = (&blk[2..66], &blk[66..98]);
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib32 in 0..8 {
+                    let aux = u32::from_le_bytes([sc_sg[4 * ib32], sc_sg[4 * ib32 + 1], sc_sg[4 * ib32 + 2], sc_sg[4 * ib32 + 3]]);
+                    let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                    for l in 0..4 {
+                        let sg = K_SIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                        let g1 = K_IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                        let g2 = K_IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                        for j in 0..4 {
+                            o[ib32 * 32 + l * 8 + j] = db * g1[j] as f32 * if sg & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                            o[ib32 * 32 + l * 8 + j + 4] = db * g2[j] as f32 * if sg & (1u8 << (j + 4)) != 0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                }
+            }
+        }
+        T_IQ3_S => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 110..b * 110 + 110];
+                let d = fp16_to_f32(rd16(blk, 0));
+                let (qs, qh, signs, scales) = (&blk[2..66], &blk[66..74], &blk[74..106], &blk[106..110]);
+                let o = &mut y[b * 256..b * 256 + 256];
+                for ib32 in 0..8 {
+                    let sc_n = if ib32 & 1 == 0 { scales[ib32 / 2] & 0xf } else { scales[ib32 / 2] >> 4 };
+                    let db = d * (1 + 2 * sc_n as i32) as f32;
+                    let h = qh[ib32] as usize;
+                    for l in 0..4 {
+                        let g1 = K_IQ3S_GRID[qs[8 * ib32 + 2 * l] as usize | ((h << (8 - 2 * l)) & 256)].to_le_bytes();
+                        let g2 = K_IQ3S_GRID[qs[8 * ib32 + 2 * l + 1] as usize | ((h << (7 - 2 * l)) & 256)].to_le_bytes();
+                        let sg = signs[4 * ib32 + l];
+                        for j in 0..4 {
+                            o[ib32 * 32 + l * 8 + j] = db * g1[j] as f32 * if sg & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                            o[ib32 * 32 + l * 8 + j + 4] = db * g2[j] as f32 * if sg & (1u8 << (j + 4)) != 0 { -1.0 } else { 1.0 };
+                        }
+                    }
+                }
+            }
+        }
         _ => die!("type {} not supported on CPU", qtype(ty).name),
     }
 }
 
 /// Weight types the GPU matvec / matmul kernels read natively; others are upcast to F16 at load.
 pub(crate) fn has_gpu_kernel(ty: u32) -> bool {
-    matches!(ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_Q2_K | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16)
+    matches!(
+        ty,
+        T_Q4_K | T_Q5_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_Q2_K | T_IQ1_S | T_IQ1_M
+            | T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS | T_IQ3_S | T_IQ4_XS | T_NVFP4 | T_BF16 | T_F16
+    )
 }
 
 // ---- parallel helper ----------------------------------------------------------------------------
@@ -636,12 +787,20 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
         blk_row = k / qi.block_elems;
         (bq, bs, bh) = match ty {
             T_Q4_K => (144, 0, 0),
+            T_Q5_K => (176, 0, 0),
+            T_IQ4_XS => (136, 0, 0),
             T_Q6_K => (212, 0, 0),
             T_Q8_0 => (32, 2, 0),
             T_Q5_0 => (16, 2, 4),
             T_Q2_0 => (16, 2, 0),
             T_Q2_K => (84, 0, 0),
             T_IQ1_S => (64, 2, 4),
+            T_IQ1_M => (56, 0, 0),
+            T_IQ2_XXS => (66, 0, 0),
+            T_IQ2_XS => (74, 0, 0),
+            T_IQ2_S => (82, 0, 0),
+            T_IQ3_XXS => (98, 0, 0),
+            T_IQ3_S => (110, 0, 0),
             T_NVFP4 => (36, 0, 0),
             _ => die!("{name}: weight type {} not supported", qi.name),
         };
@@ -652,7 +811,11 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
 
 #[inline]
 fn is_native_copy_type(ty: u32) -> bool {
-    ty == T_BF16 || ty == T_F16 || ty == T_NVFP4 || ty == T_Q4_K || ty == T_Q2_K
+    matches!(
+        ty,
+        T_BF16 | T_F16 | T_NVFP4 | T_Q4_K | T_Q5_K | T_IQ4_XS | T_Q2_K | T_IQ1_M | T_IQ2_XXS | T_IQ2_XS | T_IQ2_S
+            | T_IQ3_XXS | T_IQ3_S
+    )
 }
 
 pub(crate) fn is_raw_copy_type(ty: u32, raw_layout: bool) -> bool {
@@ -2327,19 +2490,11 @@ impl Model {
         let mut gpu_bytes = 0usize;
         let mut al = dense_alloc(&vk, &mut chunks, &mut gpu_bytes);
 
-        // tables: [0..4096) packed 2-bit/trit for XMX SLM; [4096..20480) raw 2048 x uvec2 signed bytes for L1-cached DP4A
+        // Packed IQ1/IQ2/IQ3 lookup tables (33,920 B) passed via pc.Wg (IQ_OFF_* offsets in shaders/quantq.glsl).
         let iq1s_grid = {
-            let (addr, host) = al.alloc(4096 + 2048 * 8);
-            let dst = unsafe { std::slice::from_raw_parts_mut(host, 4096 + 2048 * 8) };
-            for (i, &g) in K_IQ1S_GRID.iter().enumerate() {
-                let mut p = 0u16;
-                for k in 0..8 {
-                    let v = ((g >> (8 * k)) & 0xFF) as u8 as i8 as i32;
-                    p |= (((v + 1) & 3) as u16) << (2 * k);
-                }
-                dst[2 * i..2 * i + 2].copy_from_slice(&p.to_le_bytes());
-                dst[4096 + 8 * i..4096 + 8 * i + 8].copy_from_slice(&g.to_le_bytes());
-            }
+            let grids = pack_iq_grids();
+            let (addr, host) = al.alloc(grids.len());
+            unsafe { std::ptr::copy_nonoverlapping(grids.as_ptr(), host, grids.len()) };
             addr
         };
 

@@ -20,7 +20,7 @@ import urllib.request
 
 DEFAULT_MODELS = {
     "q4": os.path.expanduser(
-        "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf"
+        "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"
     ),
     "iq1": os.path.expanduser(
         "~/.lmstudio/models/AtomicChat/Inkling-2-Mini-GGUF/Inkling-2-Mini-AD-IQ1_S.gguf"

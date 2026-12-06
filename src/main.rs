@@ -23,14 +23,10 @@ use inkling::twodsd_runner::TwodsdRunner;
 use inkling::util::now_s;
 use inkling::vk::VkContext;
 
-const K_DEFAULT_MODEL: &str =
-    "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
-const K_DEFAULT_DSPARK: &str =
-    "~/.lmstudio/models/unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf";
-const K_DEFAULT_2DSD_HUB: &str =
-    "~/.cache/huggingface/hub/models--minseo25--2dsd-inkling-2-mini-varloop-dspark-drafter/snapshots";
-const K_DEFAULT_DFLASH_HUB: &str =
-    "~/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots";
+const K_DEFAULT_MODEL: &str = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf";
+const K_DEFAULT_DSPARK: &str = "~/models/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf";
+const K_DEFAULT_2DSD_DIR: &str = "~/models/Inkling-2-Mini-2DSD-Drafter";
+const K_DEFAULT_DFLASH_DIR: &str = "~/models/Inkling-2-Mini-DFlash2";
 fn usage() {
     eprint!(
         "usage: inkling [options]\n\
@@ -62,7 +58,7 @@ fn usage() {
   --stream-tail-skip K     opt-in approximate decode: skip missed experts at router ranks 8-K..7 (0..7, default 0)\n\
   --stream-standin BUDGET  opt-in approximate decode: substitute resident expert if weight*logit_gap <= BUDGET (default 0)\n\
   --dspark [PATH] enable DSpark speculative decoding (default {K_DEFAULT_DSPARK})\n\
-  --dflash [DIR]  enable DFlash2 speculative decoding (default {K_DEFAULT_DFLASH_HUB})\n\
+  --dflash [DIR]  enable DFlash2 speculative decoding (default {K_DEFAULT_DFLASH_DIR})\n\
   --dflash-q4     pack the DFlash2 backbone as Q4_K instead of Q8_0 (half the weights, lower acceptance)\n\
   --dflash-full-head  draft with the target LM head instead of the drafter-only Q4_K copy (slower drafting)\n\
   --draft-n N     draft tokens per step (1..7, default 3; DFlash2 default 7; with --suffix/--dflash the adaptive upper bound)\n\
@@ -97,13 +93,16 @@ fn expand(p: &str) -> String {
 }
 
 fn find_default_2dsd_dir() -> String {
-    find_hub_snapshot(K_DEFAULT_2DSD_HUB, "--2dsd", " or --2dsd none")
+    find_drafter_dir(K_DEFAULT_2DSD_DIR, "--2dsd", " or --2dsd none")
 }
 
-/// First snapshot under an HF hub `snapshots` dir that holds config.json + model.safetensors.
-fn find_hub_snapshot(hub: &str, flag: &str, hint: &str) -> String {
-    let base = expand(hub);
+/// Directory (or first HF hub snapshot subdirectory) holding config.json + model.safetensors.
+fn find_drafter_dir(dir: &str, flag: &str, hint: &str) -> String {
+    let base = expand(dir);
     let bp = Path::new(&base);
+    if bp.join("config.json").exists() && bp.join("model.safetensors").exists() {
+        return base;
+    }
     if bp.is_dir()
         && let Ok(rd) = std::fs::read_dir(bp)
     {
@@ -360,7 +359,7 @@ fn real_main() -> i32 {
                     i += 1;
                     dflash_dir = argv[i].clone();
                 } else {
-                    dflash_dir = find_hub_snapshot(K_DEFAULT_DFLASH_HUB, "--dflash", "");
+                    dflash_dir = find_drafter_dir(K_DEFAULT_DFLASH_DIR, "--dflash", "");
                 }
             }
             "--dflash-q4" => dflash_q4 = true,

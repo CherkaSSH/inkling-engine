@@ -17,6 +17,14 @@ struct rowp { uint64_t q, s, h; };
 #define BQ 144u
 #define BS 0u
 #define BH 0u
+#elif defined(TYPE_Q5_K)
+#define BQ 176u    // native 176 B block_q5_K: d f16, dmin f16, scales[12], qh[32], qs[128] (256 elements)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ4_XS)
+#define BQ 136u    // native 136 B block_iq4_xs: d f16, scales_h u16, scales_l[4], qs[128] (256 elements)
+#define BS 0u
+#define BH 0u
 #elif defined(TYPE_Q6_K)
 #define BQ 212u
 #define BS 0u
@@ -45,6 +53,30 @@ struct rowp { uint64_t q, s, h; };
 #define BQ 64u
 #define BS 2u
 #define BH 4u
+#elif defined(TYPE_IQ1_M)
+#define BQ 56u     // native 56 B block_iq1_m: qs[32], qh[16], scales[8] (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ2_XXS)
+#define BQ 66u     // native 66 B block_iq2_xxs: d f16, qs[32] u16 (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ2_XS)
+#define BQ 74u     // native 74 B block_iq2_xs: d f16, qs[32] u16, scales[8] (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ2_S)
+#define BQ 82u     // native 82 B block_iq2_s: d f16, qs[32], signs[32], qh[8], scales[8] (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ3_XXS)
+#define BQ 98u     // native 98 B block_iq3_xxs: d f16, qs[64], scales_and_signs[32] (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
+#elif defined(TYPE_IQ3_S)
+#define BQ 110u    // native 110 B block_iq3_s: d f16, qs[64], qh[8], signs[32], scales[4] (256 elements), grid table (g)
+#define BS 0u
+#define BH 0u
 #elif defined(TYPE_NVFP4)
 #define BQ 36u     // native 36 B block_nvfp4: d[4] UE4M3 scales + qs[32] nibbles (64 elements)
 #define BS 0u

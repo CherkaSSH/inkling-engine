@@ -3,8 +3,11 @@
 
 use std::sync::Arc;
 
-use crate::engine::{GuMmPush, GuPush, MvPush, RoutePush, TopkPush, XmxPush, blob};
-use crate::gguf::T_Q2_K;
+use crate::engine::{DownPush, GuMmPush, GuPush, MvPush, RoutePush, TopkPush, XmxPush, blob, tname};
+use crate::gguf::{
+    T_IQ1_M, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_XS, T_Q2_K, T_Q5_K, qtype,
+};
+use crate::iq_grids::pack_iq_grids;
 use crate::model::dequant_row;
 use crate::util::{f32_to_fp16, fp16_to_f32};
 use crate::shaders::find_shader;
@@ -405,5 +408,264 @@ fn q2_k_dp4a_and_xmx_match_cpu_dequant() {
                 assert!((got1_v - ref_act[r]).abs() <= tol, "moe_gu_q r={r}: got {got1_v} want {}", ref_act[r]);
             }
         }
+    }
+}
+
+fn make_quant_matrix(rng: &mut Rng, ty: u32, m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let qi = qtype(ty);
+    let bb = qi.block_bytes as usize;
+    let nb = k / qi.block_elems as usize;
+    let mut raw = vec![0u8; m * nb * bb];
+    let mut ref_w = vec![0f32; m * k];
+    for r in 0..m {
+        for b in 0..nb {
+            let blk = &mut raw[(r * nb + b) * bb..(r * nb + b + 1) * bb];
+            for byte in blk.iter_mut() {
+                *byte = (rng.next() & 0xFF) as u8;
+            }
+            let d = f32_to_fp16(0.005 + rng.f32() * 0.03);
+            match ty {
+                T_IQ1_M => {
+                    // d is spread across top 4 bits of the four u16 scale words at blk[48..56]
+                    for i in 0..4 {
+                        let mut w = u16::from_le_bytes([blk[48 + 2 * i], blk[48 + 2 * i + 1]]) & 0x0FFF;
+                        w |= ((d >> (4 * i)) & 0xF) << 12;
+                        blk[48 + 2 * i..48 + 2 * i + 2].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                T_Q5_K => {
+                    let dmin = f32_to_fp16(0.003 + rng.f32() * 0.02);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+                }
+                _ => {
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+        }
+        dequant_row(ty, &raw[r * nb * bb..(r + 1) * nb * bb], &mut ref_w[r * k..(r + 1) * k], k);
+    }
+    (raw, ref_w)
+}
+
+#[test]
+fn iq2_s_all_8_quant_types_match_cpu_dequant() {
+    let vk = VkContext::init(false);
+    let mut rng = Rng(0x1025_9502_CAFE_BABEu64);
+    let grids = pack_iq_grids();
+    let bgrids = buf(&vk, grids.len());
+    write(&bgrids, &grids);
+
+    let types = [T_Q5_K, T_IQ4_XS, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S];
+    let (k, m, ntok) = (512usize, 64usize, 5usize);
+    let (xf32, xblob, xf16) = make_exact_q8_blob(&mut rng, ntok, k);
+    let xstride = blob(k as u32);
+    let bx = buf(&vk, xblob.len());
+    let bx16 = buf(&vk, xf16.len() * 2);
+    let by = buf(&vk, ntok * m * 4);
+    write(&bx, &xblob);
+    write(&bx16, &xf16);
+
+    let bids = buf(&vk, ntok * 4);
+    let bwts = buf(&vk, ntok * 4);
+    let bcnt = buf(&vk, 4);
+    let boff = buf(&vk, 4);
+    let blist = buf(&vk, ntok * 4);
+    let btiles = buf(&vk, 4);
+    write(&bids, &vec![0u32; ntok]);
+    write(&bwts, &vec![1.0f32; ntok]);
+    write(&bcnt, &[ntok as u32]);
+    write(&boff, &[0u32]);
+    write(&blist, &(0..ntok as u32).collect::<Vec<u32>>());
+    write(&btiles, &[0u32]);
+
+    for &ty in &types {
+        let tn = tname(ty);
+        let (raw_w, ref_w) = make_quant_matrix(&mut rng, ty, m, k);
+        let bw = buf(&vk, raw_w.len());
+        write(&bw, &raw_w);
+
+        let mut want = vec![0f32; ntok * m];
+        for t in 0..ntok {
+            for r in 0..m {
+                let mut acc = 0f64;
+                for j in 0..k {
+                    acc += ref_w[r * k + j] as f64 * xf32[t * k + j] as f64;
+                }
+                want[t * m + r] = acc as f32;
+            }
+        }
+
+        // 1. DP4A single-token decode (mvq_{tn}_n1_e0_l8_r2)
+        let p1 = MvPush {
+            wq: bw.addr,
+            wg: bgrids.addr,
+            x0: bx.addr,
+            x1: bx.addr,
+            x2: bx.addr,
+            y: by.addr,
+            k: k as u32,
+            m: m as u32,
+            b1: m as u32,
+            b2: m as u32,
+            xstride,
+            ystride: m as u32,
+            blk_row: (k / 256) as u32,
+            ntok: 1,
+            ..Default::default()
+        };
+        run3(&vk, &format!("mvq_{tn}_n1_e0_l8_r2"), Some(64), 16, &p1, [(m as u32).div_ceil(16), 1, 1]);
+        let got1: Vec<f32> = read(&by, m);
+        for r in 0..m {
+            let diff = (got1[r] - want[r]).abs();
+            let tol = 2e-3 + 2e-4 * want[r].abs();
+            assert!(diff <= tol, "{tn} mvq n1 row {r}: got {} want {} (diff {diff})", got1[r], want[r]);
+        }
+
+        // 2. DP4A multi-token batch (mvq_{tn}_n8_e0_l8_r1)
+        let p5 = MvPush { ntok: ntok as u32, ..p1 };
+        run3(&vk, &format!("mvq_{tn}_n8_e0_l8_r1"), Some(64), 16, &p5, [(m as u32).div_ceil(8), 1, 1]);
+        let got5: Vec<f32> = read(&by, ntok * m);
+        for i in 0..ntok * m {
+            let diff = (got5[i] - want[i]).abs();
+            let tol = 2e-3 + 2e-4 * want[i].abs();
+            assert!(diff <= tol, "{tn} mvq n8 idx {i}: got {} want {} (diff {diff})", got5[i], want[i]);
+        }
+
+        // 3. XMX f16 cooperative-matrix prefill (mm_dense_{tn})
+        if vk.has_coopmat {
+            let px = XmxPush {
+                wq: bw.addr,
+                wg: bgrids.addr,
+                x: bx16.addr,
+                y: by.addr,
+                k: k as u32,
+                m: m as u32,
+                blk_row: (k / 256) as u32,
+                ntok: ntok as u32,
+                xstride: k as u32,
+                ystride: m as u32,
+                ..Default::default()
+            };
+            run3(&vk, &format!("mm_dense_{tn}"), None, 8, &px, [(ntok as u32).div_ceil(128), (m as u32).div_ceil(64), 1]);
+            let gotx: Vec<f32> = read(&by, ntok * m);
+            for t in 0..ntok {
+                for r in 0..m {
+                    let mut want_h = 0f64;
+                    for j in 0..k {
+                        let wh = fp16_to_f32(f32_to_fp16(ref_w[r * k + j]));
+                        let xh = fp16_to_f32(xf16[t * k + j]);
+                        want_h += wh as f64 * xh as f64;
+                    }
+                    let diff = (gotx[t * m + r] - want_h as f32).abs();
+                    let tol = 5e-3 + 3e-3 * want_h.abs() as f32;
+                    assert!(diff <= tol, "mm_dense_{tn} t={t} r={r}: got {} want {want_h} (diff {diff})", gotx[t * m + r]);
+                }
+            }
+        }
+
+        // 4. MoE down single-token (moe_down_plain_{tn}_n1_l8_r1)
+        let dp = DownPush {
+            wq: bw.addr,
+            wg: bgrids.addr,
+            act: bx.addr,
+            ids: bids.addr,
+            wts: bwts.addr,
+            y: by.addr,
+            es_q: raw_w.len() as u64,
+            k: k as u32,
+            m: m as u32,
+            blk_row: (k / 256) as u32,
+            n_used: 1,
+            ntok: 1,
+            astride: xstride,
+            ..Default::default()
+        };
+        run3(&vk, &format!("moe_down_plain_{tn}_n1_l8_r1"), Some(16), 16, &dp, [(m as u32).div_ceil(2), 1, 1]);
+        let gotd: Vec<f32> = read(&by, m);
+        for r in 0..m {
+            let diff = (gotd[r] - want[r]).abs();
+            let tol = 2e-3 + 2e-4 * want[r].abs();
+            assert!(diff <= tol, "moe_down_plain_{tn} row {r}: got {} want {} (diff {diff})", gotd[r], want[r]);
+        }
+
+        // 5. MoE SwiGLU gate/up single-token (moe_gu_silu_{tn}_l8) & batched (moe_gu_mm_silu_{tn}_l8)
+        let n_ff = 32usize;
+        let (raw_gu, ref_gu) = make_quant_matrix(&mut rng, ty, 2 * n_ff, k);
+        let es_q = raw_gu.len() as u64;
+        let bgu = buf(&vk, raw_gu.len());
+        let bact1 = buf(&vk, blob(n_ff as u32) as usize);
+        let bact_mm = buf(&vk, ntok * blob(n_ff as u32) as usize);
+        write(&bgu, &raw_gu);
+
+        let gp = GuPush {
+            wq: bgu.addr,
+            wg: bgrids.addr,
+            x: bx.addr,
+            act: bact1.addr,
+            ids: bids.addr,
+            es_q,
+            k: k as u32,
+            n_ff: n_ff as u32,
+            blk_row: (k / 256) as u32,
+            n_used: 1,
+            xstride,
+            astride: blob(n_ff as u32),
+            ..Default::default()
+        };
+        run3(&vk, &format!("moe_gu_silu_{tn}_l8"), Some(128), 16, &gp, [(n_ff / 32) as u32, 1, 1]);
+
+        let gmp = GuMmPush {
+            wq: bgu.addr,
+            wg: bgrids.addr,
+            x: bx.addr,
+            act: bact_mm.addr,
+            cnt: bcnt.addr,
+            off: boff.addr,
+            list: blist.addr,
+            tiles: btiles.addr,
+            es_q,
+            k: k as u32,
+            n_ff: n_ff as u32,
+            blk_row: (k / 256) as u32,
+            n_used: 1,
+            xstride,
+            astride: blob(n_ff as u32),
+            ..Default::default()
+        };
+        run3(&vk, &format!("moe_gu_mm_silu_{tn}_l8"), Some(256), 16, &gmp, [(n_ff / 32) as u32, 1, 1]);
+
+        let act1: Vec<u8> = read(&bact1, blob(n_ff as u32) as usize);
+        let act_mm: Vec<u8> = read(&bact_mm, ntok * blob(n_ff as u32) as usize);
+        let astride = blob(n_ff as u32) as usize;
+        for t in 0..ntok {
+            let mut ref_act = vec![0f32; n_ff];
+            for r in 0..n_ff {
+                let (mut g, mut u) = (0f64, 0f64);
+                for j in 0..k {
+                    let x = xf32[t * k + j] as f64;
+                    g += ref_gu[r * k + j] as f64 * x;
+                    u += ref_gu[(n_ff + r) * k + j] as f64 * x;
+                }
+                let gf = g as f32;
+                ref_act[r] = (gf / (1.0 + (-gf).exp())) * u as f32;
+            }
+            let amax = ref_act.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let want_d = amax / 127.0;
+            let blob_row = &act_mm[t * astride..(t + 1) * astride];
+            let got_d = f32::from_le_bytes(blob_row[n_ff..n_ff + 4].try_into().unwrap());
+            assert!((got_d - want_d).abs() <= 1e-4 + 2e-3 * want_d, "{tn} moe_gu_mm t={t} scale: got {got_d} want {want_d}");
+            for r in 0..n_ff {
+                let got_v = (blob_row[r] as i8) as f32 * got_d;
+                let tol = 1.5 * want_d + 2e-3;
+                assert!((got_v - ref_act[r]).abs() <= tol, "{tn} moe_gu_mm t={t} r={r}: got {got_v} want {}", ref_act[r]);
+                if t == 0 {
+                    let got1_d = f32::from_le_bytes(act1[n_ff..n_ff + 4].try_into().unwrap());
+                    let got1_v = (act1[r] as i8) as f32 * got1_d;
+                    assert!((got1_v - ref_act[r]).abs() <= tol, "{tn} moe_gu_q r={r}: got {got1_v} want {}", ref_act[r]);
+                }
+            }
+        }
+        eprintln!("PASS {tn}: mvq_n1, mvq_n8, mm_dense, moe_down_plain, moe_gu_silu, moe_gu_mm_silu");
     }
 }

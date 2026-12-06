@@ -51,6 +51,21 @@ desc = "Qwen4-35B-A3B Q4_K_M plain decode (--draft 0, lossless)"
 model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
 args = ["--draft", "0"]
 
+[qwen-iq2s]
+desc = "Qwen4-35B-A3B GSQ-RCO IQ2_S + embedded MTP (lossless, ~12.5 GiB, fastest median)"
+model = "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+args = ["--draft", "5", "--draft-conf", "0.50"]
+
+[qwen-iq2s-dflash]
+desc = "Qwen4-35B-A3B GSQ-RCO IQ2_S + DFlash2 Q4_K (lossless, ~12.0 GiB, fastest peak/code)"
+model = "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "5"]
+
+[qwen-iq2s-plain]
+desc = "Qwen4-35B-A3B GSQ-RCO IQ2_S plain decode (--draft 0, lossless baseline)"
+model = "~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+args = ["--draft", "0"]
+
 [flash]
 desc = "Qwen3.8-Flash-Next Q2_0 + DFlash2 Q4_K (lossless)"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
@@ -82,9 +97,11 @@ model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RC
 args = ["--draft", "0"]
 
 [inkling]
-desc = "Inkling-2-Mini + DFlash2 Q8_0 + --requant-attn (lossless)"
-args = ["--dflash", "--requant-attn"]
+desc = "Inkling-2-Mini NVFP4 + DFlash2 Q8_0 + --requant-attn (lossless)"
+model = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"
+args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--requant-attn"]
 
 [inkling-fast]
-desc = "Inkling-2-Mini + DFlash2 Q4_K + --requant-attn --kv tq4"
-args = ["--dflash", "--dflash-q4", "--requant-attn", "--kv", "tq4"]
+desc = "Inkling-2-Mini NVFP4 + DFlash2 Q4_K + --requant-attn --kv tq4"
+model = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"
+args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--dflash-q4", "--requant-attn", "--kv", "tq4"]

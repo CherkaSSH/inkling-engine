@@ -397,6 +397,8 @@ pub struct Q4Engine {
     /// DFlash2 target hidden-state taps: [n_taps][max_t][n_embd] f32 (HC-averaged completed layer outputs)
     taps: Option<VkBuffer>,
     tap_layers: Vec<usize>,
+    /// Packed IQ1/IQ2/IQ3 lookup tables (33,920 B) passed via `pc.Wg` to matvec/MoE/XMX shaders.
+    iq_grids: VkBuffer,
 }
 
 /// Default expert-cache sizing: total GPU allocation to aim for, and MemAvailable to leave to the system.
@@ -489,6 +491,13 @@ impl Q4Engine {
         let gdn_replay_layer_stride = gdn_replay_qkv_stride + gdn_replay_ba_stride;
         // SAFETY: fresh host-visible buffer; recurrent state starts at zero
         unsafe { std::ptr::write_bytes(state.host, 0, state.size) };
+        let iq_grids = {
+            let data = crate::iq_grids::pack_iq_grids();
+            let b = vk.alloc(data.len(), "qwen4 iq_grids", true);
+            // SAFETY: fresh host-visible buffer sized to data.len()
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.host, data.len()) };
+            b
+        };
         let cb = vk.begin(true);
         let experts = (!m.expert_src.is_empty()).then(|| {
             let mib = cache_mib.unwrap_or_else(|| {
@@ -559,7 +568,13 @@ impl Q4Engine {
             }),
             taps: None,
             tap_layers: Vec::new(),
+            iq_grids,
         }
+    }
+
+    /// Device address of the packed IQ1/IQ2/IQ3 lookup table buffer (`pc.Wg`).
+    pub fn iq_grids_addr(&self) -> u64 {
+        self.iq_grids.addr
     }
 
     /// Allocate GPU buffer to capture HC-averaged completed layer outputs for DFlash2.
@@ -800,6 +815,7 @@ impl Q4Engine {
                 wq: w.q,
                 ws: w.s,
                 wh: w.h,
+                wg: self.iq_grids.addr,
                 x: self.x16_of(xq, k),
                 y,
                 k: w.k,
@@ -825,6 +841,7 @@ impl Q4Engine {
             wq: w.q,
             ws: w.s,
             wh: w.h,
+            wg: self.iq_grids.addr,
             x0: xq,
             x1: xq,
             x2: xq,
@@ -1418,6 +1435,7 @@ impl Q4Engine {
             wq: wg.q,
             ws: wg.s,
             wh: wg.h,
+            wg: self.iq_grids.addr,
             x: self.x16_of(mixq, e),
             act: act16,
             cnt,
@@ -1441,6 +1459,7 @@ impl Q4Engine {
             wq: wd.q,
             ws: wd.s,
             wh: wd.h,
+            wg: self.iq_grids.addr,
             act: act16,
             mo,
             cnt,
@@ -1525,6 +1544,7 @@ impl Q4Engine {
                 wq: wg.q,
                 ws: wg.s,
                 wh: wg.h,
+                wg: self.iq_grids.addr,
                 x: mixq,
                 act: eact,
                 cnt,
@@ -1548,6 +1568,7 @@ impl Q4Engine {
                 wq: wd.q,
                 ws: wd.s,
                 wh: wd.h,
+                wg: self.iq_grids.addr,
                 act: eact,
                 mo,
                 cnt,
@@ -1573,6 +1594,7 @@ impl Q4Engine {
                 wq: wg.q,
                 ws: wg.s,
                 wh: wg.h,
+                wg: self.iq_grids.addr,
                 x: mixq,
                 act: eact,
                 ids,
@@ -1600,6 +1622,7 @@ impl Q4Engine {
                 wq: wd.q,
                 ws: wd.s,
                 wh: wd.h,
+                wg: self.iq_grids.addr,
                 act: eact + (t0 * nu * blob(ff)) as u64,
                 ids: ids + (t0 * nu * 4) as u64,
                 wts: wts + (t0 * nu * 4) as u64,
@@ -1872,6 +1895,7 @@ impl Q4Engine {
                                     wq: w.q,
                                     ws: w.s,
                                     wh: w.h,
+                                    wg: self.iq_grids.addr,
                                     x0: xq,
                                     x1: xq,
                                     x2: xq,

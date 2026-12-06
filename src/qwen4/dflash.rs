@@ -576,6 +576,7 @@ impl Q4DFlash {
             wq: w.q,
             ws: w.s,
             wh: w.h,
+            wg: e.iq_grids_addr(),
             x0: xq,
             x1: xq,
             x2: xq,

@@ -27,6 +27,7 @@ int sdot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 uint sub_bytes(uint v, uint c4) { return ((v | 0x80808080u) - c4) ^ 0x80808080u; }
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer PF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer PU16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer PU16x2 { u16vec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer PU8 { uint8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer PU64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer PCU32 { uint v[]; };

@@ -28,10 +28,12 @@ uint64_t g_x;   // activation base of the current segment
 uint g_t0;      // first token of the current tile
 #define XQ(t, g) PU32x4(g_x).v[(g_t0 + (t)) * (pc.xstride >> 4) + (g)]
 #define XM(t, g) PF32x2(g_x).v[(g_t0 + (t)) * (pc.xstride >> 3) + (pc.K >> 3) + (g)]
+#define IQ_SLM_LUT 8192
 #include "quantq.glsl"
 
 void main() {
     if (pc.E3 != 0ul && PU32(pc.E3).v[0] != 0xffffffffu) return;
+    wload_init(pc.Wg);
     const uint tid = gl_LocalInvocationID.x;
     const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
     const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;
