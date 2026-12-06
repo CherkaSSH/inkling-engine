@@ -1,6 +1,6 @@
-//! DFlash 2 speculative drafter for `qwen4exp` (`incoai/Qwen3.8-Flash-Next-DFlash2`):
-//! 5-tap HC-averaged target feature concat -> fc + hidden_norm -> context KV of a 5-layer bidirectional block
-//! transformer with 2-tap grouped dynamic depthwise convs -> target LM head top-16 candidates -> pairwise selector.
+//! DFlash 2 speculative drafter for `qwen4exp` (`incoai/Qwen3.8-Flash-Next-DFlash2` and `RadixArk/Qwen4-35B-A3B-Dflash2`):
+//! 5-tap HC-averaged target feature concat -> fc + hidden_norm -> context KV of a 5-layer (bidirectional or causal)
+//! block transformer with 2-tap grouped dynamic depthwise convs -> target LM head top-16 candidates -> pairwise selector.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -136,6 +136,17 @@ struct ConvPush {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Topk16Push {
+    in_val: u64,
+    in_idx: u64,
+    out_val: u64,
+    out_idx: u64,
+    n_items: u32,
+    n_blocks: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 struct LayerW {
     attn_norm: u64,
@@ -178,7 +189,18 @@ fn row_slice(w: &GpuMat, r0: usize, rows: usize) -> GpuMat {
 const CODEBOOK_PRED: &str = "candidate_selector.predecessor_codebook";
 const CODEBOOK_SUCC: &str = "candidate_selector.successor_codebook";
 const N_TAPS: usize = 5;
-const EXPECTED_TAPS: [usize; N_TAPS] = [5, 15, 25, 35, 45];
+
+#[derive(Clone, Copy)]
+struct DFlashShaders {
+    concat_q8: &'static str,
+    elem_norm: &'static str,
+    elem_swiglu: &'static str,
+    conv: &'static str,
+    kv_store: &'static str,
+    qk_rope: &'static str,
+    attn: &'static str,
+    attn_combine: &'static str,
+}
 
 pub struct Q4DFlash {
     vk: Arc<VkContext>,
@@ -191,6 +213,8 @@ pub struct Q4DFlash {
     head_dim: usize,
     n_ff: usize,
     n_vocab: usize,
+    tap_layers: Vec<usize>,
+    shaders: DFlashShaders,
     swa_window: usize,
     rope_theta: f32,
     softcap: f32,
@@ -223,11 +247,17 @@ pub struct Q4DFlash {
     b_actq: u64,
     b_hid_q: u64,
     o_x: usize,
+    b_base_logits: u64,
+    b_topk_val: u64,
+    b_topk_idx: u64,
+    topk_blocks: u32,
     act_buf: VkBuffer,
     b_hproj: u64,
-    b_base_logits: u64,
+    b_top_val: u64,
+    b_top_idx: u64,
     o_hproj: usize,
-    o_base_logits: usize,
+    o_top_val: usize,
+    o_top_idx: usize,
     read_buf: VkBuffer,
     pub t_inject_s: f64,
     pub t_draft_s: f64,
@@ -258,7 +288,11 @@ impl Q4DFlash {
         let head_dim = geti(&cfg, "head_dim");
         let n_ff = geti(&cfg, "intermediate_size");
         let swa_window = geti(&cfg, "sliding_window");
-        let rope_theta = cfg["rope_parameters"]["rope_theta"].as_f64().unwrap_or(10000.0) as f32;
+        let rope_theta = cfg["rope_parameters"]["rope_theta"]
+            .as_f64()
+            .or_else(|| cfg["rope_theta"].as_f64())
+            .unwrap_or(10000.0) as f32;
+        let is_causal = cfg["is_causal"].as_bool().unwrap_or(false);
         let softcap = dcfg["final_logit_softcapping"].as_f64().unwrap_or(0.0) as f32;
         let mask_token_id = geti(dcfg, "mask_token_id") as i32;
         let selector_rank = geti(dcfg, "selector_rank");
@@ -270,20 +304,43 @@ impl Q4DFlash {
             .unwrap_or_default();
         let gcfg = (geti(dcfg, "conv_kernel_size"), geti(dcfg, "conv_group_size"));
 
+        let shaders = match (n_embd, n_head, n_head_kv, n_ff, is_causal) {
+            (2560, 32, 8, 7680, false) => DFlashShaders {
+                concat_q8: "dflash_concat_q8_q4",
+                elem_norm: "dflash_elem_norm_q4",
+                elem_swiglu: "dflash_elem_swiglu_q4",
+                conv: "dflash_conv_q4",
+                kv_store: "dspark_kv_store",
+                qk_rope: "dflash_qk_rope",
+                attn: "dflash_attn",
+                attn_combine: "dflash_attn_combine",
+            },
+            (2048, 16, 2, 6144, causal) => DFlashShaders {
+                concat_q8: "dflash_concat_q8_q4_2048",
+                elem_norm: "dflash_elem_norm_q4_2048",
+                elem_swiglu: "dflash_elem_swiglu_q4_6144",
+                conv: "dflash_conv_q4_2048",
+                kv_store: "dflash_kv_store_kv2",
+                qk_rope: "dflash_qk_rope_h16_kv2",
+                attn: if causal { "dflash_attn_h16_kv2_causal" } else { "dflash_attn_h16_kv2" },
+                attn_combine: "dflash_attn_combine_h16",
+            },
+            _ => die!(
+                "q4 dflash: unsupported config (embd {n_embd}, heads {n_head}/{n_head_kv}x{head_dim}, ff {n_ff}, causal {is_causal})"
+            ),
+        };
         if n_embd != m.hp.n_embd
-            || n_embd != 2560
-            || n_head != 32
-            || n_head_kv != 8
             || head_dim != 128
-            || n_ff != 7680
             || block != Self::BLOCK
             || gcfg != (2, 16)
-            || taps != EXPECTED_TAPS
+            || taps.len() != N_TAPS
+            || taps.iter().any(|&l| l >= m.hp.n_layer)
             || selector_top_k != Self::TOP_K
         {
             die!(
-                "q4 dflash: unsupported config (embd {n_embd}, heads {n_head}/{n_head_kv}x{head_dim}, ff {n_ff}, block {block}, \
-                 conv {gcfg:?}, taps {taps:?}, top_k {selector_top_k})"
+                "q4 dflash: incompatible config (embd {n_embd} vs target {}, head_dim {head_dim}, block {block}, \
+                 conv {gcfg:?}, taps {taps:?}, top_k {selector_top_k})",
+                m.hp.n_embd
             );
         }
         let n_vocab = m.hp.n_vocab;
@@ -401,18 +458,23 @@ impl Q4DFlash {
         let o_gu = take(bl * 2 * n_ff * 4);
         let o_actq = take(bl * blob(n_ff as u32) as usize);
         let o_hid_q = take(bl * be);
+        let topk_blocks = n_vocab.div_ceil(4096);
+        let o_base_logits = take(Self::MAX_DRAFT * n_vocab * 4);
+        let o_topk_val = take(Self::MAX_DRAFT * topk_blocks * Self::TOP_K * 4);
+        let o_topk_idx = take(Self::MAX_DRAFT * topk_blocks * Self::TOP_K * 4);
         let act_buf = vk.alloc(off, "q4 dflash act", false);
         let at = |o: usize| act_buf.addr + o as u64;
 
         let o_hproj = 0usize;
-        let o_base_logits = align256(Self::MAX_DRAFT * selector_rank * 4);
+        let o_top_val = align256(Self::MAX_DRAFT * selector_rank * 4);
+        let o_top_idx = o_top_val + align256(Self::MAX_DRAFT * Self::TOP_K * 4);
         let read_buf =
-            vk.alloc(o_base_logits + align256(Self::MAX_DRAFT * n_vocab * 4), "q4 dflash readback", true);
-
+            vk.alloc(o_top_idx + align256(Self::MAX_DRAFT * Self::TOP_K * 4), "q4 dflash readback", true);
 
         eprintln!(
-            "qwen4exp: dflash2 {n_layer}L ({}), weights {:.0} MiB, kv {:.0} MiB, act {:.0} MiB, ready in {:.2} s",
+            "qwen4exp: dflash2 {n_layer}L ({}, {}, taps {taps:?}), weights {:.0} MiB, kv {:.0} MiB, act {:.0} MiB, ready in {:.2} s",
             if q4 { "Q4_K" } else { "Q8_0" },
+            if is_causal { "causal" } else { "bidir" },
             wa.used as f64 / 1048576.0,
             kv_total as f64 / 1048576.0,
             (act_buf.size + read_buf.size) as f64 / 1048576.0,
@@ -430,6 +492,8 @@ impl Q4DFlash {
             head_dim,
             n_ff,
             n_vocab,
+            tap_layers: taps,
+            shaders,
             swa_window,
             rope_theta,
             softcap,
@@ -462,11 +526,17 @@ impl Q4DFlash {
             b_actq: at(o_actq),
             b_hid_q: at(o_hid_q),
             o_x,
+            b_base_logits: at(o_base_logits),
+            b_topk_val: at(o_topk_val),
+            b_topk_idx: at(o_topk_idx),
+            topk_blocks: topk_blocks as u32,
             act_buf,
             b_hproj: read_buf.addr + o_hproj as u64,
-            b_base_logits: read_buf.addr + o_base_logits as u64,
+            b_top_val: read_buf.addr + o_top_val as u64,
+            b_top_idx: read_buf.addr + o_top_idx as u64,
             o_hproj,
-            o_base_logits,
+            o_top_val,
+            o_top_idx,
             read_buf,
             t_inject_s: 0.0,
             t_draft_s: 0.0,
@@ -474,7 +544,7 @@ impl Q4DFlash {
     }
 
     pub fn tap_layers(&self) -> &[usize] {
-        &EXPECTED_TAPS
+        &self.tap_layers
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,7 +598,8 @@ impl Q4DFlash {
             (MV_WG, lpr_for(w.ty, w.k), r)
         };
         let rows = wg / lpr * r;
-        let name = mvq_name(w.ty, if ntok == 1 { 1 } else { 8 }, 0, lpr, r);
+        let nt = if ntok == 1 { 1 } else if ntok <= 4 { 4 } else if ntok <= 5 { 5 } else { 8 };
+        let name = mvq_name(w.ty, nt, 0, lpr, r);
         let pipe = e.pipe(&name, wg, 16);
         self.dispatch(cb, &pipe, &p, p.m.div_ceil(rows), 1, 1, bar);
     }
@@ -539,31 +610,22 @@ impl Q4DFlash {
         self.vk.free_cmd(cb);
     }
 
-    /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
-    pub fn inject(&mut self, e: &mut Q4Engine, pos0: usize, n: usize) {
-        if n == 0 {
-            return;
-        }
-        if n > e.max_t {
-            die!("q4 dflash::inject: n={n} > max_t {}", e.max_t);
-        }
-        let t0 = now_s();
+    fn record_inject(&self, e: &mut Q4Engine, cb: vk::CommandBuffer, pos0: usize, n: usize) {
         let taps_addr = e.taps_addr();
         let tap_stride = e.tap_stride(self.n_embd);
-        let cb = self.vk.begin(true);
         let nu = n as u32;
         let ne = self.n_embd as u32;
 
         // 1. concat the 5 taps -> q8_1 [n][5 * n_embd]
         let cp = ConcatQ8Push { taps: taps_addr, outq: self.b_concat_q, tap_stride, pad0: 0 };
-        let pipe = e.pipe("dflash_concat_q8_q4", 0, 32);
+        let pipe = e.pipe(self.shaders.concat_q8, 0, 32);
         self.dispatch(cb, &pipe, &cp, (N_TAPS as u32) * ne / 256, nu, 1, true);
 
         // 2. fc -> hidden_norm -> q8_1 context hidden [n][n_embd]
         let fc = self.fc;
         self.mvq_run(e, cb, &fc, self.b_concat_q, blob((N_TAPS as u32) * ne), self.b_ctx_f32, ne, n, true);
         let np = ElemNormPush { x: self.b_ctx_f32, nw: self.b_hidden_norm, oq: self.b_ctx_q, ..Default::default() };
-        let pipe = e.pipe("dflash_elem_norm_q4", 0, 16);
+        let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
         self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
 
         // 3. per layer: K/V projection of the context hidden, k_norm + RoPE, store
@@ -581,16 +643,44 @@ impl Q4DFlash {
                 rope_theta: self.rope_theta,
                 pad0: 0,
             };
-            let pipe = e.pipe("dspark_kv_store", 0, 16);
+            let pipe = e.pipe(self.shaders.kv_store, 0, 16);
             self.dispatch(cb, &pipe, &ksp, nu, self.n_head_kv as u32, 1, true);
         }
+    }
 
+    /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
+    pub fn inject(&mut self, e: &mut Q4Engine, pos0: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if n > e.max_t {
+            die!("q4 dflash::inject: n={n} > max_t {}", e.max_t);
+        }
+        let t0 = now_s();
+        let cb = self.vk.begin(true);
+        self.record_inject(e, cb, pos0, n);
         self.submit(cb);
         self.t_inject_s += now_s() - t0;
     }
 
     /// Draft `n_draft` (1..=7) greedy tokens after `anchor` sitting at `pos0` (context `[0, pos0)` injected).
     pub fn draft(&mut self, m: &Q4Model, e: &mut Q4Engine, anchor: i32, pos0: usize, n_draft: usize) -> Vec<i32> {
+        self.inject_and_draft(m, e, 0, 0, anchor, pos0, n_draft)
+    }
+
+    /// Inject `inj_n` committed target taps at `inj_pos0` (when `inj_n > 0`) and immediately draft `n_draft`
+    /// tokens after `anchor` at `pos0` in a single GPU submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_and_draft(
+        &mut self,
+        m: &Q4Model,
+        e: &mut Q4Engine,
+        inj_pos0: usize,
+        inj_n: usize,
+        anchor: i32,
+        pos0: usize,
+        n_draft: usize,
+    ) -> Vec<i32> {
         let nd = n_draft.clamp(1, Self::MAX_DRAFT);
         let t0 = now_s();
         let n_embd = self.n_embd;
@@ -599,7 +689,7 @@ impl Q4DFlash {
         let be = blob(ne);
 
         {
-            // SAFETY: act_buf is host-mapped; o_x holds BLOCK * n_embd f32 and GPU is idle
+            // SAFETY: act_buf is host-mapped; o_x holds BLOCK * n_embd f32 and inject does not touch o_x
             let h_x = unsafe {
                 std::slice::from_raw_parts_mut(self.act_buf.host.add(self.o_x) as *mut f32, Self::BLOCK * n_embd)
             };
@@ -610,6 +700,12 @@ impl Q4DFlash {
         }
 
         let cb = self.vk.begin(true);
+        if inj_n > 0 {
+            if inj_n > e.max_t {
+                die!("q4 dflash::inject: n={inj_n} > max_t {}", e.max_t);
+            }
+            self.record_inject(e, cb, inj_pos0, inj_n);
+        }
         let q_dim = (self.n_head * self.head_dim) as u32;
         let qkv_dim = q_dim + (2 * self.n_head_kv * self.head_dim) as u32;
         let kp_dim = 4 * ne / 16;
@@ -631,17 +727,17 @@ impl Q4DFlash {
                 oq: self.b_xq,
                 ..Default::default()
             };
-            let pipe = e.pipe("dflash_elem_norm_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
             self.dispatch(cb, &pipe, &np0, bl, 1, 1, true);
 
             self.mvq_run(e, cb, &lw.attn_conv_kp, self.b_xq, be, self.b_delta, kp_dim, Self::BLOCK, true);
-            let pipe = e.pipe("dflash_conv_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.conv, 0, 16);
             let c = conv(self.b_norm, self.b_delta, lw.attn_conv_base, 0, self.b_xq, 0);
             self.dispatch(cb, &pipe, &c, bl, 1, 1, true);
 
             self.mvq_run(e, cb, &lw.qkv, self.b_xq, be, self.b_qkv, qkv_dim, Self::BLOCK, true);
             let rp = QkRopePush { qkv: self.b_qkv, qnorm: lw.q_norm, knorm: lw.k_norm, pos0: p0u, rope_theta: self.rope_theta };
-            let pipe = e.pipe("dflash_qk_rope", 0, 16);
+            let pipe = e.pipe(self.shaders.qk_rope, 0, 16);
             self.dispatch(cb, &pipe, &rp, bl, (self.n_head + self.n_head_kv) as u32, 1, true);
             let ap = AttnPush {
                 qkv: self.b_qkv,
@@ -655,51 +751,74 @@ impl Q4DFlash {
                 scale: 1.0 / (self.head_dim as f32).sqrt(),
                 pad0: 0,
             };
-            let pipe = e.pipe("dflash_attn", 0, 16);
+            let pipe = e.pipe(self.shaders.attn, 0, 16);
             self.dispatch(cb, &pipe, &ap, self.n_head_kv as u32, nsplit, 1, true);
             let combp = CombPush { part: self.b_part, outq: self.b_attnq, nsplit, pad0: 0 };
-            let pipe = e.pipe("dflash_attn_combine", 0, 32);
+            let pipe = e.pipe(self.shaders.attn_combine, 0, 32);
             self.dispatch(cb, &pipe, &combp, self.n_head as u32, bl, 1, true);
             self.mvq_run(e, cb, &lw.wo, self.b_attnq, blob(q_dim), self.b_norm, ne, Self::BLOCK, true);
 
-            let pipe = e.pipe("dflash_conv_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.conv, 0, 16);
             let c = conv(self.b_norm, self.b_delta, lw.attn_conv_base, self.b_tmp, 0, 1);
             self.dispatch(cb, &pipe, &c, bl, 1, 1, true);
             let np1 =
                 ElemNormPush { x: self.b_x, add: self.b_tmp, nw: lw.ffn_norm, o: self.b_norm, oq: self.b_xq, ..Default::default() };
-            let pipe = e.pipe("dflash_elem_norm_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
             self.dispatch(cb, &pipe, &np1, bl, 1, 1, true);
 
             self.mvq_run(e, cb, &lw.mlp_conv_kp, self.b_xq, be, self.b_delta, kp_dim, Self::BLOCK, true);
-            let pipe = e.pipe("dflash_conv_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.conv, 0, 16);
             let c = conv(self.b_norm, self.b_delta, lw.mlp_conv_base, 0, self.b_xq, 0);
             self.dispatch(cb, &pipe, &c, bl, 1, 1, true);
             self.mvq_run(e, cb, &lw.gate_up, self.b_xq, be, self.b_gu, gu_dim, Self::BLOCK, true);
             let sp = ElemSwigluPush { gu: self.b_gu, oq: self.b_actq };
-            let pipe = e.pipe("dflash_elem_swiglu_q4", 0, 32);
+            let pipe = e.pipe(self.shaders.elem_swiglu, 0, 32);
             self.dispatch(cb, &pipe, &sp, (self.n_ff / 256) as u32, bl, 1, true);
             self.mvq_run(e, cb, &lw.down, self.b_actq, blob(self.n_ff as u32), self.b_norm, ne, Self::BLOCK, true);
-            let pipe = e.pipe("dflash_conv_q4", 0, 16);
+            let pipe = e.pipe(self.shaders.conv, 0, 16);
             let c = conv(self.b_norm, self.b_delta, lw.mlp_conv_base, self.b_tmp, 0, 1);
             self.dispatch(cb, &pipe, &c, bl, 1, 1, true);
         }
 
         let npf = ElemNormPush { x: self.b_x, add: self.b_tmp, nw: self.b_output_norm, oq: self.b_hid_q, x_off: 1, ..Default::default() };
-        let pipe = e.pipe("dflash_elem_norm_q4", 0, 16);
+        let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
         self.dispatch(cb, &pipe, &npf, nd as u32, 1, 1, true);
         let sel = self.sel_proj;
         self.mvq_run(e, cb, &sel, self.b_hid_q, be, self.b_hproj, self.selector_rank as u32, nd, false);
         let head = self.head;
-        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, false);
+        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, true);
+        let tk0 = Topk16Push {
+            in_val: self.b_base_logits,
+            in_idx: 0,
+            out_val: self.b_topk_val,
+            out_idx: self.b_topk_idx,
+            n_items: self.n_vocab as u32,
+            n_blocks: self.topk_blocks,
+        };
+        let pipe = e.pipe("dflash_topk16_p0", 0, 16);
+        self.dispatch(cb, &pipe, &tk0, self.topk_blocks, nd as u32, 1, true);
+        let tk1 = Topk16Push {
+            in_val: self.b_topk_val,
+            in_idx: self.b_topk_idx,
+            out_val: self.b_top_val,
+            out_idx: self.b_top_idx,
+            n_items: self.topk_blocks * Self::TOP_K as u32,
+            n_blocks: self.topk_blocks,
+        };
+        let pipe = e.pipe("dflash_topk16_p1", 0, 16);
+        self.dispatch(cb, &pipe, &tk1, 1, nd as u32, 1, false);
         self.submit(cb);
 
         let k = self.selector_top_k;
         let rank = self.selector_rank;
-        let nv = self.n_vocab;
         // SAFETY: read_buf is host-visible and GPU has finished; regions sized in new()
         let h_proj = unsafe { std::slice::from_raw_parts(self.read_buf.host.add(self.o_hproj) as *const f32, nd * rank) };
-        let logits =
-            unsafe { std::slice::from_raw_parts(self.read_buf.host.add(self.o_base_logits) as *const f32, nd * nv) };
+        let top_val = unsafe {
+            std::slice::from_raw_parts(self.read_buf.host.add(self.o_top_val) as *const f32, nd * Self::TOP_K)
+        };
+        let top_idx = unsafe {
+            std::slice::from_raw_parts(self.read_buf.host.add(self.o_top_idx) as *const u32, nd * Self::TOP_K)
+        };
         let pred = self.st.get(CODEBOOK_PRED).data;
         let succ = self.st.get(CODEBOOK_SUCC).data;
         let row = |cb: &[u8], tok: u32, r: usize| -> f32 {
@@ -711,41 +830,27 @@ impl Q4DFlash {
         let mut prev_tok = anchor as u32;
         let mut ph = vec![0.0f32; rank];
         for slot in 0..nd {
-            let lrow = &logits[slot * nv..(slot + 1) * nv];
-            let mut top = [(f32::NEG_INFINITY, 0u32); Self::TOP_K];
-            let (mut min_v, mut min_i) = (f32::NEG_INFINITY, 0usize);
-            for (idx, &v) in lrow.iter().enumerate() {
-                if v > min_v {
-                    top[min_i] = (v, idx as u32);
-                    (min_v, min_i) = (top[0].0, 0);
-                    for (j, &(tv, _)) in top.iter().enumerate().skip(1) {
-                        if tv < min_v {
-                            (min_v, min_i) = (tv, j);
-                        }
-                    }
-                }
-            }
-            top.sort_by(|a, b| b.0.total_cmp(&a.0));
-
+            let tvals = &top_val[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
+            let tidxs = &top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
             let hp = &h_proj[slot * rank..(slot + 1) * rank];
             for (r, v) in ph.iter_mut().enumerate() {
                 *v = row(pred, prev_tok, r) * hp[r];
             }
             let mut best = 0usize;
             let mut best_s = f32::NEG_INFINITY;
-            for (c, &(_, tid)) in top.iter().enumerate().take(k) {
+            for c in 0..k {
+                let tid = tidxs[c];
                 let dot: f32 = ph.iter().enumerate().map(|(r, &v)| v * row(succ, tid, r)).sum();
-                let raw = top[c].0 + dot;
+                let raw = tvals[c] + dot;
                 let s = if self.softcap > 0.0 { self.softcap * (raw / self.softcap).tanh() } else { raw };
                 if s > best_s {
                     best_s = s;
                     best = c;
                 }
             }
-            prev_tok = top[best].1;
+            prev_tok = tidxs[best];
             out_toks.push(prev_tok as i32);
         }
-
         self.t_draft_s += now_s() - t0;
         out_toks
     }

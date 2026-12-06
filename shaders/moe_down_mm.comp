@@ -61,6 +61,33 @@ void main() {
                 [[unroll]] for (uint r = 0; r < R; ++r)
                     if (row0 + r < pc.M) { precise const float mo = acc0[r] * esc; PF32(pc.MO).v[ent * pc.M + row0 + r] = mo; }
             }
+        } else if (nt == 2u) {
+            float a0[R], a1[R];
+            [[unroll]] for (uint r = 0; r < R; ++r) { a0[r] = 0.0; a1[r] = 0.0; }
+            if (row0 < pc.M) {
+                for (uint u = lane; u < units; u += LPR) {
+                    const XU x0 = xload(0u, u), x1 = xload(1u, u);
+                    [[unroll]] for (uint r = 0; r < R; ++r) {
+                        const WU w = wload(rp[r], pc.Wg, u);
+                        a0[r] += wdot(w, x0);
+                        a1[r] += wdot(w, x1);
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                a0[r] = subgroupClusteredAdd(a0[r], LPR);
+                a1[r] = subgroupClusteredAdd(a1[r], LPR);
+            }
+            if (lane == 0u && row0 < pc.M) {
+                const uint e0 = s_ent[0], e1 = s_ent[1];
+                [[unroll]] for (uint r = 0; r < R; ++r)
+                    if (row0 + r < pc.M) {
+                        precise const float m0 = a0[r] * esc;
+                        precise const float m1 = a1[r] * esc;
+                        PF32(pc.MO).v[e0 * pc.M + row0 + r] = m0;
+                        PF32(pc.MO).v[e1 * pc.M + row0 + r] = m1;
+                    }
+            }
         } else {
             float acc[NT][R];
             [[unroll]] for (uint j = 0; j < NT; ++j) [[unroll]] for (uint r = 0; r < R; ++r) acc[j][r] = 0.0;

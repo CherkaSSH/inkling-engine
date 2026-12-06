@@ -18,7 +18,7 @@ fn collect_variants() -> Vec<Variant> {
         out.push(Variant { name, src, defines });
     };
 
-    let qtypes = ["Q4_K", "Q6_K", "Q8_0", "Q5_0", "Q2_0", "IQ1_S", "NVFP4", "BF16", "F16"];
+    let qtypes = ["Q4_K", "Q6_K", "Q8_0", "Q5_0", "Q2_0", "Q2_K", "IQ1_S", "NVFP4", "BF16", "F16"];
     for t in qtypes {
         for lpr in [4u32, 8, 16] {
             for r in [1u32, 2] {
@@ -52,9 +52,22 @@ fn collect_variants() -> Vec<Variant> {
                     "moe_down_mm.comp",
                     vec![
                         format!("-DTYPE_{t}"),
-                        "-DNT=8".into(),
+                        "-DNT=4".into(),
                         format!("-DLPR={lpr}"),
                         format!("-DR={r}"),
+                    ],
+                );
+            }
+            for nt in [4u32, 5] {
+                add(
+                    format!("mvq_{t}_n{nt}_e0_l{lpr}_r1"),
+                    "mvq.comp",
+                    vec![
+                        format!("-DTYPE_{t}"),
+                        format!("-DNT={nt}"),
+                        "-DEPI=0".into(),
+                        format!("-DLPR={lpr}"),
+                        "-DR=1".into(),
                     ],
                 );
             }
@@ -87,7 +100,12 @@ fn collect_variants() -> Vec<Variant> {
             add(
                 format!("moe_gu_mm_{t}_l{lpr}"),
                 "moe_gu_mm.comp",
-                vec![format!("-DTYPE_{t}"), "-DNT=4".into(), format!("-DLPR={lpr}")],
+                vec![format!("-DTYPE_{t}"), "-DNT=2".into(), format!("-DLPR={lpr}")],
+            );
+            add(
+                format!("moe_gu_mm_silu_{t}_l{lpr}"),
+                "moe_gu_mm.comp",
+                vec![format!("-DTYPE_{t}"), "-DNT=2".into(), format!("-DLPR={lpr}"), "-DACT_SILU".into()],
             );
         }
         add(format!("mm_dense_{t}"), "mm_xmx.comp", vec![format!("-DTYPE_{t}")]);
@@ -142,6 +160,7 @@ fn collect_variants() -> Vec<Variant> {
     add("router_mm".into(), "router_mm.comp", vec!["-DTYPE_F32".into(), "-DNT=8".into(), "-DLPR=16".into(), "-DR=2".into()]);
     add("topk".into(), "topk.comp", vec![]);
     add("moe_route".into(), "moe_route.comp", vec![]);
+    add("moe_route_guard".into(), "moe_route.comp", vec!["-DWITH_GUARD".into()]);
     add("moe_combine".into(), "moe_combine.comp", vec![]);
     add("stream".into(), "stream.comp", vec![]);
     add("mix".into(), "mix.comp", vec![]);
@@ -207,6 +226,22 @@ fn collect_variants() -> Vec<Variant> {
     add("dflash_conv_q4".into(), "dflash_conv.comp", vec!["-DN_EMBD=2560u".into()]);
     add("dflash_elem_norm_q4".into(), "dspark_elem.comp", vec!["-DOP=0".into(), "-DN_EMBD=2560u".into()]);
     add("dflash_elem_swiglu_q4".into(), "dspark_elem.comp", vec!["-DOP=1".into(), "-DN_FF=7680u".into()]);
+    // Qwen4-35B-A3B DFlash2 variants (N_EMBD=2048, N_HEAD=16, N_HEAD_KV=2, N_FF=6144, N_TAPS=5, causal)
+    add("dflash_concat_q8_q4_2048".into(), "dflash_concat_q8.comp", vec!["-DN_EMBD=2048u".into(), "-DN_TAPS=5u".into()]);
+    add("dflash_conv_q4_2048".into(), "dflash_conv.comp", vec!["-DN_EMBD=2048u".into()]);
+    add("dflash_elem_norm_q4_2048".into(), "dspark_elem.comp", vec!["-DOP=0".into(), "-DN_EMBD=2048u".into()]);
+    add("dflash_elem_swiglu_q4_6144".into(), "dspark_elem.comp", vec!["-DOP=1".into(), "-DN_FF=6144u".into()]);
+    add("dflash_kv_store_kv2".into(), "dspark_kv_store.comp", vec!["-DN_HEAD_KV=2u".into()]);
+    add("dflash_qk_rope_h16_kv2".into(), "dspark_qk_rope.comp", vec!["-DN_HEAD=16u".into(), "-DN_HEAD_KV=2u".into()]);
+    add("dflash_attn_h16_kv2".into(), "dspark_attn.comp", vec!["-DN_HEAD=16u".into(), "-DN_HEAD_KV=2u".into()]);
+    add(
+        "dflash_attn_h16_kv2_causal".into(),
+        "dspark_attn.comp",
+        vec!["-DN_HEAD=16u".into(), "-DN_HEAD_KV=2u".into(), "-DBLOCK_CAUSAL".into()],
+    );
+    add("dflash_attn_combine_h16".into(), "dspark_attn_combine.comp", vec!["-DN_HEAD=16u".into()]);
+    add("dflash_topk16_p0".into(), "dflash_topk16.comp", vec!["-DPHASE=0".into()]);
+    add("dflash_topk16_p1".into(), "dflash_topk16.comp", vec!["-DPHASE=1".into()]);
     // 2DSD tree runner and loop-context DSpark drafter shaders
     add("tree_gather_f32".into(), "tree_ops.comp", vec!["-DOP=0".into()]);
     add("tree_scatter_f32".into(), "tree_ops.comp", vec!["-DOP=1".into()]);

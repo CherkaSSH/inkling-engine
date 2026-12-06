@@ -1,0 +1,123 @@
+#version 460
+// Two-stage GPU top-16 selection per draft row [nd][n_vocab] -> [nd][16] sorted descending (val, idx).
+//   PHASE == 0: grid (n_blocks, nd, 1), local_size = 256, subgroup = 16; n_blocks = ceil(n_vocab / 4096).
+//               Each thread loads <=16 floats in one coalesced pass; 16 workgroup argmax rounds -> [nd][n_blocks][16].
+//   PHASE == 1: grid (1, nd, 1), local_size = 256, subgroup = 16; reduces n_blocks * 16 <= 2048 -> [nd][16].
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t IN_VAL;
+    uint64_t IN_IDX;   // unused in PHASE 0
+    uint64_t OUT_VAL;
+    uint64_t OUT_IDX;
+    uint n_items;      // n_vocab in PHASE 0; n_blocks * 16 in PHASE 1
+    uint n_blocks;     // ceil(n_vocab / 4096)
+} pc;
+
+shared float s_bv[32];
+shared uint s_bi[32];
+
+void wg_argmax(float v, uint i, out float best_v, out uint best_i) {
+    const float m = subgroupMax(v);
+    const uint mi = subgroupMin(v == m ? i : 0xffffffffu);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_bv[gl_SubgroupID] = m;
+        s_bi[gl_SubgroupID] = mi;
+    }
+    barrier();
+    float bm = s_bv[0];
+    uint bi = s_bi[0];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+        if (s_bv[s] > bm || (s_bv[s] == bm && s_bi[s] < bi)) {
+            bm = s_bv[s];
+            bi = s_bi[s];
+        }
+    }
+    barrier();
+    best_v = bm;
+    best_i = bi;
+}
+
+#if PHASE == 0
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint blk = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint base = blk * 4096u;
+    const uint row_off = row * pc.n_items;
+
+    float vals[16];
+    uint idxs[16];
+    [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+        const uint col = base + j * 256u + tid;
+        idxs[j] = col;
+        vals[j] = (col < pc.n_items) ? PF32(pc.IN_VAL).v[row_off + col] : -3.402823466e+38;
+    }
+
+    const uint out_off = (row * pc.n_blocks + blk) * 16u;
+    for (uint r = 0u; r < 16u; ++r) {
+        float lv = -3.402823466e+38;
+        uint li = 0xffffffffu;
+        uint lj = 0u;
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            if (vals[j] > lv || (vals[j] == lv && idxs[j] < li)) {
+                lv = vals[j];
+                li = idxs[j];
+                lj = j;
+            }
+        }
+        float bv;
+        uint bi;
+        wg_argmax(lv, li, bv, bi);
+        if (li == bi) vals[lj] = -3.402823466e+38;
+        if (tid == 0u) {
+            PF32(pc.OUT_VAL).v[out_off + r] = bv;
+            PU32(pc.OUT_IDX).v[out_off + r] = bi;
+        }
+    }
+}
+
+#elif PHASE == 1
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint in_off = row * pc.n_items;
+
+    float vals[8];
+    uint idxs[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint k = j * 256u + tid;
+        if (k < pc.n_items) {
+            vals[j] = PF32(pc.IN_VAL).v[in_off + k];
+            idxs[j] = PU32(pc.IN_IDX).v[in_off + k];
+        } else {
+            vals[j] = -3.402823466e+38;
+            idxs[j] = 0xffffffffu;
+        }
+    }
+
+    const uint out_off = row * 16u;
+    for (uint r = 0u; r < 16u; ++r) {
+        float lv = -3.402823466e+38;
+        uint li = 0xffffffffu;
+        uint lj = 0u;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            if (vals[j] > lv || (vals[j] == lv && idxs[j] < li)) {
+                lv = vals[j];
+                li = idxs[j];
+                lj = j;
+            }
+        }
+        float bv;
+        uint bi;
+        wg_argmax(lv, li, bv, bi);
+        if (li == bi) vals[lj] = -3.402823466e+38;
+        if (tid == 0u) {
+            PF32(pc.OUT_VAL).v[out_off + r] = bv;
+            PU32(pc.OUT_IDX).v[out_off + r] = bi;
+        }
+    }
+}
+#endif

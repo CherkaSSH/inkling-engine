@@ -37,6 +37,10 @@ struct rowp { uint64_t q, s, h; };
 #define BQ 16u
 #define BS 2u
 #define BH 0u
+#elif defined(TYPE_Q2_K)
+#define BQ 84u     // native 84 B block_q2_K: scales[16], qs[64], d f16, dmin f16 (256 elements)
+#define BS 0u
+#define BH 0u
 #elif defined(TYPE_IQ1_S)
 #define BQ 64u
 #define BS 2u

@@ -6,7 +6,10 @@
 #ifndef N_HEAD
 #define N_HEAD 24u
 #endif
-#define QKV_DIM (N_HEAD * 128u + 2048u)
+#ifndef N_HEAD_KV
+#define N_HEAD_KV 8u
+#endif
+#define QKV_DIM ((N_HEAD + 2u * N_HEAD_KV) * 128u)
 
 layout(local_size_x = 128) in;
 

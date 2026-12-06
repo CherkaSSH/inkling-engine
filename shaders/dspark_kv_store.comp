@@ -2,14 +2,19 @@
 // DSpark context KV store: per-head RMSNorm + NeoX RoPE on K_ctx, write K_ctx & V_ctx as f16 into draft KV cache.
 // grid: (ntok, 8) — x = token, y = kv head (0..7).
 #include "common.glsl"
+#ifndef N_HEAD_KV
+#define N_HEAD_KV 8u
+#endif
+#define KV_HALF (N_HEAD_KV * 128u)
+#define KV_DIM (2u * KV_HALF)
 
 layout(local_size_x = 128) in;
 
 layout(push_constant) uniform PC {
-    uint64_t KV;       // [ntok][2048] f32 (K at 0..1023, V at 1024..2047)
+    uint64_t KV;       // [ntok][KV_DIM] f32 (K at 0..KV_HALF-1, V at KV_HALF..KV_DIM-1)
     uint64_t KNORM;    // [128] f32
-    uint64_t KC;       // [cells][8][128] f16
-    uint64_t VC;       // [cells][8][128] f16
+    uint64_t KC;       // [cells][N_HEAD_KV][128] f16
+    uint64_t VC;       // [cells][N_HEAD_KV][128] f16
     uint pos0;
     uint cells;
     float rope_theta;
@@ -27,8 +32,8 @@ void main() {
     const uint pos = pc.pos0 + t;
     const uint cell = pos % pc.cells;
 
-    const float kv = PF32(pc.KV).v[t * 2048u + h * 128u + i];
-    const float vv = PF32(pc.KV).v[t * 2048u + 1024u + h * 128u + i];
+    const float kv = PF32(pc.KV).v[t * KV_DIM + h * 128u + i];
+    const float vv = PF32(pc.KV).v[t * KV_DIM + KV_HALF + h * 128u + i];
 
     const float ss = subgroupAdd(kv * kv);
     if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
@@ -52,7 +57,7 @@ void main() {
     const float x2 = sk[half_i + 64u];
     const float k_rot = (i < 64u) ? (x1 * c - x2 * s) : (x2 * c + x1 * s);
 
-    const uint dst = (cell * 8u + h) * 128u + i;
+    const uint dst = (cell * N_HEAD_KV + h) * 128u + i;
     PF16(pc.KC).v[dst] = float16_t(k_rot);
     PF16(pc.VC).v[dst] = float16_t(vv);
 }

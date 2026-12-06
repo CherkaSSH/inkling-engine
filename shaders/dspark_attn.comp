@@ -8,10 +8,13 @@
 #ifndef N_HEAD
 #define N_HEAD 24u
 #endif
-#define GQA (N_HEAD / 8u)
+#ifndef N_HEAD_KV
+#define N_HEAD_KV 8u
+#endif
+#define GQA (N_HEAD / N_HEAD_KV)
 #define Q_DIM (N_HEAD * 128u)
-#define QKV_DIM (Q_DIM + 2048u)
-
+#define KV_HALF (N_HEAD_KV * 128u)
+#define QKV_DIM (Q_DIM + 2u * KV_HALF)
 layout(local_size_x = 8 * GQA * 16) in;
 
 layout(push_constant) uniform PC {
@@ -71,7 +74,7 @@ void main() {
             const uint j = tid >> 4;
             const uint c8 = tid & 15u;
             const uint cell = (base + j) % pc.cells;
-            const uint64_t row_off = uint64_t((cell * 8u + g) * 128u + c8 * 8u) * 2ul;
+            const uint64_t row_off = uint64_t((cell * N_HEAD_KV + g) * 128u + c8 * 8u) * 2ul;
             const uvec4 kv = PU32x4(pc.KC + row_off).v[0];
             const uvec4 vv = PU32x4(pc.VC + row_off).v[0];
             const vec2 k0 = unpackHalf2x16(kv.x), k1 = unpackHalf2x16(kv.y), k2 = unpackHalf2x16(kv.z), k3 = unpackHalf2x16(kv.w);
@@ -104,7 +107,7 @@ void main() {
             const uint j = tid >> 4;     // 0..7 (block token)
             const uint c8 = tid & 15u;   // 0..15 (8-float chunk)
             const uint koff = j * QKV_DIM + Q_DIM + g * 128u + c8 * 8u;
-            const uint voff = j * QKV_DIM + (Q_DIM + 1024u) + g * 128u + c8 * 8u;
+            const uint voff = j * QKV_DIM + (Q_DIM + KV_HALF) + g * 128u + c8 * 8u;
             const vec4 k0 = PF32x4(pc.QKV).v[koff >> 2];
             const vec4 k1 = PF32x4(pc.QKV).v[(koff >> 2) + 1u];
             const vec4 v0 = PF32x4(pc.QKV).v[voff >> 2];
@@ -117,7 +120,12 @@ void main() {
         }
         barrier();
 
-        for (uint bj = 0u; bj < 8u; ++bj) {
+#ifdef BLOCK_CAUSAL
+        const uint bj_end = q + 1u;
+#else
+        const uint bj_end = 8u;
+#endif
+        for (uint bj = 0u; bj < bj_end; ++bj) {
             float dot_p = 0.0;
             [[unroll]] for (uint d = 0u; d < 8u; ++d) dot_p += qr[d] * s_k[bj][d0 + d];
             const float sc = subgroupAdd(dot_p) * pc.scale;

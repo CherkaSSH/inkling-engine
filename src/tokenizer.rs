@@ -49,6 +49,7 @@ impl Tokenizer {
 
         let (pre, ignore_merges) = match f.get_str("tokenizer.ggml.pre") {
             "qwen35" => (PreTokenizer::Qwen35, false),
+            "qwen4" => (PreTokenizer::Qwen35, true),
             _ => (PreTokenizer::Gpt4o, true),
         };
         Self {

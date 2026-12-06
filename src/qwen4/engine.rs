@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::die;
-use crate::engine::{DnXmxPush, DownPush, GuPush, GuXmxPush, MV_WG, RoutePush, ToF16Push, XmxPush, lpr_for, mvq_name, tname};
+use crate::engine::{DMmPush, DnXmxPush, DownPush, GuMmPush, GuPush, GuXmxPush, MV_WG, RoutePush, ToF16Push, XmxPush, lpr_for, mvq_name, tname, unit_of};
 use crate::model::GpuMat;
 use crate::qwen4::experts::ExpertCache;
 use crate::qwen4::model::{HcMix, Q4Model, Stacked};
@@ -73,6 +73,33 @@ struct OpPush {
 #[derive(Clone, Copy, Default)]
 struct Q4GuPush {
     base: GuPush,
+    guard: u64,
+}
+
+/// moe_route.comp (WITH_GUARD) push constants: RoutePush + guard
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Q4RoutePush {
+    base: RoutePush,
+    guard: u64,
+}
+
+/// gdn_recur.comp push constants (normal / verify read-only / commit replay)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RecPush {
+    qkv: u64,
+    ba: u64,
+    state: u64,
+    out: u64,
+    dt: u64,
+    a: u64,
+    ntok: u32,
+    hk: u32,
+    hv: u32,
+    stride: u32,
+    mode: u32,
+    pad0: u32,
     guard: u64,
 }
 
@@ -234,7 +261,7 @@ impl Layout {
         let tiles = take(&mut moe_off, (t * hp.n_used / 64 + hp.n_expert) * 4);
         let ind = take(&mut moe_off, 6 * 4);
         let act16 = take(&mut moe_off, if t > XMX_MIN { t * hp.n_used * hp.n_ff_exp * 2 } else { 0 });
-        let mo = take(&mut moe_off, if t > XMX_MIN { t * hp.n_used * e * 4 } else { 0 });
+        let mo = take(&mut moe_off, t * hp.n_used * e * 4);
 
         let mut qsa_off = scratch0;
         let qfull = take(&mut qsa_off, t * hp.n_head * 2 * hp.head_dim * 4);
@@ -272,7 +299,9 @@ impl Layout {
 }
 
 /// Per-layer recurrent state (GDN conv history + delta-rule state), in one device buffer.
+#[derive(Clone, Copy)]
 struct GdnState {
+    idx: usize,
     conv: u64,
     ssm: u64,
 }
@@ -304,6 +333,8 @@ pub struct Q4Engine {
     vk: Arc<VkContext>,
     /// owns the recurrent state that `gdn_state` addresses
     _state: VkBuffer,
+    /// byte size of the contiguous conv-history prefix of `_state` (GDN convs + PLE conv)
+    conv_state_size: usize,
     gdn_state: Vec<Option<GdnState>>,
     /// PLE conv history, f32 [hc * n_embd][(kernel - 1) * ngram], oldest first
     ple_state: u64,
@@ -328,10 +359,13 @@ pub struct Q4Engine {
     /// streamed routed experts (None: resident)
     experts: Option<ExpertCache>,
     prof: Option<Prof>,
-    /// verification snapshots of the recurrent state (one state-buffer copy per verified token but the last)
+    /// verification snapshots of the conv-history prefix (`conv_state_size` per verified token but the last)
     snap: Option<VkBuffer>,
+    /// per-GDN-layer verify inputs `[qkv | ba]` for exact SSM replay on `commit(k)` (avoids 7x SSM state snapshots)
+    gdn_replay: Option<VkBuffer>,
+    gdn_replay_qkv_stride: usize,
+    gdn_replay_layer_stride: usize,
     nsnap: usize,
-    /// PLE token history and tokens of the last `verify`, for `commit`
     verify_hist: Vec<i32>,
     verify_toks: Vec<i32>,
     /// active miss-guard GPU address during optimistic multi-layer decode (0 = disabled)
@@ -366,11 +400,19 @@ pub struct Q4Engine {
 const GPU_TARGET: usize = 22 << 30;
 const MIN_FREE: usize = 2 << 30;
 
-/// /proc/meminfo MemAvailable in bytes
+/// /proc/meminfo MemAvailable + GPUReclaim (Xe KMD reclaimable TTM pool) in bytes
 pub fn mem_available() -> Option<usize> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib: usize = s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
+    let mut avail: Option<usize> = None;
+    let mut gpu_reclaim: usize = 0;
+    for line in s.lines() {
+        if line.starts_with("MemAvailable:") {
+            avail = line.split_whitespace().nth(1)?.parse().ok();
+        } else if line.starts_with("GPUReclaim:") {
+            gpu_reclaim = line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    Some((avail? + gpu_reclaim) << 10)
 }
 
 /// /proc/self/status VmRSS in bytes
@@ -422,18 +464,26 @@ impl Q4Engine {
             die!("qwen4exp: PLE conv kernel/history too long for q4x_ple_conv");
         }
         let ple_b = (hp.hc * hp.n_embd * ple_hist * 4).next_multiple_of(256);
-        let state = vk.alloc((n_gdn * (conv_b + ssm_b) + ple_b).max(256), "qwen4 state", true);
-        let ple_state = state.addr + (n_gdn * (conv_b + ssm_b)) as u64;
-        let mut off = 0u64;
+        let conv_state_size = n_gdn * conv_b + ple_b;
+        let state = vk.alloc((conv_state_size + n_gdn * ssm_b).max(256), "qwen4 state", true);
+        let ple_state = state.addr + (n_gdn * conv_b) as u64;
+        let mut gdn_idx = 0usize;
         let gdn_state = (0..hp.n_layer)
             .map(|il| {
                 hp.is_recurrent[il].then(|| {
-                    let s = GdnState { conv: state.addr + off, ssm: state.addr + off + conv_b as u64 };
-                    off += (conv_b + ssm_b) as u64;
-                    s
+                    let idx = gdn_idx;
+                    gdn_idx += 1;
+                    GdnState {
+                        idx,
+                        conv: state.addr + (idx * conv_b) as u64,
+                        ssm: state.addr + (conv_state_size + idx * ssm_b) as u64,
+                    }
                 })
             })
             .collect();
+        let gdn_replay_qkv_stride = (MAX_VERIFY * hp.conv_dim() * 4).next_multiple_of(256);
+        let gdn_replay_ba_stride = (MAX_VERIFY * 2 * hp.ssm_v_heads * 4).next_multiple_of(256);
+        let gdn_replay_layer_stride = gdn_replay_qkv_stride + gdn_replay_ba_stride;
         // SAFETY: fresh host-visible buffer; recurrent state starts at zero
         unsafe { std::ptr::write_bytes(state.host, 0, state.size) };
         let cb = vk.begin(true);
@@ -462,6 +512,7 @@ impl Q4Engine {
         Self {
             vk,
             _state: state,
+            conv_state_size,
             gdn_state,
             ple_state,
             history: Vec::new(),
@@ -482,6 +533,9 @@ impl Q4Engine {
             experts,
             prof: None,
             snap: None,
+            gdn_replay: None,
+            gdn_replay_qkv_stride,
+            gdn_replay_layer_stride,
             nsnap: 0,
             verify_hist: Vec::new(),
             verify_toks: Vec::new(),
@@ -604,6 +658,18 @@ impl Q4Engine {
         }
     }
 
+    pub fn is_streaming(&self) -> bool {
+        self.experts.is_some()
+    }
+
+    fn dispatch_nobar<T: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &T, g: [u32; 3]) {
+        let pipe = self.pipe(name, wg, sg);
+        let mut buf = [0u8; 192];
+        let src = as_bytes(p);
+        buf[..src.len()].copy_from_slice(src);
+        self.vk.dispatch_bytes(self.cb, &pipe, &buf, g[0], g[1], g[2]);
+    }
+
     /// start profiling (GPU timestamps after every dispatch); `profile_report` prints the totals per kernel
     pub fn enable_profile(&mut self) {
         self.sync();
@@ -641,7 +707,7 @@ impl Q4Engine {
     /// outside verification. Snapshot t is a full copy of the state buffer after token t.
     fn snap_of(&self, state: u64) -> (u64, u32, u32) {
         match self.snap.as_ref() {
-            Some(b) if self.nsnap > 0 => (b.addr + (state - self._state.addr), self._state.size as u32, self.nsnap as u32),
+            Some(b) if self.nsnap > 0 => (b.addr + (state - self._state.addr), self.conv_state_size as u32, self.nsnap as u32),
             _ => (0, 0, 0),
         }
     }
@@ -767,14 +833,22 @@ impl Q4Engine {
         p.b1 = p.m;
         p.b2 = p.m;
         let r = if ntok == 1 { 2 } else { 1 };
-        let lpr = lpr_for(w.ty, w.k);
-        let rows = MV_WG / lpr * r;
-        let name = mvq_name(w.ty, if ntok == 1 { 1 } else { 8 }, 0, lpr, r);
+        let mut lpr = lpr_for(w.ty, w.k);
+        let mut wg = MV_WG;
+        if p.m <= 512 && (w.k / unit_of(w.ty)).is_multiple_of(16) {
+            lpr = 16;
+            while wg > lpr && p.m.div_ceil((wg / lpr) * r) < 64 {
+                wg /= 2;
+            }
+        }
+        let rows = (wg / lpr) * r;
+        let nt = if ntok == 1 { 1 } else if ntok <= 4 { 4 } else if ntok <= 5 { 5 } else { 8 };
+        let name = mvq_name(w.ty, nt, 0, lpr, r);
         if let Some(pr) = self.prof.as_mut() {
             pr.tag = Some(format!("{name} K{} M{}", w.k, w.m));
         }
         let g = p.m.div_ceil(rows);
-        self.dispatch(&name, MV_WG, 16, &p, [g, 1, 1]);
+        self.dispatch(&name, wg, 16, &p, [g, 1, 1]);
     }
 
     /// [a | b] rows of a `Stacked` weight into Y[t][0..a.m + b.m]
@@ -883,50 +957,39 @@ impl Q4Engine {
         let g = m.layers[il].gdn.unwrap();
         let (e, c, vd, sd) = (hp.n_embd, hp.conv_dim(), hp.v_dim(), hp.ssm_state);
         let (hk, hv) = (hp.ssm_k_heads, hp.ssm_v_heads);
-        let st = self.gdn_state[il].as_ref().map(|s| (s.conv, s.ssm)).unwrap();
-        let (mixq, qkvz, conv, ba, gout, goutq, out) = (
+        let st = self.gdn_state[il].unwrap();
+        let (mixq, qkvz, gout, goutq, out) = (
             self.at(self.lay.mixq),
             self.at(self.lay.qkvz),
-            self.at(self.lay.conv),
-            self.at(self.lay.ba),
             self.at(self.lay.gout),
             self.at(self.lay.goutq),
             self.at(self.lay.out),
         );
+        let (conv, ba, rec_mode) = if self.nsnap > 0 {
+            let base = self.gdn_replay.as_ref().unwrap().addr + (st.idx * self.gdn_replay_layer_stride) as u64;
+            (base, base + self.gdn_replay_qkv_stride as u64, 1u32)
+        } else {
+            (self.at(self.lay.conv), self.at(self.lay.ba), 0u32)
+        };
         let z = qkvz + (c * 4) as u64;
         let n = self.ntok as u32;
         let cv = c + vd;
         self.mv_stacked(&g.qkvz, mixq, e, qkvz, cv);
         self.mv_stacked(&g.ba, mixq, e, ba, 2 * hv);
-        self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
-        self.op_state("gdn_conv", [qkvz, g.conv, conv, st.0], [c as u32, hp.ssm_conv as u32, n, cv as u32], [c.div_ceil(256) as u32, 1, 1]);
+        if self.nsnap == 0 {
+            self.dump(&format!("q4_beta_alpha-{il}"), self.lay.ba, 2 * hv);
+        }
+        self.op_state("gdn_conv", [qkvz, g.conv, conv, st.conv], [c as u32, hp.ssm_conv as u32, n, cv as u32], [c.div_ceil(256) as u32, 1, 1]);
         // L2-normalize the q and k heads in place: x / sqrt(sum x^2 + eps) == rms_norm(x, eps / S) / sqrt(S)
         let n4 = [sd as u32, c as u32, c as u32, 1];
         self.op("rms", [conv, 0, conv, 0], n4, [hp.eps / sd as f32, 1.0 / (sd as f32).sqrt()], [(2 * hk) as u32, n, 1]);
-        self.dump(&format!("q_conv_predelta-{il}"), self.lay.conv, c);
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RecPush {
-            qkv: u64,
-            ba: u64,
-            state: u64,
-            out: u64,
-            dt: u64,
-            a: u64,
-            ntok: u32,
-            hk: u32,
-            hv: u32,
-            stride: u32,
-            snap: u64,
-            snap_stride: u32,
-            nsnap: u32,
-            guard: u64,
+        if self.nsnap == 0 {
+            self.dump(&format!("q_conv_predelta-{il}"), self.lay.conv, c);
         }
-        let (snap, snap_stride, nsnap) = self.snap_of(st.1);
         let rp = RecPush {
             qkv: conv,
             ba,
-            state: st.1,
+            state: st.ssm,
             out: gout,
             dt: g.dt_bias,
             a: g.a,
@@ -934,9 +997,8 @@ impl Q4Engine {
             hk: hk as u32,
             hv: hv as u32,
             stride: c as u32,
-            snap,
-            snap_stride,
-            nsnap,
+            mode: rec_mode,
+            pad0: 0,
             guard: self.guard,
         };
         let cols = 512 / (sd / 8);
@@ -967,12 +1029,12 @@ impl Q4Engine {
         let spec = streamed && nt <= MAX_VERIFY && 2 * nt <= self.max_t && il + 1 < m.expert_src.len();
         if spec {
             let next = m.layers[il + 1].router;
-            self.op("mv_f32", [l.router, mix, rlog, next], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 2]);
+            self.op("mv_f32", [l.router, mix, rlog, next], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 2]);
             self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
             self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, 2 * n, 0], [hp.expert_weights_scale, 0.0], [2 * n, 1, 1]);
             self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
         } else {
-            self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 1]);
+            self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
             self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
             self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
             self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
@@ -1247,7 +1309,7 @@ impl Q4Engine {
             let c = self.experts.as_ref().unwrap();
             (c.table_gu(il), c.table_dn(il))
         };
-        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(16) as u32, n, 1]);
+        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
         self.op("route", [rlog, ids, wts, slot_gu], [ne as u32, nu as u32, n, il as u32], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         self.moe_dp4a(m, il, slot_gu, slot_dn, ids);
         self.shared_expert(m, il);
@@ -1318,7 +1380,7 @@ impl Q4Engine {
             astride: ff as u32,
             ..Default::default()
         };
-        self.dispatch_indirect(&format!("moe_gu_xmx_silu_{}", tname(wg.ty)), &gp, self.lay.ind as u64);
+        self.dispatch_indirect(&format!("moe_gu_xmx_silu_{}", tname(wg.ty)), 256, 8, &gp, self.lay.ind as u64, true);
         let dp = DnXmxPush {
             wq: wd.q,
             ws: wd.s,
@@ -1339,14 +1401,16 @@ impl Q4Engine {
             astride: wd.k,
             ..Default::default()
         };
-        self.dispatch_indirect(&format!("moe_down_xmx_{}", tname(wd.ty)), &dp, self.lay.ind as u64 + 12);
+        self.dispatch_indirect(&format!("moe_down_xmx_{}", tname(wd.ty)), 256, 8, &dp, self.lay.ind as u64 + 12, false);
         self.op("moe_sum", [mo, wts, moe, 0], [e as u32, nu as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
     }
 
     /// indirect dispatch whose group counts an earlier dispatch wrote into the activation buffer at `off`
-    fn dispatch_indirect<T: Copy>(&mut self, name: &str, p: &T, off: u64) {
-        let pipe = self.pipe(name, 256, 8);
-        self.vk.barrier_full(self.cb);
+    fn dispatch_indirect<T: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &T, off: u64, ind_bar: bool) {
+        let pipe = self.pipe(name, wg, sg);
+        if ind_bar {
+            self.vk.barrier_full(self.cb);
+        }
         self.vk.dispatch_indirect(self.cb, &pipe, p, self.act.buf, off);
         self.vk.barrier(self.cb);
         if let Some(pr) = self.prof.as_mut()
@@ -1361,11 +1425,93 @@ impl Q4Engine {
     fn moe_dp4a(&mut self, m: &Q4Model, il: usize, slot_gu: u64, slot_dn: u64, ids: u64) {
         let hp = &m.hp;
         let l = m.layers[il];
-        let (e, nu, ff) = (hp.n_embd, hp.n_used, hp.n_ff_exp);
+        let (e, ne, nu, ff) = (hp.n_embd, hp.n_expert, hp.n_used, hp.n_ff_exp);
         let (wg, wd) = (l.exp_gu, l.exp_down);
         let n = self.ntok as u32;
         let (mixq, wts, eact, moe) =
             (self.at(self.lay.mixq), self.at(self.lay.wts), self.at(self.lay.eact), self.at(self.lay.moe));
+        let lpr_g = lpr_for(wg.ty, wg.k);
+        let lpr_d = lpr_for(wd.ty, wd.k);
+        let dn_lpr = if (wd.k / unit_of(wd.ty)).is_multiple_of(8) && wd.k / unit_of(wd.ty) >= 16 {
+            8
+        } else {
+            lpr_d
+        };
+        if self.ntok >= 2 && self.ntok <= XMX_MIN {
+            // Expert-grouped DP4A: reads each unique expert weight once across all tokens routed to it.
+            let (cnt, off, list, tiles, ind, mo) = (
+                self.at(self.lay.cnt),
+                self.at(self.lay.eoff),
+                self.at(self.lay.list),
+                self.at(self.lay.tiles),
+                self.at(self.lay.ind),
+                self.at(self.lay.mo),
+            );
+            let dn_wg = if dn_lpr <= 8 { 256u32 } else { 128u32 };
+            let dn_rpw = dn_wg / dn_lpr;
+            let rp = Q4RoutePush {
+                base: RoutePush {
+                    ids,
+                    cnt,
+                    off,
+                    list,
+                    tiles,
+                    ind,
+                    n_entries: n * nu as u32,
+                    n_expert: ne as u32,
+                    n_gu_blk: (ff / 32) as u32,
+                    n_dn_blk: wd.m.div_ceil(dn_rpw),
+                },
+                guard: self.guard,
+            };
+            self.dispatch("moe_route_guard", 256, 32, &rp, [1, 1, 1]);
+            let gp = GuMmPush {
+                wq: wg.q,
+                ws: wg.s,
+                wh: wg.h,
+                x: mixq,
+                act: eact,
+                cnt,
+                off,
+                list,
+                tiles,
+                es_q: wg.es_q,
+                es_s: wg.es_s,
+                es_h: wg.es_h,
+                slot: slot_gu,
+                k: wg.k,
+                n_ff: ff as u32,
+                blk_row: wg.blk_row,
+                n_used: nu as u32,
+                xstride: blob(e) as u32,
+                astride: blob(ff) as u32,
+                ..Default::default()
+            };
+            self.dispatch_indirect(&format!("moe_gu_mm_silu_{}_l{lpr_g}", tname(wg.ty)), 32 * lpr_g, 16, &gp, self.lay.ind as u64, true);
+            let dp = DMmPush {
+                wq: wd.q,
+                ws: wd.s,
+                wh: wd.h,
+                act: eact,
+                mo,
+                cnt,
+                off,
+                list,
+                tiles,
+                es_q: wd.es_q,
+                es_s: wd.es_s,
+                es_h: wd.es_h,
+                slot: slot_dn,
+                k: wd.k,
+                m: wd.m,
+                blk_row: wd.blk_row,
+                astride: blob(wd.k as usize) as u32,
+                ..Default::default()
+            };
+            self.dispatch_indirect(&format!("moe_down_mm_{}_l{dn_lpr}_r1", tname(wd.ty)), dn_wg, 16, &dp, self.lay.ind as u64 + 12, false);
+            self.op("moe_sum", [mo, wts, moe, 0], [e as u32, nu as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, n, 1]);
+            return;
+        }
         let gp = Q4GuPush {
             base: GuPush {
                 wq: wg.q,
@@ -1388,10 +1534,8 @@ impl Q4Engine {
             },
             guard: self.guard,
         };
-        let lpr_g = lpr_for(wg.ty, wg.k);
         self.dispatch(&format!("moe_gu_silu_{}_l{lpr_g}", tname(wg.ty)), 16 * lpr_g, 16, &gp, [(ff / 32) as u32, nu as u32, n]);
-        let lpr_d = lpr_for(wd.ty, wd.k);
-        let rpw = 16 / lpr_d;
+        let rpw = 16 / dn_lpr;
         let nt = if n == 1 { 1 } else { 8 };
         let mut t0 = 0usize;
         while t0 < self.ntok {
@@ -1417,7 +1561,7 @@ impl Q4Engine {
                 astride: blob(ff) as u32,
                 ..Default::default()
             };
-            let name = format!("moe_down_plain_{}_n{nt}_l{lpr_d}_r1", tname(wd.ty));
+            let name = format!("moe_down_plain_{}_n{nt}_l{dn_lpr}_r1", tname(wd.ty));
             self.dispatch(&name, 16 * nu as u32, 16, &dp, [wd.m.div_ceil(rpw), 1, 1]);
             t0 += c;
         }
@@ -1448,7 +1592,7 @@ impl Q4Engine {
         }
         self.mv(&l.sh_down, sactq, sf, sh, e);
         self.dump(&format!("ffn_shexp-{il}"), self.lay.sh, e);
-        self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, n], [0.0; 2], [1, n, 1]);
+        self.op("mv_f32", [l.sh_gate, mix, sg, 0], [e as u32, 1, e as u32, n], [0.0; 2], [1, n.div_ceil(8), 1]);
     }
 
     /// combine routed `moe` with already-computed `sh` and `sg` -> `out`
@@ -1858,9 +2002,17 @@ impl Q4Engine {
         if n == 0 || n > MAX_VERIFY || n > self.max_t || pos0 == 0 {
             die!("qwen4exp: verify needs 1..={} tokens after the prompt", MAX_VERIFY.min(self.max_t));
         }
-        if n > 1 && self.snap.as_ref().is_none_or(|b| b.size < (n - 1) * self._state.size) {
-            self.snap = None;
-            self.snap = Some(self.vk.alloc((n - 1) * self._state.size, "qwen4 verify snapshots", false));
+        if n > 1 {
+            let need_snap = (n - 1) * self.conv_state_size;
+            if need_snap > 0 && self.snap.as_ref().is_none_or(|b| b.size < need_snap) {
+                self.snap = None;
+                self.snap = Some(self.vk.alloc(need_snap, "qwen4 verify conv snapshots", false));
+            }
+            let n_gdn = self.gdn_state.iter().filter(|s| s.is_some()).count();
+            let need_rep = n_gdn * self.gdn_replay_layer_stride;
+            if need_rep > 0 && self.gdn_replay.is_none() {
+                self.gdn_replay = Some(self.vk.alloc(need_rep, "qwen4 verify gdn replay", false));
+            }
         }
         self.verify_hist = self.history.clone();
         self.verify_toks = toks.to_vec();
@@ -1870,23 +2022,75 @@ impl Q4Engine {
         lg
     }
 
-    /// Keep the first `k` tokens of the last `verify`: restore the recurrent state after token k - 1.
-    /// QSA caches need no rollback (later tokens overwrite the rejected positions).
+    /// Keep the first `k` tokens of the last `verify`: restore conv snapshots (if `k < n`) and replay
+    /// the `k` accepted tokens into the GDN SSM states in one batched submission.
     pub fn commit(&mut self, m: &Q4Model, k: usize) {
         let n = self.verify_toks.len();
         if k == 0 || k > n {
             die!("qwen4exp: commit {k} of {n} verified tokens");
         }
-        if k < n {
+        if n > 1 {
             let t0 = crate::util::now_s();
-            let src = self.snap.as_ref().unwrap().buf;
-            let r = vk::BufferCopy { src_offset: ((k - 1) * self._state.size) as u64, dst_offset: 0, size: self._state.size as u64 };
-            self.sync();
-            // SAFETY: recording command buffer, live buffers, in-bounds regions
-            unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, self._state.buf, &[r]) };
-            self.sync();
+            if k < n && self.conv_state_size > 0 {
+                let src = self.snap.as_ref().unwrap().buf;
+                let r = vk::BufferCopy {
+                    src_offset: ((k - 1) * self.conv_state_size) as u64,
+                    dst_offset: 0,
+                    size: self.conv_state_size as u64,
+                };
+                // SAFETY: recording command buffer, live buffers, in-bounds regions
+                unsafe { self.vk.device().cmd_copy_buffer(self.cb, src, self._state.buf, &[r]) };
+                self.vk.barrier(self.cb);
+            }
+            if let Some(rep_buf) = self.gdn_replay.as_ref() {
+                let rep_addr = rep_buf.addr;
+                let hp = &m.hp;
+                let (c, sd, hk, hv) = (hp.conv_dim(), hp.ssm_state, hp.ssm_k_heads, hp.ssm_v_heads);
+                let cols = 512 / (sd / 8);
+                let sname = format!("gdn_recur_s{sd}");
+                for il in 0..hp.n_layer {
+                    if let Some(st) = self.gdn_state[il] {
+                        let g = m.layers[il].gdn.unwrap();
+                        let base = rep_addr + (st.idx * self.gdn_replay_layer_stride) as u64;
+                        let rp = RecPush {
+                            qkv: base,
+                            ba: base + self.gdn_replay_qkv_stride as u64,
+                            state: st.ssm,
+                            out: 0,
+                            dt: g.dt_bias,
+                            a: g.a,
+                            ntok: k as u32,
+                            hk: hk as u32,
+                            hv: hv as u32,
+                            stride: c as u32,
+                            mode: 2,
+                            pad0: 0,
+                            guard: 0,
+                        };
+                        self.dispatch_nobar(&sname, 0, 16, &rp, [hv as u32, sd.div_ceil(cols) as u32, 1]);
+                    }
+                }
+                self.vk.barrier(self.cb);
+                if let Some(pr) = self.prof.as_mut()
+                    && pr.names.len() + 2 < PROF_QUERIES
+                {
+                    pr.names.push(format!("gdn_commit_s{sd}"));
+                    self.vk.timestamp(self.cb, pr.names.len() as u32, 0);
+                }
+            }
+            if self.prof.is_none() && self.dump.is_none() {
+                let cb_commit = self.cb;
+                self.vk.end(cb_commit);
+                self.vk.submit_nofence(cb_commit);
+                self.pending_cbs.push(cb_commit);
+                self.cb = self.vk.begin(true);
+            } else {
+                self.sync();
+            }
             self.commit_s += crate::util::now_s() - t0;
-            if let Some(p) = m.hp.ple.as_ref() {
+            if k < n
+                && let Some(p) = m.hp.ple.as_ref()
+            {
                 let mut h = std::mem::take(&mut self.verify_hist);
                 h.extend_from_slice(&self.verify_toks[..k]);
                 let keep = h.len().saturating_sub(p.ngram - 1);
@@ -1935,8 +2139,9 @@ impl Q4Engine {
             // multi-layer hit streaks outweigh skipped-dispatch overhead; otherwise use pipelined per-layer FFN
             // with next-layer prefetch and shared-expert overlap.
             let cache_full = self.experts.as_ref().is_some_and(|c| c.n_slots() * 100 >= hp.n_expert * hp.n_layer * 95);
+            let cache_warm = self.experts.as_ref().is_some_and(|c| c.stats.hits >= c.stats.misses.saturating_mul(19));
             let lossy_route = self.stream_standin > 0.0 || self.route_tail_skip > 0.0 || self.moe_spec_budget > 0;
-            let optimistic = cache_full && n <= MAX_VERIFY && self.dump.is_none() && !lossy_route && self.taps.is_none();
+            let optimistic = cache_full && (n == 1 || cache_warm) && n <= MAX_VERIFY && self.dump.is_none() && !lossy_route;
             if optimistic {
                 self.experts.as_mut().unwrap().publish_ready();
                 self.write_u32(self.lay.miss, u32::MAX);
@@ -1959,6 +2164,11 @@ impl Q4Engine {
                         self.hc_mix(m, &l.ffn_mix, j as i32);
                         self.ffn_opt(m, j);
                         self.hc_combine(m, j as i32);
+                        if let Some(ti) = self.tap_layers.iter().position(|&tl| tl == j) {
+                            let dst = self.taps.as_ref().unwrap().addr + (ti * self.max_t * e * 4) as u64;
+                            let res = self.at(self.lay.res);
+                            self.op("hc_mean", [res, 0, dst, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, self.ntok as u32, 1]);
+                        }
                     }
                     if l1 == hp.n_layer {
                         self.hc_mix(m, &m.head_mix, -1);
@@ -1998,6 +2208,11 @@ impl Q4Engine {
                         self.moe_dp4a(m, ml, slot_gu, slot_dn, ids);
                         self.shared_expert(m, ml);
                         self.hc_combine(m, ml as i32);
+                        if let Some(ti) = self.tap_layers.iter().position(|&tl| tl == ml) {
+                            let dst = self.taps.as_ref().unwrap().addr + (ti * self.max_t * e * 4) as u64;
+                            let res = self.at(self.lay.res);
+                            self.op("hc_mean", [res, 0, dst, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [e.div_ceil(256) as u32, self.ntok as u32, 1]);
+                        }
                         il = ml + 1;
                         if il == hp.n_layer {
                             self.hc_mix(m, &m.head_mix, -1);

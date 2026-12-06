@@ -67,17 +67,40 @@ void main() {
             au0 = subgroupClusteredAdd(au0, LPR) * esc;
             if (lane == 0u)
                 s_act[0][grp] = GLU(ag0, au0);
+#if NT > 2
+        } else if (nt == 2u) {
+#else
+        } else {
+#endif
+            float ag0 = 0.0, ag1 = 0.0, au0 = 0.0, au1 = 0.0;
+            for (uint u = lane; u < units; u += LPR) {
+                const WU wg = wload(rg, pc.Wg, u);
+                ag0 += wdot(wg, xload(0u, u));
+                ag1 += wdot(wg, xload(1u, u));
+                const WU wu = wload(ru, pc.Wg, u);
+                au0 += wdot(wu, xload(0u, u));
+                au1 += wdot(wu, xload(1u, u));
+            }
+            ag0 = subgroupClusteredAdd(ag0, LPR) * esc;
+            ag1 = subgroupClusteredAdd(ag1, LPR) * esc;
+            au0 = subgroupClusteredAdd(au0, LPR) * esc;
+            au1 = subgroupClusteredAdd(au1, LPR) * esc;
+            if (lane == 0u) {
+                s_act[0][grp] = GLU(ag0, au0);
+                s_act[1][grp] = GLU(ag1, au1);
+            }
+#if NT > 2
         } else {
             float ag[NT], au[NT];
             [[unroll]] for (uint j = 0; j < NT; ++j) { ag[j] = 0.0; au[j] = 0.0; }
             for (uint u = lane; u < units; u += LPR) {
-                const WU wg = wload(rg, pc.Wg, u), wu = wload(ru, pc.Wg, u);
+                const WU wg = wload(rg, pc.Wg, u);
                 [[unroll]] for (uint j = 0; j < NT; ++j) {
-                    if (j < nt) {
-                        const XU x = xload(j, u);
-                        ag[j] += wdot(wg, x);
-                        au[j] += wdot(wu, x);
-                    }
+                    if (j < nt) ag[j] += wdot(wg, xload(j, u));
+                }
+                const WU wu = wload(ru, pc.Wg, u);
+                [[unroll]] for (uint j = 0; j < NT; ++j) {
+                    if (j < nt) au[j] += wdot(wu, xload(j, u));
                 }
             }
             [[unroll]] for (uint j = 0; j < NT; ++j) {
@@ -90,12 +113,14 @@ void main() {
                 [[unroll]] for (uint j = 0; j < NT; ++j)
                     if (j < nt) s_act[j][grp] = GLU(ag[j], au[j]);
             }
+#endif
         }
         barrier();
-        if (tid < nt) {
-            float amax = 0.0;
-            for (uint i = 0; i < 32u; ++i) amax = max(amax, abs(s_act[tid][i]));
-            s_d[tid] = amax / 127.0;
+        if (tid < nt * 16u) {
+            const uint j = tid >> 4, p = tid & 15u;
+            const float v = max(abs(s_act[j][p]), abs(s_act[j][p + 16u]));
+            const float amax = subgroupMax(v);
+            if (p == 0u) s_d[j] = amax / 127.0;
         }
         barrier();
         if (tid < nt * 8u) {   // thread packs elements 4p..4p+3 of entry j

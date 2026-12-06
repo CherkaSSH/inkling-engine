@@ -177,6 +177,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     }
     let vk = VkContext::init(true);
     let cache_mib = opts.moe_cache_mib;
+    opts.mem_cap_bytes = mem_cap_bytes;
+    opts.no_mtp = !dflash_dir.is_empty() && opts.mtp.is_none();
     let m = Q4Model::load(model_path, vk.clone(), true, opts);
     let diff = (m.gpu_bytes as f64 - m.est_bytes as f64).abs() / m.gpu_bytes.max(1) as f64;
     eprintln!(
@@ -428,7 +430,13 @@ fn run_chat(
         }
         let msg = line.replace("\\n", "\n");
         let head = if pos == 0 { "" } else { "\n" };
-        let gen_prefix = if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
+        let compact_think = m.files[0].get_str("tokenizer.ggml.pre") == "qwen4";
+        let gen_prefix = match (think, compact_think) {
+            (true, true) => "<think>",
+            (false, true) => "<think></think>",
+            (true, false) => "<think>\n",
+            (false, false) => "<think>\n\n</think>\n\n",
+        };
         let text = format!("{head}<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n{gen_prefix}");
         let ids = tok.encode(&text, true);
         if pos + ids.len() + max_new > e.n_ctx {
@@ -657,11 +665,6 @@ fn decode(
         let keep = 1 + s.min(a);
         e.commit(m, keep);
         let p0 = *pos;
-        if let Some(df) = dflash.as_deref_mut() {
-            let td = now_s();
-            df.inject(e, p0, keep);
-            st.draft_s += now_s() - td;
-        }
         for &t in &cand[..s] {
             hist.push(t);
             emit(t);
@@ -669,16 +672,43 @@ fn decode(
         st.tokens += s;
         *pos += keep;
         if s < cand.len() {
+            if let Some(df) = dflash.as_deref_mut() {
+                let td = now_s();
+                df.inject(e, p0, keep);
+                st.draft_s += now_s() - td;
+            }
             return st;
         }
         if st.tokens == max_new {
+            if let Some(df) = dflash.as_deref_mut() {
+                let td = now_s();
+                df.inject(e, p0, keep);
+                st.draft_s += now_s() - td;
+            }
             forward_with_dflash(m, e, dflash.as_deref_mut(), &[bonus], *pos);
             *pos += 1;
             return st;
         }
         x = bonus;
-        kc = if a == kd { (kd + 1).min(k) } else { (a + 1).min(k) };
-        drafts = get_drafts(e, &mut dflash, &hist, x, *pos, &cand, p0 + 1, true, kc, &mut st);
+        kc = if dflash.is_some() && !e.is_streaming() {
+            if a == kd { (kd + 1).min(k) } else { (a + 1).clamp(3.min(k), k) }
+        } else if a == kd {
+            (kd + 1).min(k)
+        } else {
+            (a + 1).min(k)
+        };
+        if !use_suffix && let Some(df) = dflash.as_deref_mut() {
+            let td = now_s();
+            drafts = df.inject_and_draft(m, e, p0, keep, x, *pos, kc);
+            st.draft_s += now_s() - td;
+        } else {
+            if let Some(df) = dflash.as_deref_mut() {
+                let td = now_s();
+                df.inject(e, p0, keep);
+                st.draft_s += now_s() - td;
+            }
+            drafts = get_drafts(e, &mut dflash, &hist, x, *pos, &cand, p0 + 1, true, kc, &mut st);
+        }
     }
 }
 

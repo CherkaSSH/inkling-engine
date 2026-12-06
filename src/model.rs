@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 
 use crate::die;
 use crate::gguf::{
-    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q3_K, T_Q4_0,
-    T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
+    GgufFile, GgufTensor, GgufValue, T_BF16, T_F16, T_F32, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_NVFP4, T_Q2_0, T_Q2_K, T_Q3_K,
+    T_Q4_0, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
     qtype, row_bytes,
 };
 use crate::iq1s_grid::{K_IQ1S_GRID, repack_iq1s_block};
@@ -274,6 +274,36 @@ pub(crate) fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
                 }
             }
         }
+        T_Q2_K => {
+            for b in 0..k / 256 {
+                let blk = &src[b * 84..b * 84 + 84];
+                let sc = &blk[0..16];
+                let qs = &blk[16..80];
+                let d = fp16_to_f32(rd16(blk, 80));
+                let dmin = fp16_to_f32(rd16(blk, 82));
+                let o = &mut y[b * 256..b * 256 + 256];
+                let mut is = 0usize;
+                for half in 0..2 {
+                    let q2 = &qs[half * 32..half * 32 + 32];
+                    for s in 0..4 {
+                        let sh = 2 * s;
+                        let dl0 = d * (sc[is] & 0xF) as f32;
+                        let ml0 = dmin * (sc[is] >> 4) as f32;
+                        is += 1;
+                        let base0 = half * 128 + s * 32;
+                        for l in 0..16 {
+                            o[base0 + l] = dl0 * ((q2[l] >> sh) & 3) as f32 - ml0;
+                        }
+                        let dl1 = d * (sc[is] & 0xF) as f32;
+                        let ml1 = dmin * (sc[is] >> 4) as f32;
+                        is += 1;
+                        for l in 0..16 {
+                            o[base0 + 16 + l] = dl1 * ((q2[16 + l] >> sh) & 3) as f32 - ml1;
+                        }
+                    }
+                }
+            }
+        }
         T_Q6_K => {
             for b in 0..k / 256 {
                 let blk = &src[b * 210..b * 210 + 210];
@@ -424,7 +454,7 @@ pub(crate) fn dequant_row(ty: u32, src: &[u8], y: &mut [f32], k: usize) {
 
 /// Weight types the GPU matvec / matmul kernels read natively; others are upcast to F16 at load.
 pub(crate) fn has_gpu_kernel(ty: u32) -> bool {
-    matches!(ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16)
+    matches!(ty, T_Q4_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_Q2_K | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16)
 }
 
 // ---- parallel helper ----------------------------------------------------------------------------
@@ -610,6 +640,7 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
             T_Q8_0 => (32, 2, 0),
             T_Q5_0 => (16, 2, 4),
             T_Q2_0 => (16, 2, 0),
+            T_Q2_K => (84, 0, 0),
             T_IQ1_S => (64, 2, 4),
             T_NVFP4 => (36, 0, 0),
             _ => die!("{name}: weight type {} not supported", qi.name),
@@ -621,7 +652,7 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
 
 #[inline]
 fn is_native_copy_type(ty: u32) -> bool {
-    ty == T_BF16 || ty == T_F16 || ty == T_NVFP4 || ty == T_Q4_K
+    ty == T_BF16 || ty == T_F16 || ty == T_NVFP4 || ty == T_Q4_K || ty == T_Q2_K
 }
 
 pub(crate) fn is_raw_copy_type(ty: u32, raw_layout: bool) -> bool {

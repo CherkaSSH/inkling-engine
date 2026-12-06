@@ -213,26 +213,72 @@ void main() {
 }
 
 #elif OP == 8
-// exact f32 matvec (16 rows per 256-thread workgroup, 16-lane subgroup per row, vec4 loads):
+// exact f32 matvec (4 rows per 256-thread workgroup, 4 subgroups of 16 lanes split K per row, up to 8 tokens/WG):
 //   Y[z*N3 + t][r] = W_z[r] . X[t]; A = W_0 [N1][N0], B = X [t][N2 stride], C = Y [(z*N3+t)][N1], D = optional W_1;
-//   grid (ceil(N1/16), tokens, D != 0 ? 2 : 1)
+//   grid (ceil(N1/4), ceil(N3/8), D != 0 ? 2 : 1)
+shared float s_mv[4][4][8];
 void main() {
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
-    const uint r = gl_WorkGroupID.x * 16u + gl_SubgroupID;
-    if (r >= pc.N1) return;
-    const uint t = gl_WorkGroupID.y, z = gl_WorkGroupID.z, lane = gl_SubgroupInvocationID;
+    const uint rl = gl_SubgroupID & 3u, kg = gl_SubgroupID >> 2u;
+    const uint r = gl_WorkGroupID.x * 4u + rl;
+    const bool row_ok = r < pc.N1;
+    const uint t0 = gl_WorkGroupID.y * 8u;
+    const uint nt = min(8u, pc.N3 - t0);
+    const uint z = gl_WorkGroupID.z, lane = gl_SubgroupInvocationID;
     const uint64_t W = (z == 0u) ? pc.A : pc.D;
-    float s = 0.0;
-    if ((pc.N0 & 3u) == 0u) {
-        const uint k4 = pc.N0 >> 2, w0 = (r * pc.N0) >> 2, x0 = (t * pc.N2) >> 2;
-        vec4 acc = vec4(0.0);
-        for (uint k = lane; k < k4; k += 16u) acc += PF32x4(W).v[w0 + k] * PF32x4(pc.B).v[x0 + k];
-        s = acc.x + acc.y + acc.z + acc.w;
+    if (nt == 1u) {
+        float s = 0.0;
+        if (row_ok) {
+            if ((pc.N0 & 3u) == 0u) {
+                const uint k4 = pc.N0 >> 2, w0 = (r * pc.N0) >> 2, x0 = (t0 * pc.N2) >> 2;
+                for (uint k = kg * 16u + lane; k < k4; k += 64u) s += dot(PF32x4(W).v[w0 + k], PF32x4(pc.B).v[x0 + k]);
+            } else {
+                for (uint k = kg * 16u + lane; k < pc.N0; k += 64u) s += PF32(W).v[r * pc.N0 + k] * PF32(pc.B).v[t0 * pc.N2 + k];
+            }
+        }
+        s = subgroupAdd(s);
+        if (lane == 0u) s_mv[rl][kg][0] = s;
+        barrier();
+        if (kg == 0u && lane == 0u && row_ok) {
+            PF32(pc.C).v[(z * pc.N3 + t0) * pc.N1 + r] = s_mv[rl][0][0] + s_mv[rl][1][0] + s_mv[rl][2][0] + s_mv[rl][3][0];
+        }
     } else {
-        for (uint k = lane; k < pc.N0; k += 16u) s += PF32(W).v[r * pc.N0 + k] * PF32(pc.B).v[t * pc.N2 + k];
+        float acc[8];
+        [[unroll]] for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+        if (row_ok) {
+            if ((pc.N0 & 3u) == 0u) {
+                const uint k4 = pc.N0 >> 2, w0 = (r * pc.N0) >> 2, xs4 = pc.N2 >> 2;
+                for (uint k = kg * 16u + lane; k < k4; k += 64u) {
+                    const vec4 w = PF32x4(W).v[w0 + k];
+                    [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                        if (t < nt) acc[t] += dot(w, PF32x4(pc.B).v[(t0 + t) * xs4 + k]);
+                    }
+                }
+            } else {
+                for (uint k = kg * 16u + lane; k < pc.N0; k += 64u) {
+                    const float w = PF32(W).v[r * pc.N0 + k];
+                    [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                        if (t < nt) acc[t] += w * PF32(pc.B).v[(t0 + t) * pc.N2 + k];
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+            if (t < nt) {
+                const float s = subgroupAdd(acc[t]);
+                if (lane == 0u) s_mv[rl][kg][t] = s;
+            }
+        }
+        barrier();
+        if (kg == 0u && lane == 0u && row_ok) {
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                if (t < nt) {
+                    PF32(pc.C).v[(z * pc.N3 + t0 + t) * pc.N1 + r] =
+                        s_mv[rl][0][t] + s_mv[rl][1][t] + s_mv[rl][2][t] + s_mv[rl][3][t];
+                }
+            }
+        }
     }
-    s = subgroupAdd(s);
-    if (lane == 0u) PF32(pc.C).v[(z * pc.N3 + t) * pc.N1 + r] = s;
 }
 
 #elif OP == 9

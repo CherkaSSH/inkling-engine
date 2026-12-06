@@ -64,13 +64,24 @@ void main() {
         float acc[NT][R];
         [[unroll]] for (uint t = 0; t < NT; ++t) [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] = 0.0;
         if (rows_ok) {
-            for (uint u = lane; u < units; u += LPR) {
-                WU w[R];
-                [[unroll]] for (uint r = 0; r < R; ++r) w[r] = wload(rp[r], pc.Wg, u);
-                [[unroll]] for (uint t = 0; t < NT; ++t) {
-                    if (t < nt) {
+            if (nt == NT) {
+                for (uint u = lane; u < units; u += LPR) {
+                    WU w[R];
+                    [[unroll]] for (uint r = 0; r < R; ++r) w[r] = wload(rp[r], pc.Wg, u);
+                    [[unroll]] for (uint t = 0; t < NT; ++t) {
                         const XU x = xload(t, u);
                         [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] += wdot(w[r], x);
+                    }
+                }
+            } else {
+                for (uint u = lane; u < units; u += LPR) {
+                    WU w[R];
+                    [[unroll]] for (uint r = 0; r < R; ++r) w[r] = wload(rp[r], pc.Wg, u);
+                    [[unroll]] for (uint t = 0; t < NT; ++t) {
+                        if (t < nt) {
+                            const XU x = xload(t, u);
+                            [[unroll]] for (uint r = 0; r < R; ++r) acc[t][r] += wdot(w[r], x);
+                        }
                     }
                 }
             }

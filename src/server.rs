@@ -593,16 +593,23 @@ impl Q4Session {
                     let mut mtp_toks = vec![x];
                     let mut mtp_pos = pos;
                     let mut from_res = false;
+                    let mut pend_inj: Option<(usize, usize)> = None;
                     loop {
                         let drafts: Vec<i32> = if self.use_suffix
                             && let Some(d) = q4_suffix_draft(&hist, kc, if self.df.is_some() || self.m.mtp.is_some() { 5 } else { 3 })
                         {
+                            if let Some((ip, ik)) = pend_inj.take()
+                                && let Some(df) = self.df.as_mut()
+                            {
+                                df.inject(&mut self.e, ip, ik);
+                            }
                             if self.df.is_none() && self.m.mtp.is_some() {
                                 self.e.mtp_advance(&self.m, &mtp_toks, mtp_pos, from_res);
                             }
                             d
                         } else if let Some(df) = self.df.as_mut() {
-                            df.draft(&self.m, &mut self.e, x, pos, kc)
+                            let (ip, ik) = pend_inj.take().unwrap_or((0, 0));
+                            df.inject_and_draft(&self.m, &mut self.e, ip, ik, x, pos, kc)
                         } else if self.m.mtp.is_some() {
                             self.e.draft(&self.m, &mtp_toks, mtp_pos, kc, from_res, self.draft_conf)
                         } else {
@@ -674,27 +681,39 @@ impl Q4Session {
                         let keep = 1 + emit_n.min(a);
                         self.e.commit(&self.m, keep);
                         let p0 = pos;
-                        if let Some(df) = self.df.as_mut() {
-                            df.inject(&mut self.e, p0, keep);
-                        }
                         self.toks.extend_from_slice(&batch[..keep]);
                         pos += keep;
                         self.last_logits = vlg[(keep - 1) * nv..keep * nv].to_vec();
                         if hit_stop_or_cancel || emit_n < cand.len() {
+                            if let Some(df) = self.df.as_mut() {
+                                df.inject(&mut self.e, p0, keep);
+                            }
                             if hit_len {
                                 st.finish = "length".to_string();
                             }
                             break;
                         }
                         if st.completion_tokens == max_new {
+                            if let Some(df) = self.df.as_mut() {
+                                df.inject(&mut self.e, p0, keep);
+                            }
                             st.finish = "length".to_string();
                             let tail = self.forward_chunks(&[bonus], pos);
                             self.toks.push(bonus);
                             self.last_logits = tail;
                             break;
                         }
+                        if self.df.is_some() {
+                            pend_inj = Some((p0, keep));
+                        }
                         x = bonus;
-                        kc = if a == kd { (kd + 1).min(k) } else { (a + 1).min(k) };
+                        kc = if self.df.is_some() && !self.e.is_streaming() {
+                            if a == kd { (kd + 1).min(k) } else { (a + 1).clamp(3.min(k), k) }
+                        } else if a == kd {
+                            (kd + 1).min(k)
+                        } else {
+                            (a + 1).min(k)
+                        };
                         mtp_toks = cand;
                         mtp_pos = p0 + 1;
                         from_res = true;
@@ -1015,9 +1034,10 @@ struct Ctx {
     n_ctx: usize,
     n_vocab: usize,
     arch: Arch,
+    compact_think: bool,
 }
 
-fn render_qwen4_chat(messages: &Value, think: bool) -> ReqResult<String> {
+fn render_qwen4_chat(messages: &Value, think: bool, compact_think: bool) -> ReqResult<String> {
     let Some(arr) = messages.as_array() else {
         return bad("'messages' must be an array");
     };
@@ -1042,10 +1062,11 @@ fn render_qwen4_chat(messages: &Value, think: bool) -> ReqResult<String> {
     if !out.is_empty() {
         out.push('\n');
     }
-    if think {
-        out.push_str("<|im_start|>assistant\n<think>\n");
-    } else {
-        out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    match (think, compact_think) {
+        (true, true) => out.push_str("<|im_start|>assistant\n<think>"),
+        (false, true) => out.push_str("<|im_start|>assistant\n<think></think>"),
+        (true, false) => out.push_str("<|im_start|>assistant\n<think>\n"),
+        (false, false) => out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
     }
     Ok(out)
 }
@@ -1064,7 +1085,7 @@ fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<(String, bool)> {
     let messages = b.get("messages").cloned().unwrap_or(Value::Null);
     if ctx.arch == Arch::Qwen4Exp {
         let think = effort > 0.0;
-        return Ok((render_qwen4_chat(&messages, think)?, think));
+        return Ok((render_qwen4_chat(&messages, think, ctx.compact_think)?, think));
     }
     let tools = b.get("tools").cloned().unwrap_or(Value::Null);
     Ok((render_chat(&messages, &tools, effort).map_err(ce)?, false))
@@ -1564,6 +1585,7 @@ fn serve_loop(
     n_ctx: usize,
     n_vocab: usize,
     arch: Arch,
+    compact_think: bool,
     idle_s: i32,
 ) -> i32 {
     let addr = format!("{}:{}", opt.host, opt.port);
@@ -1599,7 +1621,7 @@ fn serve_loop(
         })
     });
 
-    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch });
+    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch, compact_think });
     for req in server.incoming_requests() {
         let ctx = ctx.clone();
         thread::spawn(move || handle_request(&ctx, req));
@@ -1652,7 +1674,7 @@ pub fn run_server(
         eprintln!(" done ({:.2} s)", now_s() - t0);
     }
     let idle_s = if opt.idle_unload_s >= 0 { opt.idle_unload_s } else if has_streamed { 300 } else { 0 };
-    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Inkling2Loop, idle_s)
+    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Inkling2Loop, false, idle_s)
 }
 
 pub fn run_server_qwen4(
@@ -1665,9 +1687,10 @@ pub fn run_server_qwen4(
 ) -> i32 {
     let n_ctx = e.n_ctx;
     let n_vocab = m.hp.n_vocab;
+    let compact_think = m.files[0].get_str("tokenizer.ggml.pre") == "qwen4";
     let tok = Arc::new(tok);
     let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, qcfg)))));
-    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Qwen4Exp, 0)
+    serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Qwen4Exp, compact_think, 0)
 }
 
 #[cfg(test)]

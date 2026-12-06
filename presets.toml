@@ -2,36 +2,81 @@
 # Trailing CLI flags override preset flags (e.g. `inkling -P qwen -i`, `inkling -P qwen --serve 8080`).
 
 [qwen]
-desc = "Qwen3.8-Flash-Next Q2_0 + DFlash2 Q4_K (lossless, fastest coding)"
-model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
-args = ["--dflash", "~/models/Qwen3.8-Flash-Next-DFlash2", "--dflash-q4", "--draft", "7"]
+desc = "Qwen4-35B-A3B Q2_K + DFlash2 Q4_K (lossless, ~15.7 GiB resident, default)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "5"]
 
-[qwen-dflash]
-desc = "Alias for qwen (DFlash2 Q4_K, --draft 7, lossless)"
-model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
-args = ["--dflash", "~/models/Qwen3.8-Flash-Next-DFlash2", "--dflash-q4", "--draft", "7"]
+[qwen4]
+desc = "Alias for qwen (Qwen4-35B-A3B Q2_K + DFlash2 Q4_K, lossless)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "5"]
+
+[qwen-q2]
+desc = "Alias for qwen (Qwen4-35B-A3B Q2_K + DFlash2 Q4_K, lossless)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "5"]
 
 [qwen-dflash-q8]
+desc = "Qwen4-35B-A3B Q2_K + DFlash2 Q8_0 (--draft 5, lossless)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--draft", "5"]
+
+[qwen-mtp]
+desc = "Qwen4-35B-A3B Q2_K + MTP Q8_0 (--draft 5 --draft-conf 0.50, lossless)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--mtp", "~/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0.gguf", "--draft", "5", "--draft-conf", "0.50"]
+
+[qwen-fast]
+desc = "Qwen4-35B-A3B Q2_K + DFlash2 Q4_K + --q8-bf16 (compact fast)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "5", "--q8-bf16"]
+
+[qwen-plain]
+desc = "Qwen4-35B-A3B Q2_K plain decode (--draft 0, lossless baseline)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--draft", "0"]
+
+[qwen-q2-plain]
+desc = "Alias for qwen-plain (Qwen4-35B-A3B Q2_K plain decode)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"
+args = ["--draft", "0"]
+
+[qwen-q4]
+desc = "Qwen4-35B-A3B Q4_K_M + DFlash2 Q4_K (lossless, streamed on 32 GiB)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+args = ["--dflash", "~/models/Qwen4-35B-A3B-Dflash2", "--dflash-q4", "--draft", "7"]
+
+[qwen-q4-plain]
+desc = "Qwen4-35B-A3B Q4_K_M plain decode (--draft 0, lossless)"
+model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+args = ["--draft", "0"]
+
+[flash]
+desc = "Qwen3.8-Flash-Next Q2_0 + DFlash2 Q4_K (lossless)"
+model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+args = ["--dflash", "~/models/Qwen3.8-Flash-Next-DFlash2", "--dflash-q4", "--draft", "7"]
+
+[flash-dflash-q8]
 desc = "Qwen3.8-Flash-Next Q2_0 + DFlash2 Q8_0 (--draft 7, lossless)"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 args = ["--dflash", "~/models/Qwen3.8-Flash-Next-DFlash2", "--draft", "7"]
 
-[qwen-mtp]
-desc = "Qwen3.8-Flash-Next Q2_0 + MTP Q4_K_M (--draft 6 --draft-conf 0.50, lossless, best prose)"
+[flash-mtp]
+desc = "Qwen3.8-Flash-Next Q2_0 + MTP Q4_K_M (--draft 6 --draft-conf 0.50, lossless)"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 args = ["--mtp", "~/models/Qwen3.8-Flash-Next-MTP-shared-Q4_K_M-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf", "--draft", "6", "--draft-conf", "0.50"]
 
-[qwen-mtp-q8]
+[flash-mtp-q8]
 desc = "Qwen3.8-Flash-Next Q2_0 + MTP Q8_0 (--draft 6 --draft-conf 0.50, lossless)"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 args = ["--mtp", "~/models/Qwen3.8-Flash-Next-MTP-Q8_0-GGUF/Qwen3.8-Flash-Next-MTP-Q8_0.gguf", "--draft", "6", "--draft-conf", "0.50"]
 
-[qwen-fast]
+[flash-fast]
 desc = "Qwen3.8-Flash-Next Q2_0 + DFlash2 Q4_K + --moe-spec-budget 24 [LOSSY]"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 args = ["--dflash", "~/models/Qwen3.8-Flash-Next-DFlash2", "--dflash-q4", "--draft", "7", "--moe-spec-budget", "24"]
 
-[qwen-plain]
+[flash-plain]
 desc = "Qwen3.8-Flash-Next Q2_0 plain decode (--draft 0, lossless baseline)"
 model = "~/models/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 args = ["--draft", "0"]

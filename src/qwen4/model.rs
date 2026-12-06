@@ -80,7 +80,8 @@ pub struct Q4Params {
 }
 
 impl Q4Params {
-    fn load(f: &GgufFile) -> Self {
+    fn load(files: &[GgufFile]) -> Self {
+        let f = &files[0];
         let key = |k: &str| format!("qwen4exp.{k}");
         let gi = |k: &str| f.get_int(&key(k)) as usize;
         let n_layer = gi("block_count") - f.get_int_or(&key("nextn_predict_layers"), 0) as usize;
@@ -131,7 +132,10 @@ impl Q4Params {
         Self {
             n_layer,
             n_embd,
-            n_vocab: f.tensor("token_embd.weight").ne[1] as usize,
+            n_vocab: find(files, "token_embd.weight")
+                .unwrap_or_else(|| die!("qwen4exp: missing token_embd.weight"))
+                .2
+                .ne[1] as usize,
             n_head: gi("attention.head_count"),
             n_head_kv: gi("attention.head_count_kv"),
             head_dim: gi("attention.key_length"),
@@ -248,11 +252,10 @@ pub struct Q4Layer {
 /// File tensors of one layer's routed experts (streamed from the SSD when they do not stay resident).
 #[derive(Clone, Debug)]
 pub struct ExpertSrc {
-    /// index into `Q4Model::files`
-    pub file: usize,
-    pub gate: GgufTensor,
-    pub up: GgufTensor,
-    pub down: GgufTensor,
+    /// (index into `Q4Model::files`, tensor) for each projection
+    pub gate: (usize, GgufTensor),
+    pub up: (usize, GgufTensor),
+    pub down: (usize, GgufTensor),
 }
 
 /// Native MTP draft block (`blk.{n_layer}.nextn.*`): the layer itself is `layers[n_layer]`.
@@ -366,9 +369,11 @@ impl<'f> Loader<'f, '_> {
 
     /// [a | b] rows: one matrix when both parts are stored alike, else two
     fn stacked(&mut self, a: &str, b: &str) -> Stacked {
-        let ty = |n: &str| find(self.files, n).map_or(u32::MAX, |x| x.2.ty);
-        let (ta, tb) = (ty(a), ty(b));
-        if ta == tb || (self.q8(ta) && self.q8(tb)) {
+        let info = |n: &str| find(self.files, n).map(|x| (x.0, x.2.ty));
+        if let (Some((fa, ta)), Some((fb, tb))) = (info(a), info(b))
+            && fa == fb
+            && (ta == tb || (self.q8(ta) && self.q8(tb)))
+        {
             Stacked { a: self.mat(&[a, b]), b: GpuMat::default() }
         } else {
             Stacked { a: self.mat(&[a]), b: self.mat(&[b]) }
@@ -401,8 +406,17 @@ impl<'f> Loader<'f, '_> {
 
     fn hc_mix(&mut self, p: &str, inject: bool) -> HcMix {
         let norm = self.f32(&format!("{p}_norm.weight"));
-        let (dn, inj) = (format!("{p}_down.weight"), format!("{p}_inject.weight"));
-        let down = if inject { self.stacked(&dn, &inj) } else { Stacked { a: self.mat(&[&dn]), b: GpuMat::default() } };
+        let (dn, inj, merged) =
+            (format!("{p}_down.weight"), format!("{p}_inject.weight"), format!("{p}_down_inject.weight"));
+        let down = if inject {
+            if self.has(&merged) {
+                Stacked { a: self.mat(&[&merged]), b: GpuMat::default() }
+            } else {
+                self.stacked(&dn, &inj)
+            }
+        } else {
+            Stacked { a: self.mat(&[&dn]), b: GpuMat::default() }
+        };
         HcMix { norm, down, up: self.mat(&[&format!("{p}_up.weight")]), inject }
     }
 
@@ -415,8 +429,8 @@ impl<'f> Loader<'f, '_> {
         let (fi, _, g) = self.t(&b("ffn_gate_exps.weight"));
         let (fu, _, u) = self.t(&b("ffn_up_exps.weight"));
         let (fd, _, d) = self.t(&b("ffn_down_exps.weight"));
-        if fi != fu || fi != fd || g.ty != u.ty || g.ne != u.ne {
-            die!("qwen4exp: layer {il}: streamed gate/up experts must share a shard and a type");
+        if g.ty != u.ty || g.ne != u.ne {
+            die!("qwen4exp: layer {il}: streamed gate/up experts must share a type and shape");
         }
         for t in [g, d] {
             if !has_gpu_kernel(t.ty) {
@@ -434,7 +448,7 @@ impl<'f> Loader<'f, '_> {
                 die!("qwen4exp: layer {il}: expert planes must be 256-byte aligned");
             }
         }
-        self.expert_src.push(ExpertSrc { file: fi, gate: g.clone(), up: u.clone(), down: d.clone() });
+        self.expert_src.push(ExpertSrc { gate: (fi, g.clone()), up: (fu, u.clone()), down: (fd, d.clone()) });
         (gu, dn)
     }
 
@@ -447,8 +461,16 @@ impl<'f> Loader<'f, '_> {
         let mut l = Q4Layer { attn_mix: self.hc_mix(&b("hc_attn"), true), ffn_mix: self.hc_mix(&b("hc_ffn"), true), ..Default::default() };
         if recurrent {
             l.gdn = Some(Gdn {
-                qkvz: self.stacked(&b("attn_qkv.weight"), &b("attn_gate.weight")),
-                ba: self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight")),
+                qkvz: if self.has(&b("attn_qkv_gate.weight")) {
+                    Stacked { a: self.mat(&[&b("attn_qkv_gate.weight")]), b: GpuMat::default() }
+                } else {
+                    self.stacked(&b("attn_qkv.weight"), &b("attn_gate.weight"))
+                },
+                ba: if self.has(&b("ssm_beta_alpha.weight")) {
+                    Stacked { a: self.mat(&[&b("ssm_beta_alpha.weight")]), b: GpuMat::default() }
+                } else {
+                    self.stacked(&b("ssm_beta.weight"), &b("ssm_alpha.weight"))
+                },
                 conv: self.f32(&b("ssm_conv1d.weight")),
                 dt_bias: self.f32(&b("ssm_dt.bias")),
                 a: self.f32(&b("ssm_a")),
@@ -544,20 +566,23 @@ fn open_shards(path: &str) -> Vec<GgufFile> {
 /// Expert placement: resident on the GPU, or streamed from the SSD through a slot cache of this many MiB.
 #[derive(Clone, Debug, Default)]
 pub struct Q4Options {
-    /// `Some(mib)`: stream routed experts through a cache of `mib` MiB; `None`: stream only when the experts do not
-    /// fit `RESIDENT_EXPERT_MAX`, through a cache sized by `Q4Engine::new`
+    /// `Some(0)`: force resident; `Some(mib)`: stream routed experts through a cache of `mib` MiB;
+    /// `None`: keep experts resident whenever dense + experts + headroom fit Vulkan heap and available RAM
     pub moe_cache_mib: Option<usize>,
+    /// optional total memory cap (`--mem`), also bounds automatic resident placement
+    pub mem_cap_bytes: Option<usize>,
     /// store BF16 matrices as Q8_0 (types without a GPU kernel are always Q8_0)
     pub q8_bf16: bool,
     /// MTP sidecar GGUF (`blk.{n_layer}.*`), loaded resident
     pub mtp: Option<String>,
     /// drafts read the target's LM head instead of a Q4_K copy
     pub draft_full_head: bool,
+    /// skip embedded MTP block (`blk.{n_layer}.*`) when another drafter (e.g. DFlash2) is active
+    pub no_mtp: bool,
 }
 
-/// Largest routed-expert total kept resident without `--moe-cache`.
+/// Fallback resident cap when `/proc/meminfo` is unavailable.
 const RESIDENT_EXPERT_MAX: usize = 8 << 30;
-
 impl Q4Model {
     pub fn load(path: &str, vk: Arc<VkContext>, verbose: bool, opts: Q4Options) -> Self {
         let t0 = now_s();
@@ -565,7 +590,7 @@ impl Q4Model {
         if Arch::of(&files[0]) != Arch::Qwen4Exp {
             die!("{path}: not a qwen4exp model");
         }
-        let hp = Q4Params::load(&files[0]);
+        let hp = Q4Params::load(&files);
         // sizing pass (resident layout), then decide where the experts go
         let new_loader = |al, stream_experts| Loader {
             files: &files,
@@ -584,9 +609,23 @@ impl Q4Model {
         let expert_bytes: usize = dry
             .expert_src
             .iter()
-            .map(|s| [&s.gate, &s.up, &s.down].iter().map(|t| mat_bytes(&[t], false)).sum::<usize>())
+            .map(|s| [&s.gate.1, &s.up.1, &s.down.1].iter().map(|t| mat_bytes(&[t], false)).sum::<usize>())
             .sum();
-        let stream = opts.moe_cache_mib.is_some() || expert_bytes > RESIDENT_EXPERT_MAX;
+        let stream = match opts.moe_cache_mib {
+            Some(0) => false,
+            Some(_) => true,
+            None => {
+                let reserve = 1536usize << 20; // headroom for KV cache, activations, and optional drafter
+                let heap_cap = vk.heap_bytes.saturating_sub(1usize << 30);
+                let avail_cap = crate::qwen4::engine::mem_available().map(|a| a.saturating_sub(3usize << 30));
+                let resident_cap = [Some(heap_cap), avail_cap, opts.mem_cap_bytes]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(RESIDENT_EXPERT_MAX);
+                dense_est.saturating_add(expert_bytes).saturating_add(reserve) > resident_cap
+            }
+        };
         let est = if stream { dense_est } else { dense_est + expert_bytes };
         let mut pool = Vec::new();
         let mut gpu_bytes = 0usize;
@@ -598,23 +637,23 @@ impl Q4Model {
             let (head_mix, output) = ld.head();
             (layers, head_mix, output, ld.used, ld.expert_src)
         };
-        if expert_src.iter().any(|s| s.file != expert_src[0].file) {
-            die!("qwen4exp: streamed experts span several shards");
-        }
         let tensor_of = |name: &str| find(&files, name).map(|(i, _, t)| (i, t.clone()));
         let tok_embd = tensor_of("token_embd.weight").unwrap();
         let ple_table = tensor_of("per_layer_token_embd.weight");
+        let mtp_prefix = format!("blk.{}.", hp.n_layer);
+        let embedded_mtp = files[0].get_int_or("qwen4exp.nextn_predict_layers", 0) == 1
+            && find(&files, &format!("{mtp_prefix}nextn.eh_proj.weight")).is_some();
         let unmapped: Vec<&str> = files
             .iter()
             .flat_map(|f| f.tensors.iter())
             .map(|t| t.name.as_str())
-            .filter(|n| !used.contains(*n))
+            .filter(|n| !used.contains(*n) && !(embedded_mtp && n.starts_with(&mtp_prefix)))
             .collect();
         if !unmapped.is_empty() {
             die!("qwen4exp: {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
         }
         let (mut layers, mut gpu_bytes, mut est) = (layers, gpu_bytes, est);
-        let mtp = opts.mtp.as_ref().map(|p| {
+        let mtp: Option<(Option<GgufFile>, MtpHead)> = if let Some(p) = opts.mtp.as_ref() {
             let f = GgufFile::open(p);
             let key = |k: &str| format!("qwen4exp.{k}");
             if Arch::of(&f) != Arch::Qwen4Exp
@@ -641,8 +680,29 @@ impl Q4Model {
             }
             est += total;
             layers.push(layer);
-            (f, head)
-        });
+            Some((Some(f), head))
+        } else if embedded_mtp && !opts.no_mtp {
+            let mut ld = Loader { files: &files, al: None, used: BTreeSet::new(), est: 0, stream_experts: false, q8_bf16: opts.q8_bf16, expert_src: Vec::new(), total: 0 };
+            ld.mtp(&hp, hp.n_layer);
+            let total = ld.est;
+            let al = dense_alloc(&vk, &mut pool, &mut gpu_bytes);
+            let mut ld = Loader { files: &files, al: Some(al), used: BTreeSet::new(), est: 0, stream_experts: false, q8_bf16: opts.q8_bf16, expert_src: Vec::new(), total };
+            let (layer, head) = ld.mtp(&hp, hp.n_layer);
+            let unmapped: Vec<&str> = files
+                .iter()
+                .flat_map(|f| f.tensors.iter())
+                .map(|t| t.name.as_str())
+                .filter(|n| n.starts_with(&mtp_prefix) && !ld.used.contains(*n))
+                .collect();
+            if !unmapped.is_empty() {
+                die!("qwen4exp: embedded MTP has {} unmapped tensors: {}", unmapped.len(), unmapped.join(", "));
+            }
+            est += total;
+            layers.push(layer);
+            Some((None, head))
+        } else {
+            None
+        };
         // drafts read a Q4_K copy of the LM head (about half the bytes of the target's head); targets keep `output`
         let draft_head = (mtp.is_some() && !opts.draft_full_head).then(|| {
             let name = if find(&files, "output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
@@ -660,7 +720,9 @@ impl Q4Model {
             GpuMat { ty: T_Q4_K, k, m: rows as u32, q, blk_row: k / 256, es_q: bytes as u64, ..Default::default() }
         });
         let mtp = mtp.map(|(f, head)| {
-            files.push(f);
+            if let Some(f) = f {
+                files.push(f);
+            }
             head
         });
         // the upload read the dense weights through the page cache; release it, and keep kernel readahead

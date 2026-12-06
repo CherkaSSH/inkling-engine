@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use crate::engine::{RoutePush, TopkPush};
+use crate::engine::{GuMmPush, GuPush, MvPush, RoutePush, TopkPush, XmxPush, blob};
+use crate::gguf::T_Q2_K;
+use crate::model::dequant_row;
+use crate::util::{f32_to_fp16, fp16_to_f32};
 use crate::shaders::find_shader;
 use crate::util::as_bytes;
 use crate::vk::{VkBuffer, VkContext};
@@ -42,16 +45,21 @@ fn read<T: Copy + Default>(b: &VkBuffer, n: usize) -> Vec<T> {
     v
 }
 
-fn run<P: Copy>(vk: &Arc<VkContext>, name: &str, wg: u32, sg: u32, p: &P, gx: u32) {
-    let pipe = vk.pipeline(name, find_shader(name).unwrap(), 192, &[wg], sg);
+fn run3<P: Copy>(vk: &Arc<VkContext>, name: &str, wg: Option<u32>, sg: u32, p: &P, g: [u32; 3]) {
+    let spec = wg.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+    let pipe = vk.pipeline(name, find_shader(name).unwrap(), 192, spec, sg);
     let mut push = [0u8; 192];
     let src = as_bytes(p);
     push[..src.len()].copy_from_slice(src);
     let cb = vk.begin(true);
-    vk.dispatch_bytes(cb, &pipe, &push, gx, 1, 1);
+    vk.dispatch_bytes(cb, &pipe, &push, g[0], g[1], g[2]);
     vk.end(cb);
     vk.submit_wait(cb);
     vk.free_cmd(cb);
+}
+
+fn run<P: Copy>(vk: &Arc<VkContext>, name: &str, wg: u32, sg: u32, p: &P, gx: u32) {
+    run3(vk, name, Some(wg), sg, p, [gx, 1, 1]);
 }
 
 #[test]
@@ -159,4 +167,243 @@ fn moe_route_512_experts_10_used() {
         tiles += cnt[e].div_ceil(64);
     }
     assert_eq!(ind, vec![7, tiles, 1, 9, tiles, 1]);
+}
+
+/// Build an exact int8 activation blob for `x_f32` (`ntok` rows of `k` elements) where each f32 value is
+/// already `d * q` so GPU DP4A and CPU dequant dot products agree without activation quantization noise.
+fn make_exact_q8_blob(rng: &mut Rng, ntok: usize, k: usize) -> (Vec<f32>, Vec<u8>, Vec<u16>) {
+    let xstride = blob(k as u32) as usize;
+    let mut xf32 = vec![0f32; ntok * k];
+    let mut xblob = vec![0u8; ntok * xstride];
+    let mut xf16 = vec![0u16; ntok * k];
+    for t in 0..ntok {
+        let row = &mut xblob[t * xstride..(t + 1) * xstride];
+        for b in 0..k / 32 {
+            let d = 0.005 + rng.f32() * 0.02;
+            let mut s16 = [0i32; 2];
+            for i in 0..32 {
+                let q = ((rng.next() % 255) as i32 - 127) as i8;
+                row[b * 32 + i] = q as u8;
+                s16[i / 16] += q as i32;
+                let v = d * q as f32;
+                xf32[t * k + b * 32 + i] = v;
+                xf16[t * k + b * 32 + i] = f32_to_fp16(v);
+            }
+            for g in 0..2 {
+                let off = k + (b * 2 + g) * 8;
+                row[off..off + 4].copy_from_slice(&d.to_le_bytes());
+                row[off + 4..off + 8].copy_from_slice(&(d * s16[g] as f32).to_le_bytes());
+            }
+        }
+    }
+    (xf32, xblob, xf16)
+}
+
+fn make_q2k_matrix(rng: &mut Rng, m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let nb = k / 256;
+    let mut raw = vec![0u8; m * nb * 84];
+    let mut ref_w = vec![0f32; m * k];
+    for r in 0..m {
+        for b in 0..nb {
+            let blk = &mut raw[(r * nb + b) * 84..(r * nb + b + 1) * 84];
+            for s in 0..16 {
+                let sc = ((rng.next() % 15) + 1) as u8;
+                let mn = (rng.next() % 16) as u8;
+                blk[s] = sc | (mn << 4);
+            }
+            for q in &mut blk[16..80] {
+                *q = (rng.next() & 0xFF) as u8;
+            }
+            let d = f32_to_fp16(0.01 + rng.f32() * 0.05);
+            let dmin = f32_to_fp16(0.005 + rng.f32() * 0.04);
+            blk[80..82].copy_from_slice(&d.to_le_bytes());
+            blk[82..84].copy_from_slice(&dmin.to_le_bytes());
+        }
+        dequant_row(T_Q2_K, &raw[r * nb * 84..(r + 1) * nb * 84], &mut ref_w[r * k..(r + 1) * k], k);
+    }
+    (raw, ref_w)
+}
+
+#[test]
+fn q2_k_dp4a_and_xmx_match_cpu_dequant() {
+    let vk = VkContext::init(false);
+    let mut rng = Rng(0xC0DE_2B17);
+    let (k, m, ntok) = (2048usize, 64usize, 5usize);
+    let (raw_w, ref_w) = make_q2k_matrix(&mut rng, m, k);
+    let (xf32, xblob, xf16) = make_exact_q8_blob(&mut rng, ntok, k);
+    let xstride = blob(k as u32);
+
+    let mut want = vec![0f32; ntok * m];
+    for t in 0..ntok {
+        for r in 0..m {
+            let mut acc = 0f64;
+            for j in 0..k {
+                acc += ref_w[r * k + j] as f64 * xf32[t * k + j] as f64;
+            }
+            want[t * m + r] = acc as f32;
+        }
+    }
+
+    let bw = buf(&vk, raw_w.len());
+    let bx = buf(&vk, xblob.len());
+    let bx16 = buf(&vk, xf16.len() * 2);
+    let by = buf(&vk, ntok * m * 4);
+    write(&bw, &raw_w);
+    write(&bx, &xblob);
+    write(&bx16, &xf16);
+
+    // 1. DP4A single-token decode (mvq_Q2_K_n1_e0_l8_r2)
+    let p1 = MvPush {
+        wq: bw.addr,
+        x0: bx.addr,
+        x1: bx.addr,
+        x2: bx.addr,
+        y: by.addr,
+        k: k as u32,
+        m: m as u32,
+        b1: m as u32,
+        b2: m as u32,
+        xstride,
+        ystride: m as u32,
+        blk_row: (k / 256) as u32,
+        ntok: 1,
+        ..Default::default()
+    };
+    run3(&vk, "mvq_Q2_K_n1_e0_l8_r2", Some(64), 16, &p1, [(m as u32).div_ceil(16), 1, 1]);
+    let got1: Vec<f32> = read(&by, m);
+    for r in 0..m {
+        let diff = (got1[r] - want[r]).abs();
+        let tol = 1e-3 + 1e-4 * want[r].abs();
+        assert!(diff <= tol, "mvq n1 row {r}: got {} want {} (diff {diff})", got1[r], want[r]);
+    }
+
+    // 2. DP4A multi-token batch (mvq_Q2_K_n8_e0_l8_r1)
+    let p5 = MvPush { ntok: ntok as u32, ..p1 };
+    run3(&vk, "mvq_Q2_K_n8_e0_l8_r1", Some(64), 16, &p5, [(m as u32).div_ceil(8), 1, 1]);
+    let got5: Vec<f32> = read(&by, ntok * m);
+    for i in 0..ntok * m {
+        let diff = (got5[i] - want[i]).abs();
+        let tol = 1e-3 + 1e-4 * want[i].abs();
+        assert!(diff <= tol, "mvq n8 idx {i}: got {} want {} (diff {diff})", got5[i], want[i]);
+    }
+
+    // 3. XMX f16 cooperative-matrix prefill (mm_dense_Q2_K)
+    if vk.has_coopmat {
+        let px = XmxPush {
+            wq: bw.addr,
+            x: bx16.addr,
+            y: by.addr,
+            k: k as u32,
+            m: m as u32,
+            blk_row: (k / 256) as u32,
+            ntok: ntok as u32,
+            xstride: k as u32,
+            ystride: m as u32,
+            yoff: 0,
+            r_begin: 0,
+            ..Default::default()
+        };
+        run3(&vk, "mm_dense_Q2_K", None, 8, &px, [(ntok as u32).div_ceil(128), (m as u32).div_ceil(64), 1]);
+        let gotx: Vec<f32> = read(&by, ntok * m);
+        for t in 0..ntok {
+            for r in 0..m {
+                let mut want_h = 0f64;
+                for j in 0..k {
+                    let wh = fp16_to_f32(f32_to_fp16(ref_w[r * k + j]));
+                    let xh = fp16_to_f32(xf16[t * k + j]);
+                    want_h += wh as f64 * xh as f64;
+                }
+                let diff = (gotx[t * m + r] - want_h as f32).abs();
+                let tol = 5e-3 + 2e-3 * want_h.abs() as f32;
+                assert!(diff <= tol, "mm_dense_Q2_K t={t} r={r}: got {} want {want_h} (diff {diff})", gotx[t * m + r]);
+            }
+        }
+    }
+
+    // 4. MoE SwiGLU gate/up single-token (moe_gu_silu_Q2_K_l8) & batched (moe_gu_mm_silu_Q2_K_l8)
+    let n_ff = 32usize;
+    let (raw_gu, ref_gu) = make_q2k_matrix(&mut rng, 2 * n_ff, k);
+    let es_q = raw_gu.len() as u64;
+    let bgu = buf(&vk, raw_gu.len());
+    let bact1 = buf(&vk, blob(n_ff as u32) as usize);
+    let bact_mm = buf(&vk, ntok * blob(n_ff as u32) as usize);
+    let bids = buf(&vk, ntok * 4);
+    let bcnt = buf(&vk, 4);
+    let boff = buf(&vk, 4);
+    let blist = buf(&vk, ntok * 4);
+    let btiles = buf(&vk, 4);
+    write(&bgu, &raw_gu);
+    write(&bids, &vec![0u32; ntok]);
+    write(&bcnt, &[ntok as u32]);
+    write(&boff, &[0u32]);
+    write(&blist, &(0..ntok as u32).collect::<Vec<u32>>());
+    write(&btiles, &[0u32]);
+
+    let gp = GuPush {
+        wq: bgu.addr,
+        x: bx.addr,
+        act: bact1.addr,
+        ids: bids.addr,
+        es_q,
+        k: k as u32,
+        n_ff: n_ff as u32,
+        blk_row: (k / 256) as u32,
+        n_used: 1,
+        xstride,
+        astride: blob(n_ff as u32),
+        ..Default::default()
+    };
+    run3(&vk, "moe_gu_silu_Q2_K_l8", Some(128), 16, &gp, [(n_ff / 32) as u32, 1, 1]);
+
+    let gmp = GuMmPush {
+        wq: bgu.addr,
+        x: bx.addr,
+        act: bact_mm.addr,
+        cnt: bcnt.addr,
+        off: boff.addr,
+        list: blist.addr,
+        tiles: btiles.addr,
+        es_q,
+        k: k as u32,
+        n_ff: n_ff as u32,
+        blk_row: (k / 256) as u32,
+        n_used: 1,
+        xstride,
+        astride: blob(n_ff as u32),
+        ..Default::default()
+    };
+    run3(&vk, "moe_gu_mm_silu_Q2_K_l8", Some(256), 16, &gmp, [(n_ff / 32) as u32, 1, 1]);
+
+    let act1: Vec<u8> = read(&bact1, blob(n_ff as u32) as usize);
+    let act_mm: Vec<u8> = read(&bact_mm, ntok * blob(n_ff as u32) as usize);
+    // token 0 of moe_gu_mm must match moe_gu_q, and every token must match CPU SwiGLU
+    let astride = blob(n_ff as u32) as usize;
+    for t in 0..ntok {
+        let mut ref_act = vec![0f32; n_ff];
+        for r in 0..n_ff {
+            let (mut g, mut u) = (0f64, 0f64);
+            for j in 0..k {
+                let x = xf32[t * k + j] as f64;
+                g += ref_gu[r * k + j] as f64 * x;
+                u += ref_gu[(n_ff + r) * k + j] as f64 * x;
+            }
+            let gf = g as f32;
+            ref_act[r] = (gf / (1.0 + (-gf).exp())) * u as f32;
+        }
+        let amax = ref_act.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let want_d = amax / 127.0;
+        let blob_row = &act_mm[t * astride..(t + 1) * astride];
+        let got_d = f32::from_le_bytes(blob_row[n_ff..n_ff + 4].try_into().unwrap());
+        assert!((got_d - want_d).abs() <= 1e-4 + 1e-3 * want_d, "moe_gu_mm t={t} scale: got {got_d} want {want_d}");
+        for r in 0..n_ff {
+            let got_v = (blob_row[r] as i8) as f32 * got_d;
+            let tol = 1.5 * want_d + 1e-3;
+            assert!((got_v - ref_act[r]).abs() <= tol, "moe_gu_mm t={t} r={r}: got {got_v} want {}", ref_act[r]);
+            if t == 0 {
+                let got1_d = f32::from_le_bytes(act1[n_ff..n_ff + 4].try_into().unwrap());
+                let got1_v = (act1[r] as i8) as f32 * got1_d;
+                assert!((got1_v - ref_act[r]).abs() <= tol, "moe_gu_q r={r}: got {got1_v} want {}", ref_act[r]);
+            }
+        }
+    }
 }

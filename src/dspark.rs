@@ -7,7 +7,7 @@ use ash::vk;
 use crate::die;
 use crate::engine::Engine;
 use crate::gguf::{
-    GgufFile, GgufTensor, T_BF16, T_F16, T_F32, T_IQ1_S, T_NVFP4, T_Q2_0, T_Q4_K, T_Q5_0, T_Q6_K,
+    GgufFile, GgufTensor, T_BF16, T_F16, T_F32, T_IQ1_S, T_NVFP4, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q6_K,
     T_Q8_0, qtype, row_bytes,
 };
 use crate::iq1s_grid::repack_iq1s_block;
@@ -282,6 +282,7 @@ fn tname(t: u32) -> &'static str {
         T_Q8_0 => "Q8_0",
         T_Q5_0 => "Q5_0",
         T_Q2_0 => "Q2_0",
+        T_Q2_K => "Q2_K",
         T_IQ1_S => "IQ1_S",
         T_NVFP4 => "NVFP4",
         T_BF16 => "BF16",
@@ -292,7 +293,7 @@ fn tname(t: u32) -> &'static str {
 
 fn unit_of(t: u32) -> u32 {
     match t {
-        T_Q4_K | T_Q8_0 | T_Q5_0 => 32,
+        T_Q4_K | T_Q2_K | T_Q8_0 | T_Q5_0 => 32,
         T_Q6_K | T_Q2_0 | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16 => 16,
         _ => die!("dspark: no unit size for type {t}"),
     }
@@ -956,6 +957,7 @@ impl Dspark {
             T_Q8_0 => (32, 2, 0),
             T_Q5_0 => (16, 2, 4),
             T_Q2_0 => (16, 2, 0),
+            T_Q2_K => (84, 0, 0),
             T_IQ1_S => (64, 2, 4),
             _ => die!("dspark: {} unsupported weight type {}", p0.name, qi.name),
         };
@@ -994,6 +996,7 @@ impl Dspark {
                         unsafe {
                             match ty {
                                 T_Q4_K => aq.host.slice(g * 144, 144).copy_from_slice(&blk[..144]),
+                                T_Q2_K => aq.host.slice(g * 84, 84).copy_from_slice(&blk[..84]),
                                 T_Q6_K => {
                                     let d = aq.host.slice(g * 212, 212);
                                     d[..210].copy_from_slice(&blk[..210]);

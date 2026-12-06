@@ -8,6 +8,9 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint64_t IDS, CNT, OFF, LIST, TILES, IND;
     uint n_entries, n_expert, n_gu_blk, n_dn_blk;
+#ifdef WITH_GUARD
+    uint64_t GUARD;
+#endif
 } pc;
 
 // n_expert <= 512: 6 KiB of shared memory
@@ -17,6 +20,15 @@ shared uint s_toff[512];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
+#ifdef WITH_GUARD
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) {
+        if (tid == 0u && pc.IND != 0ul) {
+            PU32(pc.IND).v[0] = 0u; PU32(pc.IND).v[1] = 0u; PU32(pc.IND).v[2] = 1u;
+            PU32(pc.IND).v[3] = 0u; PU32(pc.IND).v[4] = 0u; PU32(pc.IND).v[5] = 1u;
+        }
+        return;
+    }
+#endif
     for (uint e = tid; e < pc.n_expert; e += 256u) s_cnt[e] = 0u;
     barrier();
     for (uint i = tid; i < pc.n_entries; i += 256u) atomicAdd(s_cnt[PU32(pc.IDS).v[i]], 1u);

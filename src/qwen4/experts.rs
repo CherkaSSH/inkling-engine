@@ -36,10 +36,14 @@ const SEG_BYTES: usize = 1 << 30;
 /// Release a segment when MemAvailable drops below this.
 const MEM_FLOOR: usize = 1536 << 20;
 
-pub struct ExpertCache {
-    reader: Option<Box<UringReader>>,
+struct ShardReader {
+    file: usize,
     fd: i32,
-    /// pool segments with their first slot index (slots of later segments follow)
+    reader: Option<Box<UringReader>>,
+}
+
+pub struct ExpertCache {
+    readers: Vec<ShardReader>,
     segs: Vec<(VkBuffer, usize)>,
     /// slot base (GPU address, host pointer); a slot holds [gate|up planes][down planes]
     slots: Vec<(u64, *mut u8)>,
@@ -105,29 +109,40 @@ impl ExpertCache {
             }
             segs.push((b, first));
         }
-        let src = &m.expert_src[0];
-        let path = &m.files[src.file].path;
-        let cpath = CString::new(path.as_str()).unwrap_or_else(|_| die!("bad path {path}"));
-        let flags = libc::O_RDONLY | if direct_io { libc::O_DIRECT } else { 0 };
-        // SAFETY: plain open of a NUL-terminated path
-        let mut fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-        let mut direct = direct_io && fd >= 0;
-        if fd < 0 && direct_io {
-            // SAFETY: as above, without O_DIRECT
-            fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
-            direct = false;
+        let mut shard_files: Vec<usize> = Vec::new();
+        for s in &m.expert_src {
+            for fi in [s.gate.0, s.up.0, s.down.0] {
+                if !shard_files.contains(&fi) {
+                    shard_files.push(fi);
+                }
+            }
         }
-        if fd < 0 {
-            die!("qwen4exp: cannot open {path} for expert streaming");
-        }
-        let max_src = m.expert_src.iter().flat_map(|s| [&s.gate, &s.up, &s.down]).map(expert_bytes).max().unwrap();
-        let reader = UringReader::new(fd, direct, max_src);
+        let max_src = m.expert_src.iter().flat_map(|s| [&s.gate.1, &s.up.1, &s.down.1]).map(expert_bytes).max().unwrap();
+        let readers: Vec<ShardReader> = shard_files
+            .into_iter()
+            .map(|fi| {
+                let path = &m.files[fi].path;
+                let cpath = CString::new(path.as_str()).unwrap_or_else(|_| die!("bad path {path}"));
+                let flags = libc::O_RDONLY | if direct_io { libc::O_DIRECT } else { 0 };
+                // SAFETY: plain open of a NUL-terminated path
+                let mut fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+                let mut direct = direct_io && fd >= 0;
+                if fd < 0 && direct_io {
+                    // SAFETY: as above, without O_DIRECT
+                    fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+                    direct = false;
+                }
+                if fd < 0 {
+                    die!("qwen4exp: cannot open {path} for expert streaming");
+                }
+                ShardReader { file: fi, fd, reader: Some(UringReader::new(fd, direct, max_src)) }
+            })
+            .collect();
         let table = vk.alloc(hp.n_layer * 2 * hp.n_expert * 8, "qwen4 expert table", false);
         // SAFETY: fresh host-visible buffer; 0 marks uncached experts
         unsafe { std::ptr::write_bytes(table.host, 0, table.size) };
         Self {
-            reader: Some(reader),
-            fd,
+            readers,
             segs,
             pending: (0..n_slots).map(|_| AtomicI32::new(0)).collect(),
             owner: vec![(-1, -1); n_slots],
@@ -186,16 +201,23 @@ impl ExpertCache {
         }
     }
     /// The three read jobs (gate rows, up rows, down) of expert `e` of layer `il` into slot `s`.
-    fn jobs(&self, m: &Q4Model, il: usize, e: usize, s: usize, out: &mut Vec<IoJob>) {
+    fn shard_idx(&self, file: usize) -> usize {
+        self.readers.iter().position(|r| r.file == file).unwrap()
+    }
+
+    /// The three read jobs (gate rows, up rows, down) of expert `e` of layer `il` into slot `s`, routed per shard.
+    fn jobs(&self, m: &Q4Model, il: usize, e: usize, s: usize, out: &mut [Vec<IoJob>]) -> u64 {
         let src = &m.expert_src[il];
         let (gu, dn) = (&m.layers[il].exp_gu, &m.layers[il].exp_down);
         let host = self.slots[s].1;
         let cnt = &self.pending[s] as *const AtomicI32;
-        let job = |t: &GgufTensor, g: &GpuMat, base: *mut u8, row0: usize| {
+        let mut bytes = 0u64;
+        let mut push_job = |fi: usize, t: &GgufTensor, g: &GpuMat, base: *mut u8, row0: usize| {
             let (rq, rs, rh) = row_planes(g);
             let eb = expert_bytes(t);
+            bytes += eb as u64;
             // SAFETY (pointer math only): row0 rows into planes that lie inside this slot
-            IoJob {
+            out[self.shard_idx(fi)].push(IoJob {
                 file_off: (t.file_offset + e * eb) as u64,
                 nbytes: eb,
                 ty: t.ty,
@@ -207,11 +229,12 @@ impl ExpertCache {
                 dst_h: base.wrapping_add((g.es_q + g.es_s) as usize + row0 * rh),
                 raw_copy: is_raw_copy_type(t.ty, false),
                 pending_counter: cnt,
-            }
+            });
         };
-        out.push(job(&src.gate, gu, host, 0));
-        out.push(job(&src.up, gu, host, src.gate.ne[1] as usize));
-        out.push(job(&src.down, dn, host.wrapping_add(self.gu_bytes), 0));
+        push_job(src.gate.0, &src.gate.1, gu, host, 0);
+        push_job(src.up.0, &src.up.1, gu, host, src.gate.1.ne[1] as usize);
+        push_job(src.down.0, &src.down.1, dn, host.wrapping_add(self.gu_bytes), 0);
+        bytes
     }
 
     /// Least recently used slot not touched at `tick` and not being filled (empty slots first).
@@ -222,7 +245,7 @@ impl ExpertCache {
     }
 
     /// Give slot `s` to expert `e` of layer `il` and queue its reads.
-    fn assign(&mut self, m: &Q4Model, il: usize, e: usize, s: usize, last_use: u64, jobs: &mut Vec<IoJob>) {
+    fn assign(&mut self, m: &Q4Model, il: usize, e: usize, s: usize, last_use: u64, jobs: &mut [Vec<IoJob>]) {
         let (ol, oe) = self.owner[s];
         if ol >= 0 {
             self.slot_of[ol as usize][oe as usize] = -1;
@@ -233,16 +256,17 @@ impl ExpertCache {
         self.last_use[s] = last_use;
         self.slot_of[il][e] = s as i32;
         self.pending[s].store(3, Ordering::Relaxed);
-        self.jobs(m, il, e, s, jobs);
-        self.stats.bytes_io += jobs[jobs.len() - 3..].iter().map(|j| j.nbytes as u64).sum::<u64>();
+        self.stats.bytes_io += self.jobs(m, il, e, s, jobs);
     }
 
     /// Poll io_uring completions and publish any finished prefetches into the GPU slot table.
     pub fn publish_ready(&mut self) {
-        if let Some(r) = self.reader.as_mut()
-            && r.use_uring
-        {
-            r.poll();
+        for sr in &mut self.readers {
+            if let Some(r) = sr.reader.as_mut()
+                && r.use_uring
+            {
+                r.poll();
+            }
         }
         let mut i = 0;
         while i < self.unpublished.len() {
@@ -296,7 +320,7 @@ impl ExpertCache {
             self.trim();
         }
         let tick = self.tick;
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<Vec<IoJob>> = vec![Vec::new(); self.readers.len()];
         let mut wait: Vec<*const AtomicI32> = Vec::new();
         // pin hits first so this call cannot evict them
         for &e in ids {
@@ -316,7 +340,9 @@ impl ExpertCache {
             if s < 0 {
                 let v = self.victim(tick).or_else(|| {
                     // every free slot is still being filled by a prefetch: let those land
-                    self.reader.as_mut().unwrap().drain_all();
+                    for sr in &mut self.readers {
+                        sr.reader.as_mut().unwrap().drain_all();
+                    }
                     self.victim(tick)
                 });
                 let v = v.unwrap_or_else(|| die!("qwen4exp: expert cache of {} slots is too small for one layer", self.slots.len()));
@@ -329,13 +355,46 @@ impl ExpertCache {
                 wait.push(&self.pending[s as usize]);
             }
         }
-        let r = self.reader.as_mut().unwrap();
         let (mut io, mut rep) = (0.0, 0.0);
-        if r.use_uring {
-            r.enqueue(&jobs, false);
-            r.wait_for(&wait, &mut io, &mut rep);
-        } else {
-            r.run_batch_fallback(&jobs, &mut io, &mut rep);
+        for (sr, sj) in self.readers.iter_mut().zip(&jobs) {
+            if sj.is_empty() {
+                continue;
+            }
+            let r = sr.reader.as_mut().unwrap();
+            if r.use_uring {
+                r.enqueue(sj, false);
+            } else {
+                r.run_batch_fallback(sj, &mut io, &mut rep);
+            }
+        }
+        // Wait until every demanded slot's pending counter reaches zero.
+        // When all three expert tensors of layer `il` live in one shard (the common case), use blocking wait_all.
+        let has_pending = |w: &[*const AtomicI32]| w.iter().any(|&p| unsafe { (*p).load(Ordering::Acquire) } > 0);
+        if has_pending(&wait) {
+            let src = &m.expert_src[il];
+            if src.gate.0 == src.up.0 && src.up.0 == src.down.0 {
+                let idx = self.shard_idx(src.gate.0);
+                let r = self.readers[idx].reader.as_mut().unwrap();
+                if r.use_uring {
+                    r.wait_for(&wait, &mut io, &mut rep);
+                }
+            }
+            while has_pending(&wait) {
+                let mut any_uring = false;
+                for sr in &mut self.readers {
+                    let r = sr.reader.as_mut().unwrap();
+                    if r.use_uring {
+                        any_uring = true;
+                        r.poll();
+                    }
+                }
+                if !any_uring {
+                    break;
+                }
+                if has_pending(&wait) {
+                    std::thread::yield_now();
+                }
+            }
         }
         for &e in ids {
             let e = e as usize;
@@ -352,13 +411,14 @@ impl ExpertCache {
     /// Start reading the predicted experts `ids` of layer `il` without waiting (at most `max` of them). Slots
     /// touched by the current `ensure` are never taken, so the GPU work recorded for it stays valid.
     pub fn prefetch(&mut self, m: &Q4Model, il: usize, ids: &[u32], max: usize) {
-        let r = self.reader.as_mut().unwrap();
-        if !r.use_uring {
+        if !self.readers.iter().all(|sr| sr.reader.as_ref().unwrap().use_uring) {
             return;
         }
-        r.poll();
+        for sr in &mut self.readers {
+            sr.reader.as_mut().unwrap().poll();
+        }
         let tick = self.tick;
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<Vec<IoJob>> = vec![Vec::new(); self.readers.len()];
         let mut issued = 0usize;
         for &e in ids {
             if issued >= max {
@@ -376,7 +436,11 @@ impl ExpertCache {
             self.stats.prefetch_issued += 1;
             issued += 1;
         }
-        self.reader.as_mut().unwrap().enqueue(&jobs, true);
+        for (sr, sj) in self.readers.iter_mut().zip(&jobs) {
+            if !sj.is_empty() {
+                sr.reader.as_mut().unwrap().enqueue(sj, true);
+            }
+        }
     }
 
     /// Update online (il -> il+1) expert transition counts from observed routed sets.
@@ -457,7 +521,9 @@ impl ExpertCache {
             return;
         }
         // no read may still target the segment; the GPU is idle at ensure time
-        self.reader.as_mut().unwrap().drain_all();
+        for sr in &mut self.readers {
+            sr.reader.as_mut().unwrap().drain_all();
+        }
         for s in first..self.slots.len() {
             let (ol, oe) = self.owner[s];
             if ol >= 0 {
@@ -493,9 +559,11 @@ impl ExpertCache {
 
 impl Drop for ExpertCache {
     fn drop(&mut self) {
-        // the reader drains in-flight reads before the fd closes
-        self.reader = None;
-        // SAFETY: fd opened by `new`, closed once
-        unsafe { libc::close(self.fd) };
+        // each reader drains in-flight reads before its fd closes
+        for sr in &mut self.readers {
+            sr.reader = None;
+            // SAFETY: fd opened by `new`, closed once
+            unsafe { libc::close(sr.fd) };
+        }
     }
 }
