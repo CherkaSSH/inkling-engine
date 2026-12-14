@@ -77,53 +77,45 @@ pub fn cpt_to_byte(cpt: u32) -> Option<u8> {
 /// Split `text` with the pre-tokenizer regex and byte-encode each piece
 /// into GPT-2 byte-level UTF-8 (exact match with llama.cpp's `unicode_regex_split`).
 pub fn split_and_byte_encode(text: &str, pre: PreTokenizer) -> Vec<String> {
+    let mut out = Vec::new();
+    for_each_piece(text, pre, |piece| {
+        let mut enc = String::new();
+        byte_encode(piece, &mut enc);
+        out.push(enc);
+    });
+    out
+}
+
+pub(crate) fn byte_encode(piece: &str, enc: &mut String) {
+    let maps = &*BYTE_MAPS;
+    enc.clear();
+    enc.reserve(piece.len());
+    for b in piece.bytes() {
+        enc.push(maps.byte_to_char[b as usize]);
+    }
+}
+
+pub(crate) fn for_each_piece<'a>(text: &'a str, pre: PreTokenizer, mut emit: impl FnMut(&'a str)) {
     let re: &Regex = match pre {
         PreTokenizer::Gpt4o => &GPT4O_RE,
         PreTokenizer::Qwen35 => &QWEN35_RE,
     };
-    let maps = &*BYTE_MAPS;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    let len = text.len();
-    while pos < len {
-        match re.find_from_pos(text, pos) {
-            Ok(Some(m)) => {
-                if m.start() > pos {
-                    // Emit any unmatched prefix verbatim (matches llama.cpp fallback)
-                    let mut enc = String::with_capacity((m.start() - pos) * 2);
-                    for &b in &text.as_bytes()[pos..m.start()] {
-                        enc.push(maps.byte_to_char[b as usize]);
-                    }
-                    out.push(enc);
-                }
-                if m.end() > m.start() {
-                    let mut enc = String::with_capacity((m.end() - m.start()) * 2);
-                    for &b in &text.as_bytes()[m.start()..m.end()] {
-                        enc.push(maps.byte_to_char[b as usize]);
-                    }
-                    out.push(enc);
-                    pos = m.end();
-                } else {
-                    // Zero-width guard: advance by one UTF-8 character
-                    let ch = text[pos..].chars().next().unwrap();
-                    let next = pos + ch.len_utf8();
-                    let mut enc = String::with_capacity(8);
-                    for &b in &text.as_bytes()[pos..next] {
-                        enc.push(maps.byte_to_char[b as usize]);
-                    }
-                    out.push(enc);
-                    pos = next;
-                }
-            }
-            _ => {
-                let mut enc = String::with_capacity((len - pos) * 2);
-                for &b in &text.as_bytes()[pos..len] {
-                    enc.push(maps.byte_to_char[b as usize]);
-                }
-                out.push(enc);
-                break;
-            }
+    let mut pos = 0;
+    while pos < text.len() {
+        let Ok(Some(m)) = re.find_from_pos(text, pos) else {
+            emit(&text[pos..]);
+            break;
+        };
+        if m.start() > pos {
+            emit(&text[pos..m.start()]);
+        }
+        if m.end() > m.start() {
+            emit(m.as_str());
+            pos = m.end();
+        } else {
+            let next = pos + text[pos..].chars().next().unwrap().len_utf8();
+            emit(&text[pos..next]);
+            pos = next;
         }
     }
-    out
 }

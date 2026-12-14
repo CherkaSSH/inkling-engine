@@ -7,11 +7,95 @@ use crate::sampler::Sampler;
 use crate::suffix::SuffixProposer;
 use crate::util::now_s;
 
-/// Draft source for speculative decoding. The suffix proposer must already hold the prompt (`reset`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DraftOptions {
+    pub vocab: usize,
+    pub auto: bool,
+}
+
+/// Projection rows are independent. Retain the chunk straddling a checkpoint's
+/// first visible key; a zero-sized window denotes unrestricted attention.
+pub(crate) fn draft_chunk_visible(chunk_end: usize, checkpoint: usize, window: usize) -> bool {
+    window == 0 || chunk_end > checkpoint.saturating_sub(window)
+}
+
+/// Estimate seconds per emitted token for each neural draft budget. A rejected
+/// draft still earns the target's bonus token. Include drafting AND verification.
+pub(crate) struct DraftBudget {
+    max: usize,
+    rounds: usize,
+    costs: [f64; DFlash::MAX_DRAFT + 1],
+}
+
+impl DraftBudget {
+    pub(crate) fn new(max: usize) -> Self {
+        Self { max, rounds: 0, costs: [0.0; DFlash::MAX_DRAFT + 1] }
+    }
+
+    pub(crate) fn next(&mut self, requested: usize, accepted: usize, elapsed: f64, fallback: usize) -> usize {
+        let cost = elapsed.max(1e-9) / (accepted + 1) as f64;
+        let old = &mut self.costs[requested];
+        *old = if *old == 0.0 { cost } else { 0.75 * *old + 0.25 * cost };
+        self.rounds += 1;
+        if self.rounds < 3 || self.rounds.is_multiple_of(8) {
+            return fallback;
+        }
+        // Try each length once, then periodically re-probe as the workload changes.
+        if self.rounds % 8 == 7 {
+            return 1 + (self.rounds / 8) % self.max;
+        }
+        (1..=self.max).min_by(|&a, &b| self.costs[a].total_cmp(&self.costs[b])).unwrap()
+    }
+}
+
+/// A hybrid drafter attempts prompt lookup before paying for neural proposals.
 pub enum Drafter<'a> {
     Dspark(&'a mut Dspark),
-    Dflash(&'a mut DFlash),
+    Dflash(&'a mut DFlash, Option<&'a mut SuffixProposer>),
     Suffix(&'a mut SuffixProposer),
+}
+
+impl<'a> Drafter<'a> {
+    pub fn prepare(
+        ds: Option<&'a mut Dspark>,
+        df: Option<&'a mut DFlash>,
+        mut suffix: Option<&'a mut SuffixProposer>,
+        opts: DraftOptions,
+        ids: &[i32],
+        append: bool,
+    ) -> Option<Self> {
+        if let Some(d) = ds {
+            return Some(Self::Dspark(d));
+        }
+        if let Some(sp) = &mut suffix {
+            if append {
+                sp.extend(ids);
+            } else {
+                sp.reset(ids);
+            }
+        }
+        if let Some(d) = df {
+            d.reset_adaptive();
+            d.set_draft_auto(opts.auto);
+            d.set_draft_vocab(opts.vocab, ids);
+            Some(Self::Dflash(d, suffix))
+        } else {
+            suffix.map(Self::Suffix)
+        }
+    }
+
+    fn observe(&mut self, ids: &[i32]) {
+        match self {
+            Self::Dflash(df, sp) => {
+                df.observe_tokens(ids);
+                if let Some(sp) = sp {
+                    sp.extend(ids);
+                }
+            }
+            Self::Suffix(sp) => sp.extend(ids),
+            Self::Dspark(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,24 +130,23 @@ where
     F: FnMut(i32, &[f32]) -> bool,
     C: FnMut(usize, &[i32], usize, usize),
 {
-    let mut r = DecodeResult {
-        last_logits: initial_logits[..n_vocab].to_vec(),
-        ..Default::default()
-    };
+    let mut r = DecodeResult::default();
+    let initial_logits = &initial_logits[..n_vocab];
     if max_tokens == 0 {
+        r.last_logits = initial_logits.to_vec();
         r.hit_length = true;
         return r;
     }
 
     let Some(mut drafter) = drafter else {
-        let mut lg = r.last_logits.clone();
+        let mut lg = initial_logits;
         loop {
-            let next = sm.sample(&lg);
+            let next = sm.sample(lg);
             if next == eos || next == end_sampling {
                 break;
             }
             r.generated += 1;
-            if !on_token(next, &lg) {
+            if !on_token(next, lg) {
                 break;
             }
             if r.generated >= max_tokens {
@@ -75,32 +158,28 @@ where
                 break;
             }
             let p0 = e.pos;
-            let new_lg = e.forward(m, &[next], false);
-            lg.copy_from_slice(&new_lg[..n_vocab]);
+            e.forward(m, &[next], false);
+            lg = e.out_logits_slice(n_vocab);
             on_commit(p0, &[next], 1, 0);
         }
-        r.last_logits = lg;
+        r.last_logits = lg.to_vec();
         return r;
     };
 
-    let mut lg = r.last_logits.clone();
-    let mut anchor = sm.sample(&lg);
+    let mut anchor = sm.sample(initial_logits);
     if anchor == eos || anchor == end_sampling {
+        r.last_logits = initial_logits.to_vec();
         return r;
     }
     r.generated += 1;
-    if !on_token(anchor, &lg) {
+    if !on_token(anchor, initial_logits) {
+        r.last_logits = initial_logits.to_vec();
         return r;
     }
-    if let Drafter::Suffix(sp) = &mut drafter {
-        sp.push(anchor);
-    }
-    if r.generated >= max_tokens {
+    drafter.observe(&[anchor]);
+    if r.generated >= max_tokens || e.pos >= e.n_ctx {
         r.hit_length = true;
-        return r;
-    }
-    if e.pos >= e.n_ctx {
-        r.hit_length = true;
+        r.last_logits = initial_logits.to_vec();
         return r;
     }
 
@@ -109,36 +188,46 @@ where
     let mut draws: Vec<DsparkDraw> = Vec::with_capacity(Dspark::MAX_DRAFT);
     let mut uniforms = [0.0f32; Dspark::MAX_DRAFT];
     let mut pend_dflash_inj: Option<(u64, u32, i32, i32)> = None;
+    let mut last_off;
     loop {
         let room_ctx = e.n_ctx.saturating_sub(e.pos + 1);
         let room_gen = max_tokens.saturating_sub(r.generated);
         let limit = draft_n.min(room_ctx).min(room_gen.saturating_sub(1));
+        dt.clear();
         let k = match &mut drafter {
             Drafter::Dspark(_) => limit,
-            Drafter::Dflash(d) => d.draft_len(limit),
+            Drafter::Dflash(d, sp) => {
+                if let Some(sp) = sp {
+                    sp.propose_copy(limit, &mut dt);
+                }
+                if dt.is_empty() { d.draft_len(limit) } else { dt.len() }
+            }
             Drafter::Suffix(sp) => {
                 // all_logits verify takes <= NT tokens including the anchor
                 sp.propose(limit.min(Engine::NT - 1), &mut dt);
                 dt.len()
             }
         };
+        let copy = !dt.is_empty();
         let p0 = e.pos;
         let t_step = now_s();
+        // Copy proposals skip the network, but the next target call overwrites the taps.
+        if (k == 0 || copy)
+            && let Some((taps, stride, ip, n_commit)) = pend_dflash_inj.take()
+            && let Drafter::Dflash(d, _) = &mut drafter
+        {
+            d.inject(e, taps, stride, ip, n_commit);
+        }
         if k == 0 {
-            if let Some((taps, stride, ip, n_commit)) = pend_dflash_inj.take()
-                && let Drafter::Dflash(d) = &mut drafter
-            {
-                d.inject(e, taps, stride, ip, n_commit);
-            }
-            let new_lg = e.forward(m, &[anchor], false);
-            lg.copy_from_slice(&new_lg[..n_vocab]);
+            e.forward(m, &[anchor], false);
+            last_off = 0;
             match &mut drafter {
                 Drafter::Dspark(d) => {
                     let taps = e.taps_addr();
                     let stride = e.tap_stride();
                     d.inject(e, taps, stride, p0 as i32, 1);
                 }
-                Drafter::Dflash(d) => {
+                Drafter::Dflash(d, _) => {
                     let taps = e.taps_addr();
                     let stride = e.tap_stride();
                     d.inject(e, taps, stride, p0 as i32, 1);
@@ -147,17 +236,16 @@ where
                 Drafter::Suffix(_) => {}
             }
             on_commit(p0, &[anchor], 1, 0);
-            anchor = sm.sample(&lg);
+            let lg = e.out_logits_slice(n_vocab);
+            anchor = sm.sample(lg);
             if anchor == eos || anchor == end_sampling {
                 break;
             }
             r.generated += 1;
-            if !on_token(anchor, &lg) {
+            if !on_token(anchor, lg) {
                 break;
             }
-            if let Drafter::Suffix(sp) = &mut drafter {
-                sp.push(anchor);
-            }
+            drafter.observe(&[anchor]);
             if r.generated >= max_tokens {
                 r.hit_length = true;
                 break;
@@ -189,7 +277,8 @@ where
                     if stochastic { Some(&mut draws) } else { None },
                 );
             }
-            Drafter::Dflash(d) => {
+            Drafter::Dflash(_, _) if copy => {}
+            Drafter::Dflash(d, _) => {
                 if stochastic {
                     for u in uniforms.iter_mut().take(k) {
                         *u = sm.next_uniform();
@@ -211,14 +300,14 @@ where
             Drafter::Suffix(_) => {}
         }
         // suffix drafts are deterministic proposals (no draw distribution)
-        let use_draws = stochastic && !matches!(drafter, Drafter::Suffix(_));
+        let use_draws = stochastic && !copy;
         vt.clear();
         vt.push(anchor);
         vt.extend_from_slice(&dt[..k]);
 
-        let all_lg_vec = e.forward(m, &vt, true).to_vec();
+        let all_lg = e.forward(m, &vt, true);
         let (n_acc, bonus) = sm.verify_draft(
-            &all_lg_vec,
+            all_lg,
             n_vocab,
             &dt[..k],
             if use_draws { Some(&draws[..k]) } else { None },
@@ -234,7 +323,7 @@ where
                 break;
             }
             r.generated += 1;
-            if !on_token(dt[s], &all_lg_vec[s * n_vocab..(s + 1) * n_vocab]) {
+            if !on_token(dt[s], &all_lg[s * n_vocab..(s + 1) * n_vocab]) {
                 stop_at = Some(s);
                 break;
             }
@@ -254,20 +343,25 @@ where
                 let stride = e.tap_stride();
                 d.inject(e, taps, stride, p0 as i32, n_commit as i32);
             }
-            Drafter::Dflash(d) => {
+            Drafter::Dflash(d, sp) => {
                 let taps = e.taps_addr();
                 let stride = e.tap_stride();
                 pend_dflash_inj = Some((taps, stride, p0 as i32, n_commit as i32));
-                d.record(k, n_acc, now_s() - t_step);
+                if copy {
+                    if let Some(sp) = sp {
+                        sp.record(k, n_acc);
+                    }
+                } else {
+                    d.record(k, n_acc, now_s() - t_step);
+                }
             }
-            Drafter::Suffix(sp) => {
-                sp.record(k, n_acc);
-                // vt[0] (the anchor) is already in the history
-                sp.extend(&vt[1..n_commit]);
-            }
+            Drafter::Suffix(sp) => sp.record(k, n_acc),
         }
-        let last_off = (n_commit - 1) * n_vocab;
-        lg.copy_from_slice(&all_lg_vec[last_off..last_off + n_vocab]);
+        // The anchor is already in the history. Never learn rejected tokens.
+        drafter.observe(&vt[1..n_commit]);
+        // Drafter injection uses separate buffers. The target rows stay
+        // mapped until the next forward, including across a partial commit.
+        last_off = (n_commit - 1) * n_vocab;
 
         if stop_at.is_some() {
             break;
@@ -276,12 +370,10 @@ where
             break;
         }
         r.generated += 1;
-        if !on_token(bonus, &all_lg_vec[n_acc * n_vocab..(n_acc + 1) * n_vocab]) {
+        if !on_token(bonus, &e.out_logits_slice(last_off + n_vocab)[last_off..]) {
             break;
         }
-        if let Drafter::Suffix(sp) = &mut drafter {
-            sp.push(bonus);
-        }
+        drafter.observe(&[bonus]);
         if r.generated >= max_tokens {
             r.hit_length = true;
             break;
@@ -293,12 +385,12 @@ where
         anchor = bonus;
     }
     if let Some((taps, stride, ip, n_commit)) = pend_dflash_inj.take()
-        && let Drafter::Dflash(d) = &mut drafter
+        && let Drafter::Dflash(d, _) = &mut drafter
     {
         d.inject(e, taps, stride, ip, n_commit);
     }
 
-    r.last_logits = lg;
+    r.last_logits = e.out_logits_slice(last_off + n_vocab)[last_off..].to_vec();
     r
 }
 
@@ -396,4 +488,29 @@ pub fn warmup_engine(
         df_ref.reset();
     }
     m.moe_stats = Default::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DraftBudget, draft_chunk_visible};
+
+    #[test]
+    fn shorter_round_can_beat_higher_acceptance() {
+        let mut budget = DraftBudget::new(3);
+        budget.next(3, 3, 0.12, 3);
+        budget.next(1, 0, 0.04, 1);
+        assert_eq!(budget.next(2, 1, 0.04, 2), 2);
+        assert_eq!(budget.next(3, 3, 0.016, 3), 2);
+        assert_eq!(budget.next(3, 3, 0.016, 3), 3);
+    }
+
+    #[test]
+    fn retain_boundary_chunk_for_each_checkpoint() {
+        let retained = |end, win| (1..=32).filter(|i| draft_chunk_visible(i * 1024, end, win)).collect::<Vec<_>>();
+        assert_eq!(retained(32768, 2048), [31, 32]);
+        assert_eq!(retained(32767, 2048), [30, 31, 32]);
+        assert!(draft_chunk_visible(1024, 1024, 2048));
+        assert!(draft_chunk_visible(1024, 32768, 0));
+        assert!(draft_chunk_visible(15360, 16384, 2048));
+    }
 }

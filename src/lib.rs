@@ -14,6 +14,7 @@ mod route_tests;
 pub mod sampler;
 pub mod server;
 pub mod shaders;
+pub mod shortlist;
 pub mod st_weights;
 pub mod suffix;
 pub mod tokenizer;

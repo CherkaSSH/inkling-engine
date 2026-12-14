@@ -12,6 +12,7 @@ use crate::gguf::T_Q8_0;
 use crate::model::GpuMat;
 use crate::qwen4::engine::Q4Engine;
 use crate::qwen4::model::Q4Model;
+use crate::shortlist::{DraftHead, DraftRows, GATHER_SHADER};
 use crate::st_weights::{SafetensorsFile, StDtype, StTensor, WAlloc};
 use crate::util::{as_bytes, bf16_to_f32, now_s};
 use crate::vk::{VkBuffer, VkContext, VkPipeline};
@@ -261,6 +262,8 @@ pub struct Q4DFlash {
     read_buf: VkBuffer,
     pub t_inject_s: f64,
     pub t_draft_s: f64,
+    /// optional draft-vocabulary shortlist over `head`
+    vocab: DraftHead,
 }
 
 impl Q4DFlash {
@@ -540,6 +543,7 @@ impl Q4DFlash {
             read_buf,
             t_inject_s: 0.0,
             t_draft_s: 0.0,
+            vocab: DraftHead::new(head, n_vocab),
         }
     }
 
@@ -649,6 +653,10 @@ impl Q4DFlash {
         }
     }
 
+    pub(crate) fn needs_chunk(&self, chunk_end: usize, prompt_end: usize) -> bool {
+        crate::generate::draft_chunk_visible(chunk_end, prompt_end, self.swa_window)
+    }
+
     /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
     pub fn inject(&mut self, e: &mut Q4Engine, pos0: usize, n: usize) {
         if n == 0 {
@@ -700,7 +708,13 @@ impl Q4DFlash {
             }
         }
 
+        // draft-vocabulary shortlist: compact head rows (stale rows refreshed first in this submission)
+        let short = self.vocab.prepare(&self.vk);
         let cb = self.vk.begin(true);
+        if let Some(DraftRows { gather: Some(g), gather_groups, .. }) = short {
+            let pipe = e.pipe(GATHER_SHADER, 0, 16);
+            self.dispatch(cb, &pipe, &g, gather_groups, 1, 1, true);
+        }
         if inj_n > 0 {
             if inj_n > e.max_t {
                 die!("q4 dflash::inject: n={inj_n} > max_t {}", e.max_t);
@@ -786,25 +800,26 @@ impl Q4DFlash {
         self.dispatch(cb, &pipe, &npf, nd as u32, 1, 1, true);
         let sel = self.sel_proj;
         self.mvq_run(e, cb, &sel, self.b_hid_q, be, self.b_hproj, self.selector_rank as u32, nd, false);
-        let head = self.head;
-        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, true);
+        let (head, n_rows) = short.map_or((self.head, self.n_vocab as u32), |s| (s.head, s.rows));
+        let topk_blocks = short.map_or(self.topk_blocks, |s| s.rows.div_ceil(4096));
+        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, n_rows, nd, true);
         let tk0 = Topk16Push {
             in_val: self.b_base_logits,
             in_idx: 0,
             out_val: self.b_topk_val,
             out_idx: self.b_topk_idx,
-            n_items: self.n_vocab as u32,
-            n_blocks: self.topk_blocks,
+            n_items: n_rows,
+            n_blocks: topk_blocks,
         };
         let pipe = e.pipe("dflash_topk16_p0", 0, 16);
-        self.dispatch(cb, &pipe, &tk0, self.topk_blocks, nd as u32, 1, true);
+        self.dispatch(cb, &pipe, &tk0, topk_blocks, nd as u32, 1, true);
         let tk1 = Topk16Push {
             in_val: self.b_topk_val,
             in_idx: self.b_topk_idx,
             out_val: self.b_top_val,
             out_idx: self.b_top_idx,
-            n_items: self.topk_blocks * Self::TOP_K as u32,
-            n_blocks: self.topk_blocks,
+            n_items: topk_blocks * Self::TOP_K as u32,
+            n_blocks: topk_blocks,
         };
         let pipe = e.pipe("dflash_topk16_p1", 0, 16);
         self.dispatch(cb, &pipe, &tk1, 1, nd as u32, 1, false);
@@ -832,7 +847,14 @@ impl Q4DFlash {
         let mut ph = vec![0.0f32; rank];
         for slot in 0..nd {
             let tvals = &top_val[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
-            let tidxs = &top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
+            // candidates as vocabulary IDs (shortlist rows map back before the selector)
+            let mut tidxs = [0u32; Self::TOP_K];
+            tidxs.copy_from_slice(&top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K]);
+            if short.is_some() {
+                for t in &mut tidxs {
+                    *t = self.vocab.token(*t);
+                }
+            }
             let hp = &h_proj[slot * rank..(slot + 1) * rank];
             for (r, v) in ph.iter_mut().enumerate() {
                 *v = row(pred, prev_tok, r) * hp[r];
@@ -854,5 +876,29 @@ impl Q4DFlash {
         }
         self.t_draft_s += now_s() - t0;
         out_toks
+    }
+}
+
+/// Draft-vocabulary shortlist (see `crate::shortlist`): drafts project onto at most `limit` rows of the target
+/// LM head; the target still verifies with its full head.
+impl Q4DFlash {
+    /// Call at prompt start: `limit` rows (0 = full head, no per-step overhead), refilled from `prompt`.
+    pub fn set_draft_vocab(&mut self, limit: usize, prompt: &[i32]) {
+        self.vocab.set(limit, prompt);
+    }
+
+    /// Call with every committed token after the prompt (coverage guard, frequency prior, row inserts).
+    pub fn observe_tokens(&mut self, tokens: &[i32]) {
+        self.vocab.observe(tokens);
+    }
+
+    /// Add a tokenized corpus to the frequency prior (any time; takes effect at the next `set_draft_vocab`).
+    pub fn seed_draft_vocab(&mut self, tokens: &[i32]) {
+        self.vocab.seed(tokens);
+    }
+
+    /// One-line shortlist state for logs.
+    pub fn draft_vocab_status(&self) -> String {
+        self.vocab.status()
     }
 }

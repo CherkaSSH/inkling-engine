@@ -13,7 +13,10 @@
 //!   --think          let the model think (default: empty <think></think> block)
 //!   --mtp PATH       native MTP sidecar GGUF (blk.{n_layer}.*): speculative decoding with MTP drafts
 //!   --draft-conf P   MTP confidence-gated early exit: stop chaining drafts when top-1 prob < P (default 0 = off)
-//!   --suffix         CPU prompt-lookup (n-gram suffix) drafting before MTP fallback (lossless; works with or without --mtp)
+//!   --suffix         CPU prompt lookup alone or before DFlash2 / MTP
+//!   --draft-vocab N  restrict only neural draft projections to a dynamic vocabulary
+//!   --draft-auto     adapt the draft cap using measured seconds per output token
+//!   --ple PATH       replace the dedicated n-gram shard (e.g. BF16 instead of Q8_0)
 //!   --draft N        most MTP drafts per step (default 6; adapts per step to the accepted length; 0 = plain decoding)
 //!   --draft-full-head  MTP drafts read the target LM head (default: a Q4_K copy, half the bytes)
 //!   --ubatch N       prompt tokens per forward pass (default 512)
@@ -37,7 +40,9 @@ use crate::qwen4::dflash::Q4DFlash;
 use crate::qwen4::engine::Q4Engine;
 use crate::qwen4::model::{Q4Model, Q4Options};
 use crate::sampler::SamplerParams;
-use crate::server::{Q4ServerConfig, ServerOptions, run_server_qwen4};
+use crate::generate::DraftOptions;
+use super::{DraftConfig, DraftPlan};
+use crate::server::{ServerOptions, run_server_qwen4};
 use crate::tokenizer::Tokenizer;
 use crate::util::now_s;
 use crate::vk::VkContext;
@@ -69,6 +74,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut dflash_dir = String::new();
     let mut dflash_q4 = false;
     let mut use_suffix = false;
+    let mut draft_opts = DraftOptions::default();
     let mut draft_k = 6usize;
     let mut i = 1;
     while i < argv.len() {
@@ -83,6 +89,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
                 next();
             }
             "--ids" => ids_path = next(),
+            "--ple" => opts.ple = Some(expand_tilde(&next())),
             "-p" => prompt = next(),
             "-f" => {
                 let f = expand_tilde(&next());
@@ -169,6 +176,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
                 draft_conf = s.parse().unwrap_or_else(|_| die!("--draft-conf: bad float {s}"));
             }
             "--suffix" => use_suffix = true,
+            "--draft-auto" => draft_opts.auto = true,
+            "--draft-vocab" => draft_opts.vocab = num(next()),
             "--draft-full-head" => opts.draft_full_head = true,
             "-v" | "--no-warmup" => {}
             _ => die!("qwen4exp: unknown option {a}"),
@@ -180,6 +189,9 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     opts.mem_cap_bytes = mem_cap_bytes;
     opts.no_mtp = !dflash_dir.is_empty() && opts.mtp.is_none();
     let m = Q4Model::load(model_path, vk.clone(), true, opts);
+    if (draft_opts.auto || draft_opts.vocab > 0) && (draft_k == 0 || (dflash_dir.is_empty() && m.mtp.is_none())) {
+        die!("--draft-auto and --draft-vocab require DFlash2 or MTP and nonzero --draft");
+    }
     let diff = (m.gpu_bytes as f64 - m.est_bytes as f64).abs() / m.gpu_bytes.max(1) as f64;
     eprintln!(
         "qwen4exp: GPU weights {} B, estimate {} B ({:.3}% apart), Vulkan heap allocated {} B",
@@ -205,6 +217,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     if route_tail_skip > 0.0 {
         eprintln!("qwen4exp: --route-tail-skip {route_tail_skip} enabled (LOSSY: dropping routed experts with weight < {route_tail_skip})");
     }
+    let cfg = DraftConfig { k: draft_k, confidence: draft_conf, suffix: use_suffix, opts: draft_opts };
     if !serve.is_empty() {
         let (host, port_s) = match serve.rsplit_once(':') {
             Some((h, p)) => (if h.is_empty() { "127.0.0.1" } else { h }, p),
@@ -238,13 +251,13 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             sp,
             max_tokens: n_gen,
             draft_n: draft_k,
+            draft_opts,
             suffix: use_suffix,
             cache_slots: 0,
             idle_unload_s: 0,
             warmup: false,
         };
-        let qcfg = Q4ServerConfig { draft_k, draft_conf, use_suffix };
-        return run_server_qwen4(m, e, dflash, tok, sopt, qcfg);
+        return run_server_qwen4(m, e, dflash, tok, sopt, draft_conf);
     }
     if !chat.is_empty() {
         let ub = ubatch.clamp(1, 4096);
@@ -260,7 +273,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             e.set_trace(&trace_path);
         }
         eprintln!("qwen4exp: Vulkan heap allocated {:.2} GiB", vk.allocated() as f64 / (1u64 << 30) as f64);
-        return run_chat(&m, &mut e, dflash.as_mut(), &chat, if n_gen > 0 { n_gen } else { 1024 }, think, draft_k, draft_conf, use_suffix);
+        return run_chat(&m, &mut e, dflash.as_mut(), &chat, if n_gen > 0 { n_gen } else { 1024 }, think, cfg);
     }
     let tok = (!prompt.is_empty() || n_gen > 0).then(|| Tokenizer::load(&m.files[0]));
     let ids: Vec<i32> = if !ids_path.is_empty() {
@@ -299,9 +312,12 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         return spec_selftest(&m, &mut e, &ids, n_gen.max(16), spec_k);
     }
     let t0 = now_s();
-    let logits = forward_with_dflash(&m, &mut e, dflash.as_mut(), &ids, 0);
+    let logits = e.forward_with_dflash(&m, dflash.as_mut(), &ids, 0);
     let dt = now_s() - t0;
     eprintln!("qwen4exp: prompt {} tok in {:.3} s ({:.1} tok/s){}", ids.len(), dt, ids.len() as f64 / dt, e.expert_report());
+    if profile && m.hp.ple.is_some() {
+        eprintln!("qwen4exp: PLE lookup {:.2} ms (includes overlapped work)", e.ple_s * 1e3);
+    }
     if !logits_path.is_empty() {
         let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(&logits_path, bytes).unwrap_or_else(|err| die!("--logits {logits_path}: {err}"));
@@ -314,7 +330,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         e.enable_profile();
     }
     let mut pos = ids.len();
-    let st = decode(&m, &mut e, dflash.as_mut(), logits, &ids, &mut pos, n_gen, draft_k, draft_conf, use_suffix, &|_| false, &mut |t| {
+    let st = decode(&m, &mut e, dflash.as_mut(), logits, &ids, &mut pos, n_gen, cfg, &|_| false, &mut |t| {
         out.push(t);
         if let Some(tk) = tok.as_ref() {
             use std::io::Write;
@@ -332,6 +348,10 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             e.expert_report()
         );
         println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+        if draft_opts.vocab != 0 {
+            let status = dflash.as_ref().map_or_else(|| e.draft_vocab_status(), Q4DFlash::draft_vocab_status);
+            eprintln!("draft vocab: {status}");
+        }
         if profile {
             eprint!("{}", e.profile_report());
         }
@@ -347,7 +367,7 @@ fn expand_tilde(p: &str) -> String {
 }
 
 fn argmax(v: &[f32]) -> i32 {
-    v.iter().enumerate().fold(0usize, |b, (i, &x)| if x > v[b] { i } else { b }) as i32
+    if v.first().is_some_and(|x| x.is_nan()) { 0 } else { crate::sampler::argmax(v) }
 }
 
 /// Parse memory budget size like "22.5G", "23000M", "22GiB", or plain MiB integer into bytes.
@@ -383,21 +403,6 @@ fn mem_report() -> String {
     )
 }
 
-/// Run `forward` in `e.max_t`-sized chunks, injecting DFlash2 target taps after each chunk when enabled.
-fn forward_with_dflash(m: &Q4Model, e: &mut Q4Engine, dflash: Option<&mut Q4DFlash>, ids: &[i32], pos0: usize) -> Vec<f32> {
-    let Some(df) = dflash else {
-        return e.forward(m, ids, pos0);
-    };
-    let mut logits = Vec::new();
-    let mut p = pos0;
-    for chunk in ids.chunks(e.max_t) {
-        logits = e.forward(m, chunk, p);
-        df.inject(e, p, chunk.len());
-        p += chunk.len();
-    }
-    logits
-}
-
 /// Multi-turn greedy chat (ChatML). `path`: one user message per line (`\n` escapes a newline), `-` = stdin.
 /// Each reply runs until `<|im_end|>` or `max_new` tokens; the KV cache and recurrent state carry across turns.
 #[allow(clippy::too_many_arguments)]
@@ -408,9 +413,7 @@ fn run_chat(
     path: &str,
     max_new: usize,
     think: bool,
-    draft_k: usize,
-    draft_conf: f32,
-    use_suffix: bool,
+    cfg: DraftConfig,
 ) -> i32 {
     use std::io::{BufRead, Write};
     let tok = Tokenizer::load(&m.files[0]);
@@ -439,30 +442,38 @@ fn run_chat(
         };
         let text = format!("{head}<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n{gen_prefix}");
         let ids = tok.encode(&text, true);
-        if pos + ids.len() + max_new > e.n_ctx {
-            die!("qwen4exp: turn {turn}: context full ({} + {} + {max_new} > {})", pos, ids.len(), e.n_ctx);
+        if pos + ids.len() + max_new >= e.n_ctx {
+            die!("qwen4exp: turn {turn}: no room for reply and closing token ({} + {} + {max_new} + 1 > {})", pos, ids.len(), e.n_ctx);
         }
         e.reset_expert_stats();
         let t0 = now_s();
-        let logits = forward_with_dflash(m, e, dflash.as_deref_mut(), &ids, pos);
+        let logits = e.forward_with_dflash(m, dflash.as_deref_mut(), &ids, pos);
         pos += ids.len();
         let pp = now_s() - t0;
         eprintln!("[turn {turn}: prompt {} tok in {pp:.2} s ({:.1} tok/s){}]", ids.len(), ids.len() as f64 / pp, e.expert_report());
         e.reset_expert_stats();
         let t0 = now_s();
         println!("### user\n{}\n### assistant", if msg.len() > 400 { format!("{}... [{} chars]", &msg[..msg.floor_char_boundary(300)], msg.len()) } else { msg.clone() });
-        hist.extend_from_slice(&ids);
-        let turn_hist = hist.clone();
-        let st = decode(m, e, dflash.as_deref_mut(), logits, &turn_hist, &mut pos, max_new, draft_k, draft_conf, use_suffix, &|t| t == im_end || t == eos, &mut |t| {
-            hist.push(t);
+        let track = cfg.suffix || cfg.opts.vocab > 0;
+        if track {
+            hist.extend_from_slice(&ids);
+        }
+        let mut reply = Vec::new();
+        let st = decode(m, e, dflash.as_deref_mut(), logits, &hist, &mut pos, max_new, cfg, &|t| t == im_end || t == eos, &mut |t| {
+            if track {
+                reply.push(t);
+            }
             print!("{}", tok.decode(t));
             let _ = std::io::stdout().flush();
         });
         let n = st.tokens;
         // close the turn as the template does: the reply ends with <|im_end|>
         let close = tok.encode("<|im_end|>", true);
-        hist.extend_from_slice(&close);
-        forward_with_dflash(m, e, dflash.as_deref_mut(), &close, pos);
+        if track {
+            hist.extend_from_slice(&reply);
+            hist.extend_from_slice(&close);
+        }
+        e.forward_with_dflash(m, dflash.as_deref_mut(), &close, pos);
         pos += close.len();
         let dt = now_s() - t0;
         println!();
@@ -507,28 +518,6 @@ impl DecodeStats {
     }
 }
 
-/// CPU prompt-lookup (n-gram suffix) drafter: find the latest earlier occurrence of the last 3..=5 tokens
-/// in `hist` and return up to `max_k` following tokens.
-fn suffix_draft(hist: &[i32], max_k: usize, min_pat: usize) -> Option<Vec<i32>> {
-    let n = hist.len();
-    if n <= min_pat || max_k == 0 {
-        return None;
-    }
-    for pat_len in (min_pat..=5.min(n - 1)).rev() {
-        let pat = &hist[n - pat_len..n];
-        let max_start = n - pat_len - 1;
-        for s in (0..=max_start).rev() {
-            if &hist[s..s + pat_len] == pat {
-                let start = s + pat_len;
-                let end = (start + max_k).min(n);
-                if end > start {
-                    return Some(hist[start..end].to_vec());
-                }
-            }
-        }
-    }
-    None
-}
 
 /// Greedy decoding from `logits` (the prediction for position `*pos`) until `stop` or `max_new` tokens. Every emitted
 /// token is run through the trunk (so `*pos` ends past them); a stop token is neither emitted nor run.
@@ -543,16 +532,12 @@ fn decode(
     prompt_hist: &[i32],
     pos: &mut usize,
     max_new: usize,
-    draft_k: usize,
-    draft_conf: f32,
-    use_suffix: bool,
+    cfg: DraftConfig,
     stop: &dyn Fn(i32) -> bool,
     emit: &mut dyn FnMut(i32),
 ) -> DecodeStats {
     let mut st = DecodeStats::default();
-    let k = draft_k.min(crate::qwen4::engine::MAX_VERIFY - 1);
-    let has_spec = (dflash.is_some() || m.mtp.is_some() || use_suffix) && k > 0;
-    if !has_spec {
+    if !cfg.enabled(m, e, dflash.is_some()) {
         while st.tokens < max_new {
             let next = argmax(&logits);
             if stop(next) {
@@ -560,7 +545,7 @@ fn decode(
             }
             emit(next);
             st.tokens += 1;
-            logits = forward_with_dflash(m, e, dflash.as_deref_mut(), &[next], *pos);
+            logits = e.forward_with_dflash(m, dflash.as_deref_mut(), &[next], *pos);
             *pos += 1;
         }
         return st;
@@ -570,61 +555,26 @@ fn decode(
     if stop(x) || max_new == 0 {
         return st;
     }
-    let mut hist = prompt_hist.to_vec();
-    hist.push(x);
     emit(x);
     st.tokens = 1;
     if st.tokens == max_new {
-        forward_with_dflash(m, e, dflash.as_deref_mut(), &[x], *pos);
+        e.forward_with_dflash(m, dflash.as_deref_mut(), &[x], *pos);
         *pos += 1;
         return st;
     }
-    // draft length adapts per step: one more after a fully accepted step, else one past the accepted prefix
-    let mut kc = k;
-    let get_drafts = |e: &mut Q4Engine,
-                      dflash: &mut Option<&mut Q4DFlash>,
-                      hist: &[i32],
-                      anchor: i32,
-                      pos0: usize,
-                      mtp_toks: &[i32],
-                      mtp_pos: usize,
-                      from_res: bool,
-                      kc: usize,
-                      st: &mut DecodeStats|
-     -> Vec<i32> {
-        if use_suffix
-            && let Some(d) = suffix_draft(hist, kc, if dflash.is_some() || m.mtp.is_some() { 5 } else { 3 })
-        {
-            st.suffix_steps += 1;
-            if dflash.is_none() && m.mtp.is_some() {
-                let td = now_s();
-                e.mtp_advance(m, mtp_toks, mtp_pos, from_res);
-                st.draft_s += now_s() - td;
-            }
-            return d;
-        }
-        if let Some(df) = dflash.as_deref_mut() {
-            let td = now_s();
-            let d = df.draft(m, e, anchor, pos0, kc);
-            st.draft_s += now_s() - td;
-            return d;
-        }
-        if m.mtp.is_some() {
-            let td = now_s();
-            let d = e.draft(m, mtp_toks, mtp_pos, kc, from_res, draft_conf);
-            st.draft_s += now_s() - td;
-            d
-        } else {
-            Vec::new()
-        }
-    };
-    let mut drafts = get_drafts(e, &mut dflash, &hist, x, *pos, &[x], *pos, false, kc, &mut st);
+    let mut plan = DraftPlan::new(m, e, dflash.as_deref_mut(), cfg, prompt_hist);
+    let mut emitted = vec![x];
+    let mut verified = false;
     loop {
+        let td = now_s();
+        let drafts = plan.propose(m, e, dflash.as_deref_mut(), &emitted, *pos, verified);
+        st.draft_s += now_s() - td;
+        st.suffix_steps += usize::from(plan.copied);
         let kd = drafts.len();
         if kd == 0 {
             // suffix-only miss: single-token forward
             let tv = now_s();
-            let lg = forward_with_dflash(m, e, dflash.as_deref_mut(), &[x], *pos);
+            let lg = e.forward_with_dflash(m, dflash.as_deref_mut(), &[x], *pos);
             st.verify_s += now_s() - tv;
             *pos += 1;
             st.steps += 1;
@@ -632,29 +582,34 @@ fn decode(
             if stop(next) || st.tokens == max_new {
                 return st;
             }
-            hist.push(next);
             emit(next);
             st.tokens += 1;
             if st.tokens == max_new {
-                forward_with_dflash(m, e, dflash.as_deref_mut(), &[next], *pos);
+                e.forward_with_dflash(m, dflash.as_deref_mut(), &[next], *pos);
                 *pos += 1;
                 return st;
             }
             x = next;
-            drafts = get_drafts(e, &mut dflash, &hist, x, *pos, &[x], *pos, false, k, &mut st);
+            emitted.clear();
+            emitted.push(x);
+            verified = false;
             continue;
         }
         let mut batch = vec![x];
         batch.extend_from_slice(&drafts);
         let tv = now_s();
-        let lg = e.verify(m, &batch, *pos);
+        let lg = e.verify_view(m, &batch, *pos);
         st.verify_s += now_s() - tv;
         let mut a = 0;
-        while a < kd && argmax(&lg[a * nv..(a + 1) * nv]) == drafts[a] {
+        let bonus = loop {
+            let t = argmax(&lg[a * nv..(a + 1) * nv]);
+            if a == kd || t != drafts[a] {
+                break t;
+            }
             a += 1;
-        }
-        let bonus = argmax(&lg[a * nv..(a + 1) * nv]);
-        let mut cand = drafts[..a].to_vec();
+        };
+        let mut cand = drafts;
+        cand.truncate(a);
         cand.push(bonus);
         // emit up to the first stop token and within the budget
         let s = cand.iter().position(|&t| stop(t)).unwrap_or(cand.len()).min(max_new - st.tokens);
@@ -664,51 +619,30 @@ fn decode(
         // keep x and the emitted drafts; an emitted bonus stays pending (not yet run)
         let keep = 1 + s.min(a);
         e.commit(m, keep);
+        plan.record(kd, a);
         let p0 = *pos;
         for &t in &cand[..s] {
-            hist.push(t);
             emit(t);
         }
         st.tokens += s;
         *pos += keep;
-        if s < cand.len() {
+        if s < cand.len() || st.tokens == max_new {
+            let td = now_s();
             if let Some(df) = dflash.as_deref_mut() {
-                let td = now_s();
                 df.inject(e, p0, keep);
-                st.draft_s += now_s() - td;
+            } else if m.mtp.is_some() {
+                e.finish_mtp(m, &batch[..keep], p0);
             }
-            return st;
-        }
-        if st.tokens == max_new {
-            if let Some(df) = dflash.as_deref_mut() {
-                let td = now_s();
-                df.inject(e, p0, keep);
-                st.draft_s += now_s() - td;
+            st.draft_s += now_s() - td;
+            if s == cand.len() {
+                e.forward_with_dflash(m, dflash.as_deref_mut(), &[bonus], *pos);
+                *pos += 1;
             }
-            forward_with_dflash(m, e, dflash.as_deref_mut(), &[bonus], *pos);
-            *pos += 1;
             return st;
         }
         x = bonus;
-        kc = if dflash.is_some() && !e.is_streaming() {
-            if a == kd { (kd + 1).min(k) } else { (a + 1).clamp(3.min(k), k) }
-        } else if a == kd {
-            (kd + 1).min(k)
-        } else {
-            (a + 1).min(k)
-        };
-        if !use_suffix && let Some(df) = dflash.as_deref_mut() {
-            let td = now_s();
-            drafts = df.inject_and_draft(m, e, p0, keep, x, *pos, kc);
-            st.draft_s += now_s() - td;
-        } else {
-            if let Some(df) = dflash.as_deref_mut() {
-                let td = now_s();
-                df.inject(e, p0, keep);
-                st.draft_s += now_s() - td;
-            }
-            drafts = get_drafts(e, &mut dflash, &hist, x, *pos, &cand, p0 + 1, true, kc, &mut st);
-        }
+        emitted = cand;
+        verified = true;
     }
 }
 

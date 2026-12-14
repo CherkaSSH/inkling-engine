@@ -16,6 +16,7 @@ pub struct SuffixProposer {
     /// adaptive draft cap: grows after fully accepted drafts, shrinks to the accepted length after a miss
     cap: usize,
     max_draft: usize,
+    lengths: &'static [usize],
 }
 
 fn key(gram: &[i32]) -> u128 {
@@ -28,7 +29,11 @@ fn key(gram: &[i32]) -> u128 {
 
 impl SuffixProposer {
     pub fn new(max_draft: usize) -> Self {
-        Self { hist: Vec::new(), next: HashMap::new(), cap: max_draft, max_draft }
+        Self { hist: Vec::new(), next: HashMap::new(), cap: max_draft, max_draft, lengths: &MATCH_LENS }
+    }
+
+    pub(crate) fn qwen(max_draft: usize, neural: bool) -> Self {
+        Self { lengths: if neural { &[5] } else { &[5, 4, 3] }, ..Self::new(max_draft) }
     }
 
     /// Forget everything and index `ctx` (the prompt).
@@ -41,7 +46,7 @@ impl SuffixProposer {
 
     pub fn push(&mut self, tok: i32) {
         let l = self.hist.len();
-        for &n in &MATCH_LENS {
+        for &n in self.lengths {
             if l >= n {
                 self.next.insert(key(&self.hist[l - n..l]), l);
             }
@@ -57,16 +62,32 @@ impl SuffixProposer {
 
     /// Up to `limit` tokens predicted to follow the current history (empty = no confident match).
     pub fn propose(&self, limit: usize, out: &mut Vec<i32>) {
+        self.propose_match(limit, out, self.lengths);
+    }
+
+    /// Require the longest match before replacing an available neural draft.
+    pub fn propose_copy(&self, limit: usize, out: &mut Vec<i32>) {
+        self.propose_match(limit, out, &MATCH_LENS[..1]);
+    }
+
+    fn propose_match(&self, limit: usize, out: &mut Vec<i32>, lengths: &[usize]) {
         out.clear();
         let l = self.hist.len();
-        for (i, &n) in MATCH_LENS.iter().enumerate() {
+        for (i, &n) in lengths.iter().enumerate() {
             if l < n {
                 continue;
             }
             if let Some(&p) = self.next.get(&key(&self.hist[l - n..l])) {
                 // the longest match drafts up to the adaptive cap; each shorter one drafts one token less
-                let k = self.cap.saturating_sub(i).max(1).min(limit).min(l - p);
-                out.extend_from_slice(&self.hist[p..p + k]);
+                let k = self.cap.saturating_sub(i).max(1).min(limit);
+                let period = l - p;
+                out.extend_from_slice(&self.hist[p..p + k.min(period)]);
+                // Overlapping matches can continue past the history, e.g. repeated indentation.
+                if period <= n {
+                    for j in period..k {
+                        out.push(out[j - period]);
+                    }
+                }
                 return;
             }
         }
@@ -95,6 +116,40 @@ mod tests {
         s.extend(&[8, 8, 1, 2, 3, 4]);
         s.propose(8, &mut out);
         assert_eq!(out, vec![8, 8, 1]);
+    }
+
+    #[test]
+    fn hybrid_lookup_requires_six_and_continues_periods_within_budget() {
+        let mut s = SuffixProposer::new(7);
+        let mut out = Vec::new();
+        s.reset(&[1, 2, 1, 2, 1, 2, 1]);
+        s.propose_copy(7, &mut out);
+        assert!(out.is_empty());
+        s.push(2);
+        s.propose_copy(5, &mut out);
+        assert_eq!(out, [1, 2, 1, 2, 1]);
+        s.record(5, 0);
+        s.propose_copy(7, &mut out);
+        assert_eq!(out, [1]);
+        s.reset(&[9; 7]);
+        s.propose_copy(7, &mut out);
+        assert_eq!(out, [9; 7]);
+        s.propose_copy(0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn qwen_uses_shorter_matches_only_without_a_neural_draft() {
+        let mut out = Vec::new();
+        for neural in [true, false] {
+            let mut s = SuffixProposer::qwen(5, neural);
+            s.reset(&[1, 2, 1, 2, 1]);
+            s.propose(5, &mut out);
+            assert_eq!(out.is_empty(), neural);
+            s.extend(&[2, 1]);
+            s.propose(5, &mut out);
+            assert_eq!(out, [2, 1, 2, 1, 2]);
+        }
     }
 
     #[test]

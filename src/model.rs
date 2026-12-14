@@ -103,8 +103,8 @@ pub struct ModelOptions {
     /// load/reload streamed experts from SSD with O_DIRECT (zero page-cache growth)
     pub direct_io: bool,
     pub n_ctx: usize,
-    /// f16: 256, tq4: 68, tq3: 52
-    pub kv_code_bytes: usize,
+    /// KV-cache storage; sizes each slot's planes
+    pub kv: crate::engine::KvType,
     /// server prompt-cache checkpoints
     pub cache_slots: usize,
     pub with_dspark: bool,
@@ -121,7 +121,7 @@ impl Default for ModelOptions {
             stream_all: false,
             direct_io: true,
             n_ctx: 16384,
-            kv_code_bytes: 256,
+            kv: crate::engine::KvType::F16,
             cache_slots: 0,
             with_dspark: false,
             max_t: crate::engine::Engine::MAX_T,
@@ -1223,18 +1223,26 @@ impl DirectGather {
     }
 
     /// Read `offsets.len()` rows of `row_len` bytes in parallel batches and invoke `on_row(idx, slice)`.
+    /// Consecutive offsets landing inside the previous aligned read share that page read.
     pub(crate) fn read_rows(&mut self, offsets: &[u64], row_len: usize, mut on_row: impl FnMut(usize, &[u8])) {
-        let mut base = 0usize;
-        while base < offsets.len() {
-            let n = (offsets.len() - base).min(self.max_batch);
-            if self.use_uring {
-                let mut heads = [0usize; 128];
-                for i in 0..n {
-                    let off = offsets[base + i];
-                    let aoff = if self.direct { off & !4095 } else { off };
-                    let head = (off - aoff) as usize;
-                    let alen = if self.direct { (head + row_len).next_multiple_of(4096) } else { row_len };
-                    heads[i] = head;
+        let mut slots = [(0usize, 0u64, 0usize); 128]; // first row, aligned offset, bytes read
+        let mut pos = 0usize;
+        while pos < offsets.len() {
+            let mut n_sqe = 0usize;
+            while pos < offsets.len() && n_sqe < self.max_batch {
+                let off = offsets[pos];
+                let aoff = if self.direct { off & !4095 } else { off };
+                let head = (off - aoff) as usize;
+                let alen = if self.direct { (head + row_len).next_multiple_of(4096) } else { row_len };
+                let slot = n_sqe;
+                n_sqe += 1;
+                slots[slot] = (pos, aoff, 0);
+                let last = aoff + (alen - row_len) as u64;
+                pos += 1;
+                while pos < offsets.len() && (aoff..=last).contains(&offsets[pos]) {
+                    pos += 1;
+                }
+                if self.use_uring {
                     let idx = (self.sq_tail_local & self.sq_mask) as usize;
                     // SAFETY: valid sqe slot and aligned scratch buffer
                     unsafe {
@@ -1243,19 +1251,28 @@ impl DirectGather {
                         sqe.opcode = IORING_OP_READ;
                         sqe.fd = self.fd;
                         sqe.off = aoff;
-                        sqe.addr = self.buf.add(i * self.slot_bytes) as u64;
+                        sqe.addr = self.buf.add(slot * self.slot_bytes) as u64;
                         sqe.len = alen as u32;
-                        sqe.user_data = i as u64;
+                        sqe.user_data = slot as u64;
                         *self.sq_arr.add(idx) = idx as u32;
                     }
                     self.sq_tail_local = self.sq_tail_local.wrapping_add(1);
+                } else {
+                    let dst = unsafe { self.buf.add(slot * self.slot_bytes) };
+                    let r = unsafe { libc::pread(self.fd, dst as *mut libc::c_void, alen, aoff as libc::off_t) };
+                    if r < (head + row_len) as isize {
+                        die!("ple: pread failed at offset {off}");
+                    }
+                    slots[slot].2 = r as usize;
                 }
+            }
+            if self.use_uring {
                 unsafe {
                     (*self.sq_tail).store(self.sq_tail_local, Ordering::Release);
                     let mut done = 0usize;
-                    let mut to_sub = n as u32;
-                    while done < n {
-                        let ret = uring_enter(self.rfd, to_sub, (n - done) as u32, IORING_ENTER_GETEVENTS);
+                    let mut to_sub = n_sqe as u32;
+                    while done < n_sqe {
+                        let ret = uring_enter(self.rfd, to_sub, (n_sqe - done) as u32, IORING_ENTER_GETEVENTS);
                         if ret < 0 {
                             let e = errno();
                             if e == libc::EINTR {
@@ -1272,33 +1289,57 @@ impl DirectGather {
                             if cqe.res < 0 {
                                 die!("ple: io_uring read failed: {}", errstr(-cqe.res));
                             }
+                            slots[cqe.user_data as usize].2 = cqe.res as usize;
                             head = head.wrapping_add(1);
                             done += 1;
                         }
                         (*self.cq_head).store(head, Ordering::Release);
                     }
                 }
-                for (i, &head) in heads.iter().enumerate().take(n) {
-                    // SAFETY: completed read in aligned scratch buffer
-                    let slice = unsafe { std::slice::from_raw_parts(self.buf.add(i * self.slot_bytes + head), row_len) };
-                    on_row(base + i, slice);
-                }
-            } else {
-                for i in 0..n {
-                    let off = offsets[base + i];
-                    let aoff = if self.direct { off & !4095 } else { off };
-                    let head = (off - aoff) as usize;
-                    let alen = if self.direct { (head + row_len).next_multiple_of(4096) } else { row_len };
-                    let dst = unsafe { self.buf.add(i * self.slot_bytes) };
-                    let r = unsafe { libc::pread(self.fd, dst as *mut libc::c_void, alen, aoff as libc::off_t) };
-                    if r < (head + row_len) as isize {
-                        die!("ple: pread failed at offset {off}");
+            }
+            for (slot, &(start, base, bytes)) in slots[..n_sqe].iter().enumerate() {
+                let end = if slot + 1 < n_sqe { slots[slot + 1].0 } else { pos };
+                for (j, &off) in offsets[start..end].iter().enumerate() {
+                    let head = (off - base) as usize;
+                    if head + row_len > bytes {
+                        die!("ple: short read at offset {off}");
                     }
-                    let slice = unsafe { std::slice::from_raw_parts(dst.add(head), row_len) };
-                    on_row(base + i, slice);
+                    // SAFETY: the completed read covers this row, including a partial last page.
+                    let slice = unsafe { std::slice::from_raw_parts(self.buf.add(slot * self.slot_bytes + head), row_len) };
+                    on_row(start + j, slice);
                 }
             }
-            base += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::DirectGather;
+    use std::io::Write;
+
+    #[test]
+    fn page_crossing_and_partial_final_page_preserve_row_order() {
+        let path = std::env::temp_dir().join(format!("inkling-gather-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let data: Vec<_> = (0..(4096 * 130 + 177)).map(|i| (i % 251) as u8).collect();
+        file.write_all(&data).unwrap();
+        drop(file);
+        let mut direct = DirectGather::new(path.to_str().unwrap(), true, 136).unwrap();
+        let mut buffered = DirectGather::new(path.to_str().unwrap(), false, 136).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut offsets = vec![0, 136, 4080, 4288];
+        offsets.extend((2..130).map(|i| i * 4096 + 8));
+        offsets.push((data.len() - 136) as u64);
+        for reader in [&mut direct, &mut buffered] {
+            let mut next = 0;
+            reader.read_rows(&offsets, 136, |i, row| {
+                assert_eq!(i, next);
+                let off = offsets[i] as usize;
+                assert_eq!(row, &data[off..off + 136]);
+                next += 1;
+            });
+            assert_eq!(next, offsets.len());
         }
     }
 }
@@ -2688,7 +2729,7 @@ impl Model {
         for s in 0..n_slots {
             let p = if s < n_layer { s } else { hp.loop_start + (s - n_layer) % (hp.loop_end - hp.loop_start) };
             let cells = if hp.is_swa[p] { swa_cells } else { opts.n_ctx };
-            let plane = align256(cells * hp.n_head_kv * opts.kv_code_bytes);
+            let plane = align256(cells * hp.n_head_kv * opts.kv.code_bytes(hp.is_swa[p]));
             kv_bytes += 2 * plane;
             if hp.is_swa[p] {
                 swa_kv_bytes += 2 * plane;

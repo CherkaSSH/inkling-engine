@@ -184,6 +184,10 @@ fn collect_variants() -> Vec<Variant> {
         add(format!("attn_combine_{kv}"), "attn_combine.comp", defs);
     }
     add("attn_prefill_f16".into(), "attn_prefill_f16.comp", vec![]);
+    add("attn_prefill_tq4".into(), "attn_prefill_f16.comp", vec!["-DKV_TQ=4".into()]);
+    for tg in [4u32, 8] {
+        add(format!("attn_tq4_g{tg}"), "attn_group.comp", vec!["-DKV_TQ=4".into(), format!("-DTG={tg}u")]);
+    }
 
     // DSpark speculative drafter shaders
     add("dspark_mix".into(), "dspark_mix.comp", vec![]);
@@ -213,8 +217,16 @@ fn collect_variants() -> Vec<Variant> {
     for s in [64u32, 128] {
         add(format!("gdn_recur_s{s}"), "gdn_recur.comp", vec![format!("-DS={s}u")]);
     }
-    for (i, op) in ["qk", "idx", "pool", "score", "select", "attn"].iter().enumerate() {
+    for (i, op) in ["qk", "idx", "pool", "score", "select"].iter().enumerate() {
         add(format!("qsa_{op}"), "qsa.comp", vec![format!("-DOP={i}")]);
+    }
+    // qsa_attn_{kv}_g{G}: G query heads of one KV head per workgroup share every unpacked K/V row (G divides nh / nkv)
+    for (kv, def) in [("f16", None), ("tq4", Some("-DKV_TQ4"))] {
+        for g in [1u32, 2, 4, 8] {
+            let mut defs = vec!["-DOP=5".to_string(), format!("-DHG={g}")];
+            defs.extend(def.map(String::from));
+            add(format!("qsa_attn_{kv}_g{g}"), "qsa.comp", defs);
+        }
     }
 
     // DFlash2 speculative drafter shaders
@@ -245,6 +257,7 @@ fn collect_variants() -> Vec<Variant> {
     add("dflash_attn_combine_h16".into(), "dspark_attn_combine.comp", vec!["-DN_HEAD=16u".into()]);
     add("dflash_topk16_p0".into(), "dflash_topk16.comp", vec!["-DPHASE=0".into()]);
     add("dflash_topk16_p1".into(), "dflash_topk16.comp", vec!["-DPHASE=1".into()]);
+    add("draft_gather_rows".into(), "draft_gather_rows.comp", vec![]);
     // 2DSD tree runner and loop-context DSpark drafter shaders
     add("tree_gather_f32".into(), "tree_ops.comp", vec!["-DOP=0".into()]);
     add("tree_scatter_f32".into(), "tree_ops.comp", vec!["-DOP=1".into()]);

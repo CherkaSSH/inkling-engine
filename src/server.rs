@@ -13,22 +13,17 @@ use crate::die;
 use crate::dflash::DFlash;
 use crate::dspark::Dspark;
 use crate::engine::Engine;
-use crate::generate::{Drafter, decode_tokens, warmup_engine};
+use crate::generate::{DraftOptions, Drafter, decode_tokens, warmup_engine};
 use crate::model::Model;
+use crate::qwen4::{DraftConfig, DraftPlan};
 use crate::qwen4::dflash::Q4DFlash;
-use crate::qwen4::engine::{MAX_VERIFY, Q4Engine};
+use crate::qwen4::engine::Q4Engine;
 use crate::qwen4::model::{Arch, Q4Model};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::suffix::SuffixProposer;
 use crate::tokenizer::Tokenizer;
 use crate::util::{Mt19937_64, now_s, unix_now_s};
 
-#[derive(Clone, Debug, Default)]
-pub struct Q4ServerConfig {
-    pub draft_k: usize,
-    pub draft_conf: f32,
-    pub use_suffix: bool,
-}
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub host: String,
@@ -44,7 +39,8 @@ pub struct ServerOptions {
     pub cache_slots: usize,
     /// draft tokens per step (DSpark / DFlash2 1..7; suffix drafts cap at Engine::NT - 1)
     pub draft_n: usize,
-    /// CPU suffix drafts (prompt + generated n-gram matches) when no neural drafter is loaded
+    pub draft_opts: DraftOptions,
+    /// CPU lookup before neural drafting, or standalone.
     pub suffix: bool,
     /// seconds idle before unloading MoE experts (-1: 300s when streaming, 0: off)
     pub idle_unload_s: i32,
@@ -63,6 +59,7 @@ impl Default for ServerOptions {
             max_tokens: 0,
             cache_slots: 1,
             draft_n: 3,
+            draft_opts: DraftOptions::default(),
             suffix: false,
             idle_unload_s: -1,
             warmup: true,
@@ -204,6 +201,7 @@ struct InklingSession {
     df: Option<DFlash>,
     suffix: Option<SuffixProposer>,
     draft_n: usize,
+    draft_opts: DraftOptions,
     tok: Arc<Tokenizer>,
     end_sampling: i32,
     last_activity: f64,
@@ -234,9 +232,8 @@ impl InklingSession {
         d: Option<Dspark>,
         df: Option<DFlash>,
         suffix: Option<SuffixProposer>,
-        draft_n: usize,
+        opt: &ServerOptions,
         tok: Arc<Tokenizer>,
-        n_slots: usize,
     ) -> Self {
         let end_sampling = tok.find("<|content_model_end_sampling|>");
         Self {
@@ -245,7 +242,8 @@ impl InklingSession {
             d,
             df,
             suffix,
-            draft_n,
+            draft_n: opt.draft_n,
+            draft_opts: opt.draft_opts,
             tok,
             end_sampling,
             last_activity: now_s(),
@@ -253,7 +251,7 @@ impl InklingSession {
             cell_toks: Vec::new(),
             last_logits: Vec::new(),
             dec_start: -1,
-            ckpts: (0..n_slots).map(|_| Checkpoint::default()).collect(),
+            ckpts: (0..opt.cache_slots).map(|_| Checkpoint::default()).collect(),
             clock: 0,
         }
     }
@@ -289,18 +287,7 @@ impl InklingSession {
         let eos = self.tok.eos;
         let toks = &mut self.toks;
         let cell_toks = &mut self.cell_toks;
-        let drafter = match (self.d.as_mut(), self.df.as_mut(), self.suffix.as_mut()) {
-            (Some(d), _, _) => Some(Drafter::Dspark(d)),
-            (None, Some(df), _) => {
-                df.reset_adaptive();
-                Some(Drafter::Dflash(df))
-            }
-            (None, None, Some(sp)) => {
-                sp.reset(ids);
-                Some(Drafter::Suffix(sp))
-            }
-            (None, None, None) => None,
-        };
+        let drafter = Drafter::prepare(self.d.as_mut(), self.df.as_mut(), self.suffix.as_mut(), self.draft_opts, ids, false);
         let r = decode_tokens(
             &mut self.m,
             &mut self.e,
@@ -323,8 +310,7 @@ impl InklingSession {
                 }
             },
         );
-        self.last_logits.clear();
-        self.last_logits.extend_from_slice(&r.last_logits[..n_vocab]);
+        self.last_logits = r.last_logits;
         if r.hit_length {
             st.finish = "length".to_string();
         }
@@ -421,8 +407,7 @@ impl InklingSession {
                         let (taps, stride) = (e.taps_addr(), e.tap_stride());
                         d.inject(e, taps, stride, p0 as i32, cn as i32);
                     } else if let Some(df) = df.as_mut() {
-                        let (taps, stride) = (e.taps_addr(), e.tap_stride());
-                        df.inject(e, taps, stride, p0 as i32, cn as i32);
+                        df.inject_prefill(e, p0, cn, req.len());
                     }
                 })[..n_vocab]
                 .to_vec()
@@ -456,26 +441,6 @@ impl InklingSession {
     }
 }
 
-fn q4_suffix_draft(hist: &[i32], max_k: usize, min_pat: usize) -> Option<Vec<i32>> {
-    let n = hist.len();
-    if n <= min_pat || max_k == 0 {
-        return None;
-    }
-    for pat_len in (min_pat..=5.min(n - 1)).rev() {
-        let pat = &hist[n - pat_len..n];
-        let max_start = n - pat_len - 1;
-        for s in (0..=max_start).rev() {
-            if &hist[s..s + pat_len] == pat {
-                let start = s + pat_len;
-                let end = (start + max_k).min(n);
-                if end > start {
-                    return Some(hist[start..end].to_vec());
-                }
-            }
-        }
-    }
-    None
-}
 
 struct Q4Session {
     m: Q4Model,
@@ -483,15 +448,13 @@ struct Q4Session {
     df: Option<Q4DFlash>,
     im_end: i32,
     eos: i32,
-    draft_k: usize,
-    draft_conf: f32,
-    use_suffix: bool,
+    cfg: DraftConfig,
     toks: Vec<i32>,
     last_logits: Vec<f32>,
 }
 
 impl Q4Session {
-    fn new(m: Q4Model, e: Q4Engine, df: Option<Q4DFlash>, tok: &Tokenizer, cfg: Q4ServerConfig) -> Self {
+    fn new(m: Q4Model, e: Q4Engine, df: Option<Q4DFlash>, tok: &Tokenizer, cfg: DraftConfig) -> Self {
         let im_end = tok.find("<|im_end|>");
         let eos = m.files[0].get_int_or("tokenizer.ggml.eos_token_id", im_end as i64) as i32;
         Self {
@@ -500,26 +463,14 @@ impl Q4Session {
             df,
             im_end,
             eos,
-            draft_k: cfg.draft_k,
-            draft_conf: cfg.draft_conf,
-            use_suffix: cfg.use_suffix,
+            cfg,
             toks: Vec::new(),
             last_logits: Vec::new(),
         }
     }
 
     fn forward_chunks(&mut self, ids: &[i32], pos0: usize) -> Vec<f32> {
-        let Some(df) = self.df.as_mut() else {
-            return self.e.forward(&self.m, ids, pos0);
-        };
-        let mut logits = Vec::new();
-        let mut p = pos0;
-        for chunk in ids.chunks(self.e.max_t) {
-            logits = self.e.forward(&self.m, chunk, p);
-            df.inject(&mut self.e, p, chunk.len());
-            p += chunk.len();
-        }
-        logits
+        self.e.forward_with_dflash(&self.m, self.df.as_mut(), ids, pos0)
     }
 
     fn eval_prompt(&mut self, req: &[i32], cached: &mut usize) -> Vec<f32> {
@@ -544,8 +495,7 @@ impl Q4Session {
         let nv = self.m.hp.n_vocab;
         let (im_end, eos) = (self.im_end, self.eos);
         let is_stop = |t: i32| t == im_end || t == eos;
-        let k = self.draft_k.min(MAX_VERIFY - 1);
-        let use_spec = k > 0 && (self.df.is_some() || self.m.mtp.is_some() || self.use_suffix);
+        let use_spec = self.cfg.enabled(&self.m, &self.e, self.df.is_some());
         let max_new = g.max_tokens.min(self.e.n_ctx.saturating_sub(ids.len()));
         let mut pos = ids.len();
         let mut sm = Sampler::new(g.sp);
@@ -583,34 +533,11 @@ impl Q4Session {
                     self.toks.push(x);
                     self.last_logits = tail;
                 } else {
-                    let mut hist = self.toks.clone();
-                    hist.push(x);
-                    let mut kc = k;
-                    let mut mtp_toks = vec![x];
-                    let mut mtp_pos = pos;
-                    let mut from_res = false;
-                    let mut pend_inj: Option<(usize, usize)> = None;
+                    let mut plan = DraftPlan::new(&self.m, &mut self.e, self.df.as_mut(), self.cfg, ids);
+                    let mut emitted = vec![x];
+                    let mut verified = false;
                     loop {
-                        let drafts: Vec<i32> = if self.use_suffix
-                            && let Some(d) = q4_suffix_draft(&hist, kc, if self.df.is_some() || self.m.mtp.is_some() { 5 } else { 3 })
-                        {
-                            if let Some((ip, ik)) = pend_inj.take()
-                                && let Some(df) = self.df.as_mut()
-                            {
-                                df.inject(&mut self.e, ip, ik);
-                            }
-                            if self.df.is_none() && self.m.mtp.is_some() {
-                                self.e.mtp_advance(&self.m, &mtp_toks, mtp_pos, from_res);
-                            }
-                            d
-                        } else if let Some(df) = self.df.as_mut() {
-                            let (ip, ik) = pend_inj.take().unwrap_or((0, 0));
-                            df.inject_and_draft(&self.m, &mut self.e, ip, ik, x, pos, kc)
-                        } else if self.m.mtp.is_some() {
-                            self.e.draft(&self.m, &mtp_toks, mtp_pos, kc, from_res, self.draft_conf)
-                        } else {
-                            Vec::new()
-                        };
+                        let drafts = plan.propose(&self.m, &mut self.e, self.df.as_mut(), &emitted, pos, verified);
                         let kd = drafts.len();
                         if kd == 0 {
                             let nlg = self.forward_chunks(&[x], pos);
@@ -624,7 +551,6 @@ impl Q4Session {
                             }
                             st.completion_tokens += 1;
                             keep_going = on_token(next, &self.last_logits[..nv]);
-                            hist.push(next);
                             if !keep_going || st.completion_tokens == max_new {
                                 if st.completion_tokens == max_new && keep_going {
                                     st.finish = "length".to_string();
@@ -635,17 +561,17 @@ impl Q4Session {
                                 break;
                             }
                             x = next;
-                            mtp_toks = vec![x];
-                            mtp_pos = pos;
-                            from_res = false;
-                            kc = k;
+                            emitted.clear();
+                            emitted.push(x);
+                            verified = false;
                             continue;
                         }
                         let mut batch = vec![x];
                         batch.extend_from_slice(&drafts);
-                        let vlg = self.e.verify(&self.m, &batch, pos);
-                        let (a, bonus) = sm.verify_draft(&vlg, nv, &drafts, None);
-                        let mut cand = drafts[..a].to_vec();
+                        let vlg = self.e.verify_view(&self.m, &batch, pos);
+                        let (a, bonus) = sm.verify_draft(vlg, nv, &drafts, None);
+                        let mut cand = drafts;
+                        cand.truncate(a);
                         cand.push(bonus);
                         let mut emit_n = 0usize;
                         let mut hit_stop_or_cancel = false;
@@ -661,7 +587,6 @@ impl Q4Session {
                             }
                             st.completion_tokens += 1;
                             emit_n += 1;
-                            hist.push(tok_id);
                             if !on_token(tok_id, &vlg[idx * nv..(idx + 1) * nv]) {
                                 hit_stop_or_cancel = true;
                                 break;
@@ -671,44 +596,34 @@ impl Q4Session {
                         st.draft_proposed += kd;
                         st.draft_accepted += a.min(emit_n);
                         let keep = 1 + emit_n.min(a);
+                        let stopping = hit_stop_or_cancel || emit_n < cand.len();
+                        if stopping {
+                            self.last_logits.clear();
+                            self.last_logits.extend_from_slice(&vlg[(keep - 1) * nv..keep * nv]);
+                        }
                         self.e.commit(&self.m, keep);
+                        plan.record(kd, a);
                         let p0 = pos;
                         self.toks.extend_from_slice(&batch[..keep]);
                         pos += keep;
-                        self.last_logits = vlg[(keep - 1) * nv..keep * nv].to_vec();
-                        if hit_stop_or_cancel || emit_n < cand.len() {
+                        if stopping || st.completion_tokens == max_new {
                             if let Some(df) = self.df.as_mut() {
                                 df.inject(&mut self.e, p0, keep);
+                            } else if self.m.mtp.is_some() {
+                                self.e.finish_mtp(&self.m, &batch[..keep], p0);
                             }
-                            if hit_len {
+                            if hit_len || !stopping {
                                 st.finish = "length".to_string();
                             }
-                            break;
-                        }
-                        if st.completion_tokens == max_new {
-                            if let Some(df) = self.df.as_mut() {
-                                df.inject(&mut self.e, p0, keep);
+                            if !stopping {
+                                self.last_logits = self.forward_chunks(&[bonus], pos);
+                                self.toks.push(bonus);
                             }
-                            st.finish = "length".to_string();
-                            let tail = self.forward_chunks(&[bonus], pos);
-                            self.toks.push(bonus);
-                            self.last_logits = tail;
                             break;
-                        }
-                        if self.df.is_some() {
-                            pend_inj = Some((p0, keep));
                         }
                         x = bonus;
-                        kc = if self.df.is_some() && !self.e.is_streaming() {
-                            if a == kd { (kd + 1).min(k) } else { (a + 1).clamp(3.min(k), k) }
-                        } else if a == kd {
-                            (kd + 1).min(k)
-                        } else {
-                            (a + 1).min(k)
-                        };
-                        mtp_toks = cand;
-                        mtp_pos = p0 + 1;
-                        from_res = true;
+                        emitted = cand;
+                        verified = true;
                     }
                 }
             }
@@ -1642,16 +1557,15 @@ pub fn run_server(
     let n_vocab = m.hp.n_vocab;
     let has_streamed = m.has_streamed();
     let tok = Arc::new(tok);
-    let suffix = (opt.suffix && draft.is_none() && dflash.is_none()).then(|| SuffixProposer::new(opt.draft_n));
+    let suffix = (opt.suffix && draft.is_none()).then(|| SuffixProposer::new(opt.draft_n));
     let session = Arc::new(Mutex::new(Session::Inkling(Box::new(InklingSession::new(
         m,
         e,
         draft,
         dflash,
         suffix,
-        opt.draft_n,
+        &opt,
         tok.clone(),
-        opt.cache_slots,
     )))));
     eprintln!(
         "prompt cache: {} checkpoint slot(s) x {:.0} MiB (allocated on first use)",
@@ -1675,13 +1589,14 @@ pub fn run_server_qwen4(
     dflash: Option<Q4DFlash>,
     tok: Tokenizer,
     opt: ServerOptions,
-    qcfg: Q4ServerConfig,
+    draft_conf: f32,
 ) -> i32 {
     let n_ctx = e.n_ctx;
     let n_vocab = m.hp.n_vocab;
     let compact_think = m.files[0].get_str("tokenizer.ggml.pre") == "qwen4";
     let tok = Arc::new(tok);
-    let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, qcfg)))));
+    let cfg = DraftConfig { k: opt.draft_n, confidence: draft_conf, suffix: opt.suffix, opts: opt.draft_opts };
+    let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, cfg)))));
     serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Qwen4Exp, compact_think, 0)
 }
 

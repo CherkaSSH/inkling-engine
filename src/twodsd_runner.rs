@@ -293,6 +293,8 @@ pub struct TwodsdRunner {
     depth_to_ro_idx: Vec<i32>,
     depth_to_early_idx: Vec<i32>,
     n_planes: usize,
+    /// per plane: sliding-window layer (selects the plane's KV storage under `KvType::Mixed`)
+    plane_swa: Vec<bool>,
 
     extra_kv_bufs: Vec<VkBuffer>,
     extra_conv_buf: Option<VkBuffer>,
@@ -393,12 +395,6 @@ impl TwodsdRunner {
         let n_head_kv = hp.n_head_kv;
 
         // 1. extra prefix KV/conv buffers for early coda depths (< R)
-        let codes = match e.kv {
-            KvType::F16 => hp.head_dim * 2,
-            KvType::Tq4 => 64,
-            KvType::Tq3 => 48,
-        };
-        let scale = if e.kv == KvType::F16 { 0 } else { 4 };
         let mut extra_kv_bytes = 0usize;
         let mut extra_kv_bufs: Vec<VkBuffer> = Vec::with_capacity(n_extra);
         let mut extra_conv_buf: Option<VkBuffer> = None;
@@ -412,7 +408,7 @@ impl TwodsdRunner {
                     let ip = loop_end + c;
                     let pcells = if hp.is_swa[ip] { e.swa_cells } else { e.n_ctx };
                     let rows = pcells * n_head_kv;
-                    let plane_sz = align256(rows * (codes + scale));
+                    let plane_sz = align256(rows * e.kv.code_bytes(hp.is_swa[ip]));
                     extra_kv_bufs.push(vk.alloc(2 * plane_sz, "2dsd extra kv", false));
                     extra_kv_bytes += 2 * plane_sz;
                 }
@@ -421,10 +417,13 @@ impl TwodsdRunner {
 
         // 2. tree KV + tree conv buffers for all planes (MAX_NODES cells per plane)
         let tree_rows = MN * n_head_kv;
-        let tree_plane_sz = align256(tree_rows * (codes + scale));
+        let plane_swa: Vec<bool> = (0..n_planes)
+            .map(|p| if p < base_slots { e.slot_swa[p] } else { hp.is_swa[loop_end + (p - base_slots) % coda_len] })
+            .collect();
         let mut tree_kv_bufs: Vec<VkBuffer> = Vec::with_capacity(n_planes);
         let mut tree_kv_bytes = 0usize;
-        for _ in 0..n_planes {
+        for &swa in &plane_swa {
+            let tree_plane_sz = align256(tree_rows * e.kv.code_bytes(swa));
             tree_kv_bufs.push(vk.alloc(2 * tree_plane_sz, "2dsd tree kv", false));
             tree_kv_bytes += 2 * tree_plane_sz;
         }
@@ -454,7 +453,7 @@ impl TwodsdRunner {
                     d.cells = pcells as u64;
                 }
                 d.tk = tree_kv_bufs[p].addr;
-                d.tv = tree_kv_bufs[p].addr + tree_plane_sz as u64;
+                d.tv = tree_kv_bufs[p].addr + (tree_kv_bufs[p].size / 2) as u64;
                 d.tconv = tree_conv_buf.addr + (p * MN * conv_ch * 4) as u64;
                 d.tree_cells = MN as u64;
             }
@@ -520,6 +519,7 @@ impl TwodsdRunner {
             depth_to_ro_idx,
             depth_to_early_idx,
             n_planes,
+            plane_swa,
             extra_kv_bufs,
             extra_conv_buf,
             _tree_kv_bufs: tree_kv_bufs,
@@ -844,7 +844,7 @@ impl TwodsdRunner {
 
         // build all commit jobs on host (contiguous chunks of <= RING to avoid conv ring collisions)
         let ring = Engine::RING;
-        let mut chunks: Vec<(usize, usize)> = Vec::new();
+        let mut chunks: Vec<(usize, usize, KvType)> = Vec::new();
         {
             // SAFETY: the commit-job region holds n_planes * MAX_NODES jobs; m <= MAX_NODES live nodes
             let jobs = unsafe {
@@ -853,23 +853,28 @@ impl TwodsdRunner {
                     self.n_planes * mn,
                 )
             };
+            // one dispatch per KV storage kind (two under --kv mixed)
+            let kinds = [e.kv.slot(true), e.kv.slot(false)];
+            let kinds = if kinds[0] == kinds[1] { &kinds[..1] } else { &kinds[..] };
             let mut job_cursor = 0usize;
             for c0 in (0..m).step_by(ring) {
                 let cn = ring.min(m - c0);
-                let start = job_cursor;
-                for i in 0..cn {
-                    let slot = slots[c0 + i];
-                    let pos = (old_prefix + c0 + i) as u32;
-                    for p in 0..self.n_planes {
-                        jobs[job_cursor] = CommitJobGpu {
-                            plane_desc: self.planes_buf.addr + (p * size_of::<PlaneDescGpu>()) as u64,
-                            slot,
-                            pos,
-                        };
-                        job_cursor += 1;
+                for &kind in kinds {
+                    let start = job_cursor;
+                    for i in 0..cn {
+                        let slot = slots[c0 + i];
+                        let pos = (old_prefix + c0 + i) as u32;
+                        for p in (0..self.n_planes).filter(|&p| e.kv.slot(self.plane_swa[p]) == kind) {
+                            jobs[job_cursor] = CommitJobGpu {
+                                plane_desc: self.planes_buf.addr + (p * size_of::<PlaneDescGpu>()) as u64,
+                                slot,
+                                pos,
+                            };
+                            job_cursor += 1;
+                        }
                     }
+                    chunks.push((start, job_cursor - start, kind));
                 }
-                chunks.push((start, job_cursor - start));
             }
         }
 
@@ -877,14 +882,13 @@ impl TwodsdRunner {
         let feat_idx_addr = if with_feat { self.upload_u32_vec(&feat_src_idx) } else { 0 };
 
         e.begin_cb();
-        let cpipe = format!("tree_commit_{}", e.kv.name());
-        for &(start, count) in &chunks {
+        for &(start, count, kind) in &chunks {
             let cp = CommitPush {
                 jobs: self.b_commit_jobs + (start * size_of::<CommitJobGpu>()) as u64,
                 n_jobs: count as u32,
                 ring: ring as u32,
             };
-            e.push(&cpipe, 256, 16, &cp, count as u32, 3, 1, true);
+            e.push(&format!("tree_commit_{}", kind.name()), 256, 16, &cp, count as u32, 3, 1, true);
         }
         if with_feat {
             let fd = self.feat_dim as u32;
@@ -1036,7 +1040,7 @@ impl TwodsdRunner {
         let nrows32 = n_rows as u32;
         let ring = Engine::RING as u32;
         let rank = hp.gate_rank as u32;
-        let kvn = e.kv.name();
+        let kvn = e.kv.slot(swa).name();
 
         e.ntok = n_rows;
         let l = &m.layers[ip];

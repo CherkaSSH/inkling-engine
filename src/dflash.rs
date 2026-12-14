@@ -12,6 +12,7 @@ use crate::engine::{Engine, MV_WG, R_ROWS, lpr_for, mvq_name};
 use crate::gguf::{T_Q4_K, T_Q8_0};
 use crate::model::{GpuMat, Model, requant_rows_q4k};
 use crate::sampler::DsparkDraw;
+use crate::shortlist::{DraftHead, DraftRows, GATHER_SHADER};
 use crate::st_weights::{SafetensorsFile, StDtype, StTensor, WAlloc};
 use crate::util::{as_bytes, bf16_to_f32, now_s};
 use crate::vk::{VkBuffer, VkContext, VkPipeline};
@@ -266,6 +267,7 @@ pub struct DFlash {
     /// adaptive draft length: grows after a fully accepted draft, drops to accepted+2 after a miss
     cap: usize,
     max_cap: usize,
+    budget: Option<crate::generate::DraftBudget>,
     /// measured throughput (tokens/s, EMA) of speculative steps and of plain single-token steps
     spec_rate: f64,
     plain_rate: f64,
@@ -274,6 +276,8 @@ pub struct DFlash {
     /// length of the next such pause (doubles while speculation keeps losing)
     plain_left: usize,
     plain_run: usize,
+    /// optional draft-vocabulary shortlist over `head`
+    vocab: DraftHead,
 }
 
 impl DFlash {
@@ -562,11 +566,13 @@ impl DFlash {
             n_draft_calls: 0,
             cap: Self::MAX_DRAFT,
             max_cap: Self::MAX_DRAFT,
+            budget: None,
             spec_rate: 0.0,
             plain_rate: 0.0,
             spec_samples: 0,
             plain_left: Self::PLAIN_PROBE,
             plain_run: Self::PLAIN_RUN,
+            vocab: DraftHead::new(head, n_vocab),
         }
     }
 
@@ -574,6 +580,10 @@ impl DFlash {
     pub fn set_max_draft(&mut self, n: usize) {
         self.max_cap = n.clamp(1, Self::MAX_DRAFT);
         self.cap = self.max_cap;
+    }
+
+    pub fn set_draft_auto(&mut self, enabled: bool) {
+        self.budget = enabled.then(|| crate::generate::DraftBudget::new(self.max_cap));
     }
 
     /// Reset adaptive length / throughput-fallback state for a fresh request.
@@ -639,6 +649,9 @@ impl DFlash {
     pub fn record(&mut self, n_draft: usize, n_acc: usize, dt: f64) {
         let next = if n_acc == n_draft { self.cap + 1 } else { n_acc + 2 };
         self.cap = next.min(self.max_cap);
+        if let Some(budget) = &mut self.budget {
+            self.cap = budget.next(n_draft, n_acc, dt, self.cap);
+        }
         let rate = (n_acc + 1) as f64 / dt.max(1e-6);
         self.spec_rate = if self.spec_samples == 0 { rate } else { 0.75 * self.spec_rate + 0.25 * rate };
         self.spec_samples += 1;
@@ -759,6 +772,13 @@ impl DFlash {
         }
     }
 
+    /// The draft attention ring only needs the final window at a prompt checkpoint.
+    pub fn inject_prefill(&mut self, e: &mut Engine, p0: usize, n: usize, end: usize) {
+        if crate::generate::draft_chunk_visible(p0 + n, end, self.swa_window) {
+            self.inject(e, e.taps_addr(), e.tap_stride(), p0 as i32, n as i32);
+        }
+    }
+
     /// Inject target feature taps for `n` committed tokens at positions `[pos0, pos0 + n)`.
     pub fn inject(&mut self, e: &mut Engine, taps_addr: u64, tap_stride: u32, pos0: i32, n: i32) {
         if n <= 0 {
@@ -831,7 +851,13 @@ impl DFlash {
             }
         }
 
+        // draft-vocabulary shortlist: compact head rows (stale rows refreshed first in this submission)
+        let short = self.vocab.prepare(&self.vk);
         let cb = self.vk.begin(true);
+        if let Some(DraftRows { gather: Some(g), gather_groups, .. }) = short {
+            let pipe = e.pipe(GATHER_SHADER, 0, 16, &[]);
+            self.dispatch(cb, &pipe, &g, gather_groups, 1, 1, true);
+        }
         if let Some((taps_addr, tap_stride, inj_pos0, inj_n)) = pending_inj
             && inj_n > 0
         {
@@ -932,25 +958,26 @@ impl DFlash {
         self.dispatch(cb, &pipe, &npf, nd as u32, 1, 1, true);
         let sel = self.sel_proj;
         self.mvq_run(e, cb, &sel, self.b_hid_q, be, self.b_hproj, self.selector_rank as u32, nd, false);
-        let head = self.head;
-        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, self.n_vocab as u32, nd, true);
+        let (head, n_rows) = short.map_or((self.head, self.n_vocab as u32), |s| (s.head, s.rows));
+        let topk_blocks = short.map_or(self.topk_blocks, |s| s.rows.div_ceil(4096));
+        self.mvq_run(e, cb, &head, self.b_hid_q, be, self.b_base_logits, n_rows, nd, true);
         let tk0 = Topk16Push {
             in_val: self.b_base_logits,
             in_idx: 0,
             out_val: self.b_topk_val,
             out_idx: self.b_topk_idx,
-            n_items: self.n_vocab as u32,
-            n_blocks: self.topk_blocks,
+            n_items: n_rows,
+            n_blocks: topk_blocks,
         };
         let pipe = e.pipe("dflash_topk16_p0", 0, 16, &[]);
-        self.dispatch(cb, &pipe, &tk0, self.topk_blocks, nd as u32, 1, true);
+        self.dispatch(cb, &pipe, &tk0, topk_blocks, nd as u32, 1, true);
         let tk1 = Topk16Push {
             in_val: self.b_topk_val,
             in_idx: self.b_topk_idx,
             out_val: self.b_top_val,
             out_idx: self.b_top_idx,
-            n_items: self.topk_blocks * Self::TOP_K as u32,
-            n_blocks: self.topk_blocks,
+            n_items: topk_blocks * Self::TOP_K as u32,
+            n_blocks: topk_blocks,
         };
         let pipe = e.pipe("dflash_topk16_p1", 0, 16, &[]);
         self.dispatch(cb, &pipe, &tk1, 1, nd as u32, 1, false);
@@ -984,7 +1011,14 @@ impl DFlash {
         let mut ph = vec![0.0f32; rank];
         for slot in 0..nd {
             let tvals = &top_val[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
-            let tidxs = &top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K];
+            // candidates as vocabulary IDs (shortlist rows map back before the selector)
+            let mut tidxs = [0u32; Self::TOP_K];
+            tidxs.copy_from_slice(&top_idx[slot * Self::TOP_K..(slot + 1) * Self::TOP_K]);
+            if short.is_some() {
+                for t in &mut tidxs {
+                    *t = self.vocab.token(*t);
+                }
+            }
 
             // score[c] = softcap(unary[c] + <A[prev] * P h, B[cand c]>)
             let hp = &h_proj[slot * rank..(slot + 1) * rank];
@@ -1037,5 +1071,29 @@ impl DFlash {
 
         self.t_draft_s += now_s() - t0;
         self.n_draft_calls += 1;
+    }
+}
+
+/// Draft-vocabulary shortlist (see `crate::shortlist`): drafts project onto at most `limit` rows of the draft
+/// head; the target still verifies with its full head.
+impl DFlash {
+    /// Call at prompt start: `limit` rows (0 = full head, no per-step overhead), refilled from `prompt`.
+    pub fn set_draft_vocab(&mut self, limit: usize, prompt: &[i32]) {
+        self.vocab.set(limit, prompt);
+    }
+
+    /// Call with every committed token after the prompt (coverage guard, frequency prior, row inserts).
+    pub fn observe_tokens(&mut self, tokens: &[i32]) {
+        self.vocab.observe(tokens);
+    }
+
+    /// Add a tokenized corpus to the frequency prior (any time; takes effect at the next `set_draft_vocab`).
+    pub fn seed_draft_vocab(&mut self, tokens: &[i32]) {
+        self.vocab.seed(tokens);
+    }
+
+    /// One-line shortlist state for logs.
+    pub fn draft_vocab_status(&self) -> String {
+        self.vocab.status()
     }
 }

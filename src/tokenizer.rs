@@ -1,9 +1,66 @@
 // Byte-level BPE tokenizer for the GGUF "gpt2" model with the GPT-4o pre-tokenizer (inkling2).
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::die;
 use crate::gguf::GgufFile;
 use crate::unicode::{self, PreTokenizer};
+
+struct Symbol {
+    start: usize,
+    prev: usize,
+    next: usize,
+}
+
+#[derive(Default)]
+struct BpeScratch {
+    symbols: Vec<Symbol>,
+    // Rank, left, right, end. The left index breaks equal ranks left-to-right.
+    pairs: BinaryHeap<Reverse<(i32, usize, usize, usize)>>,
+    key: String,
+}
+
+impl BpeScratch {
+    fn queue(&mut self, word: &str, left: usize, ranks: &HashMap<String, i32>) {
+        let right = self.symbols[left].next;
+        let end = self.symbols[right].next;
+        let mid = self.symbols[right].start;
+        self.key.clear();
+        self.key.push_str(&word[self.symbols[left].start..mid]);
+        self.key.push(' ');
+        self.key.push_str(&word[mid..self.symbols[end].start]);
+        if let Some(&rank) = ranks.get(self.key.as_str()) {
+            self.pairs.push(Reverse((rank, left, right, end)));
+        }
+    }
+
+    fn merge(&mut self, word: &str, ranks: &HashMap<String, i32>) {
+        self.symbols.clear();
+        for (i, (start, _)) in word.char_indices().enumerate() {
+            self.symbols.push(Symbol { start, prev: i.saturating_sub(1), next: i + 1 });
+        }
+        let n = self.symbols.len();
+        self.symbols.push(Symbol { start: word.len(), prev: n.saturating_sub(1), next: n });
+        for left in 0..n.saturating_sub(1) {
+            self.queue(word, left, ranks);
+        }
+        while let Some(Reverse((_, left, right, end))) = self.pairs.pop() {
+            // A previous merge may have removed or enlarged either symbol.
+            if self.symbols[left].next != right || self.symbols[right].next != end {
+                continue;
+            }
+            self.symbols[right].next = 0;
+            self.symbols[left].next = end;
+            self.symbols[end].prev = left;
+            if left > 0 {
+                self.queue(word, self.symbols[left].prev, ranks);
+            }
+            if end < n {
+                self.queue(word, left, ranks);
+            }
+        }
+    }
+}
 
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -28,12 +85,12 @@ impl Tokenizer {
             .iter()
             .map(|&v| v as i32)
             .collect();
-        let mut tok2id = HashMap::with_capacity(tokens.len() * 2);
+        let mut tok2id = HashMap::with_capacity(tokens.len());
         for (i, t) in tokens.iter().enumerate() {
             tok2id.insert(t.clone(), i as i32);
         }
         let merges = f.get_str_arr("tokenizer.ggml.merges");
-        let mut merge_rank = HashMap::with_capacity(merges.len() * 2);
+        let mut merge_rank = HashMap::with_capacity(merges.len());
         for (i, m) in merges.iter().enumerate() {
             merge_rank.insert(m.clone(), i as i32);
         }
@@ -82,7 +139,7 @@ impl Tokenizer {
         self.tok2id.get(piece).copied().unwrap_or(-1)
     }
 
-    fn bpe(&self, word: &str, out: &mut Vec<i32>) {
+    fn bpe(&self, word: &str, out: &mut Vec<i32>, scratch: &mut BpeScratch) {
         if self.ignore_merges {
             let id = self.find(word);
             if id >= 0 {
@@ -90,30 +147,12 @@ impl Tokenizer {
                 return;
             }
         }
-        let mut sym: Vec<String> = word.chars().map(|c| c.to_string()).collect();
-        let mut key = String::with_capacity(64);
-        while sym.len() > 1 {
-            let mut best = i32::MAX;
-            let mut bi = 0usize;
-            for i in 0..(sym.len() - 1) {
-                key.clear();
-                key.push_str(&sym[i]);
-                key.push(' ');
-                key.push_str(&sym[i + 1]);
-                if let Some(&rank) = self.merge_rank.get(key.as_str())
-                    && rank < best
-                {
-                    best = rank;
-                    bi = i;
-                }
-            }
-            if best == i32::MAX {
-                break;
-            }
-            let right = sym.remove(bi + 1);
-            sym[bi].push_str(&right);
-        }
-        for s in &sym {
+        scratch.merge(word, &self.merge_rank);
+        let mut i = 0;
+        while i + 1 < scratch.symbols.len() {
+            let start = scratch.symbols[i].start;
+            i = scratch.symbols[i].next;
+            let s = &word[start..scratch.symbols[i].start];
             let id = self.find(s);
             if id >= 0 {
                 out.push(id);
@@ -130,13 +169,24 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<i32> {
         let mut out = Vec::new();
-        let encode_plain = |s: &str, out: &mut Vec<i32>| {
-            if s.is_empty() {
-                return;
-            }
-            for w in unicode::split_and_byte_encode(s, self.pre) {
-                self.bpe(&w, out);
-            }
+        let mut word = String::new();
+        let mut scratch = BpeScratch::default();
+        // Reuse token ranges already emitted for repeated pieces of this prompt.
+        // Keys borrow input text, and no cache survives the request.
+        let mut seen = HashMap::new();
+        let mut encode_plain = |s, out: &mut Vec<i32>| {
+            unicode::for_each_piece(s, self.pre, |piece| {
+                if let Some(&(start, end)) = seen.get(piece) {
+                    out.extend_from_within(start..end);
+                    return;
+                }
+                let start = out.len();
+                unicode::byte_encode(piece, &mut word);
+                self.bpe(&word, out, &mut scratch);
+                if text.len() >= 1024 && seen.len() < 4096 {
+                    seen.insert(piece, (start, out.len()));
+                }
+            });
         };
         if !parse_special {
             encode_plain(text, &mut out);
@@ -191,5 +241,30 @@ impl Tokenizer {
     /// Lossy UTF-8 string of one token (for display / non-byte-streaming uses).
     pub fn decode(&self, id: i32) -> String {
         String::from_utf8_lossy(&self.decode_bytes(id)).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_merges_keep_leftmost_rank_and_refresh_both_neighbors() {
+        let tokens: Vec<_> = ["a", "aa", "aaa", "b", "c", "bc", "aabc", "Ġ", "Ġaabc", "<end>"]
+            .into_iter().map(str::to_owned).collect();
+        let tok = Tokenizer {
+            tok2id: tokens.iter().cloned().zip(0..).collect(),
+            tokens,
+            types: vec![],
+            merge_rank: ["a a", "aa a", "b c", "aa bc", "Ġ aabc"]
+                .into_iter().map(str::to_owned).zip(0..).collect(),
+            specials: vec![9],
+            pre: PreTokenizer::Qwen35,
+            ignore_merges: false,
+            eos: 9,
+        };
+        assert_eq!(tok.encode("aaaaa", false), [1, 2]);
+        assert_eq!(tok.encode(" aabc<end> aabc", true), [8, 9, 8]);
+        assert_eq!(tok.encode(&" aabc<end>".repeat(128), true), [8, 9].repeat(128));
     }
 }

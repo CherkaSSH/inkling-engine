@@ -16,12 +16,14 @@ use crate::shaders::find_shader;
 use crate::util::{as_bytes, now_s};
 use crate::vk::{VkBuffer, VkContext, VkPipeline};
 
-/// KV-cache storage: f16, or TurboQuant (rotated Lloyd-Max codes, shaders/turboquant.glsl) at 4 / 3 bits
+/// KV-cache storage: f16, or TurboQuant (rotated Lloyd-Max codes, shaders/turboquant.glsl) at 4 / 3 bits.
+/// `Mixed` keeps the sliding-window slots f16 and codes the full-attention slots as tq4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvType {
     F16,
     Tq4,
     Tq3,
+    Mixed,
 }
 
 impl KvType {
@@ -30,14 +32,24 @@ impl KvType {
             KvType::F16 => "f16",
             KvType::Tq4 => "tq4",
             KvType::Tq3 => "tq3",
+            KvType::Mixed => "mixed",
         }
     }
-    /// bytes per cached kv-head row (codes + scale) at head_dim 128
-    pub fn code_bytes(self) -> usize {
+    /// storage of one cache slot (sliding-window or full attention); never `Mixed`
+    pub fn slot(self, swa: bool) -> KvType {
         match self {
+            KvType::Mixed if swa => KvType::F16,
+            KvType::Mixed => KvType::Tq4,
+            k => k,
+        }
+    }
+    /// bytes per cached kv-head row (codes + scale) at head_dim 128 of a sliding-window or full-attention slot
+    pub fn code_bytes(self, swa: bool) -> usize {
+        match self.slot(swa) {
             KvType::F16 => 256,
             KvType::Tq4 => 68,
             KvType::Tq3 => 52,
+            KvType::Mixed => unreachable!("slot() resolves Mixed"),
         }
     }
 }
@@ -334,6 +346,12 @@ fn env_int(name: &str, default: i32) -> i32 {
 static STANDIN_GAP: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_STANDIN_GAP", 0));
 static STANDIN_REWT: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_STANDIN_REWT", 0));
 static TAIL_RENORM: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_TAIL_RENORM", 1));
+/// TurboQuant-4 prefill chunks (> NT tokens) use the XMX flash kernel; 0 falls back to the split-K kernel
+static TQ4_XMX: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_TQ4_XMX", 1));
+/// tokens per workgroup of the grouped TurboQuant-4 verify attention (4 or 8; anything else disables it)
+static KV_GROUP: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_KV_GROUP", 0));
+/// visible keys of the last verify token from which the grouped kernel replaces the per-token one
+static KV_GROUP_MIN: LazyLock<i32> = LazyLock::new(|| env_int("INKLING_KV_GROUP_MIN", 1024));
 
 /// `blocks` + one extra state, on the stack (mix() rejects more than 6)
 #[inline]
@@ -653,12 +671,6 @@ impl Engine {
 
         // KV cache and conv rings, per cache slot (one buffer per slot keeps long contexts under maxBufferSize).
         // Row = one kv head of one cell: f16 = 256 B; TurboQuant = codes (64 / 48 B) + f32 scale in a scale plane
-        let codes = match kv {
-            KvType::F16 => hp.head_dim * 2,
-            KvType::Tq4 => 64,
-            KvType::Tq3 => 48,
-        };
-        let scale = if kv == KvType::F16 { 0 } else { 4 };
         let mut kv_bytes = 0usize;
         let mut slot_swa = vec![false; n_slots];
         let mut cells = vec![0u32; n_slots];
@@ -676,7 +688,7 @@ impl Engine {
             slot_swa[s] = hp.is_swa[p];
             cells[s] = if slot_swa[s] { swa_cells as u32 } else { n_ctx as u32 };
             let rows = cells[s] as usize * hp.n_head_kv;
-            let plane = (rows * (codes + scale) + 255) & !255usize;
+            let plane = (rows * kv.code_bytes(slot_swa[s]) + 255) & !255usize;
             let b = vk.alloc(2 * plane, "kv cache", false);
             kv_bytes += 2 * plane;
             k_cache.push(b.addr);
@@ -1362,7 +1374,8 @@ impl Engine {
         }
 
         // ---- conv / clip / cache write -------------------------------------------------------------
-        let kvn = self.kv.name();
+        let kvt = self.kv.slot(swa);
+        let kvn = kvt.name();
         {
             let p = PrepPush {
                 qkv: self.b_qkv,
@@ -1391,7 +1404,7 @@ impl Engine {
         }
         // ---- attention ---------------------------------------------------------------------------
         let attn_scale = 1.0f32 / (self.hp.head_dim as f32).sqrt();
-        let attn_xmx = self.kv == KvType::F16 && ntok > NT;
+        let attn_xmx = ntok > NT && (kvt == KvType::F16 || (kvt == KvType::Tq4 && *TQ4_XMX != 0));
         if attn_xmx {
             let p = AttnPrefillPush {
                 q: self.b_q,
@@ -1410,7 +1423,7 @@ impl Engine {
                 scale: attn_scale,
                 pad1: 0.0,
             };
-            let pp = self.pipe("attn_prefill_f16", 256, 8, &[]);
+            let pp = self.pipe(&format!("attn_prefill_{kvn}"), 256, 8, &[]);
             self.dispatch(&pp, &p, self.hp.n_head as u32, ntok32.div_ceil(32), 1, true);
         } else {
             let mut n = pos0 + ntok32;
@@ -1438,8 +1451,15 @@ impl Engine {
                 scale: attn_scale,
                 pad2: 0.0,
             };
-            let pp = self.pipe(&format!("attn_{kvn}"), 128, 16, &[]);
-            self.dispatch(&pp, &p, self.hp.n_head_kv as u32, nsplit, ntok32, true);
+            // TurboQuant-4 verify rows: one workgroup dequantizes each K/V row once for a group of tokens
+            let tg = *KV_GROUP as u32;
+            if kvt == KvType::Tq4 && ntok > 1 && ntok <= NT && (tg == 4 || tg == 8) && n >= *KV_GROUP_MIN as u32 {
+                let pp = self.pipe(&format!("attn_tq4_g{tg}"), 128, 16, &[]);
+                self.dispatch(&pp, &p, self.hp.n_head_kv as u32, nsplit, ntok32.div_ceil(tg), true);
+            } else {
+                let pp = self.pipe(&format!("attn_{kvn}"), 128, 16, &[]);
+                self.dispatch(&pp, &p, self.hp.n_head_kv as u32, nsplit, ntok32, true);
+            }
 
             let c = CombPush {
                 part: self.b_part,
@@ -2316,7 +2336,7 @@ impl Engine {
                 nsplit: 1,
                 pad: 0,
             };
-            let name = format!("attn_combine_{}", self.kv.name());
+            let name = format!("attn_combine_{}", self.kv.slot(false).name());
             self.kb_run_sg("fixed", &name, 128, 32, &[], as_bytes(&c), self.hp.n_head as u32);
             let mut mp = MixPush::default();
             for s in &mut mp.s[..5] {

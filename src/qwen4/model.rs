@@ -539,9 +539,23 @@ impl<'f> Loader<'f, '_> {
 }
 
 /// Open a GGUF and, for a `*-00001-of-0000N.gguf` split, its other shards.
-fn open_shards(path: &str) -> Vec<GgufFile> {
+fn open_shards(path: &str, ple: Option<&str>) -> Vec<GgufFile> {
     let first = GgufFile::open(path);
     let n = first.get_int_or("split.count", 1) as usize;
+    if let Some(table) = ple {
+        // GSQ puts *only* PLE in shard two. Never substitute a mixed weight shard.
+        if n != 2 || first.get_int_or("split.tensors.count", -1) != first.tensors.len() as i64 + 1
+            || first.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight")
+        {
+            die!("--ple requires a two-shard checkpoint with a dedicated n-gram shard");
+        }
+        let shard = GgufFile::open(table);
+        let [t] = shard.tensors.as_slice() else { die!("--ple expects a single n-gram tensor") };
+        if t.name != "per_layer_token_embd.weight" || t.n_dims != 2 {
+            die!("{table}: expected a two-dimensional per_layer_token_embd.weight");
+        }
+        return vec![first, shard];
+    }
     if n <= 1 {
         return vec![first];
     }
@@ -575,6 +589,8 @@ pub struct Q4Options {
     pub q8_bf16: bool,
     /// MTP sidecar GGUF (`blk.{n_layer}.*`), loaded resident
     pub mtp: Option<String>,
+    /// Substitute the dedicated second shard without touching the model directory.
+    pub ple: Option<String>,
     /// drafts read the target's LM head instead of a Q4_K copy
     pub draft_full_head: bool,
     /// skip embedded MTP block (`blk.{n_layer}.*`) when another drafter (e.g. DFlash2) is active
@@ -586,11 +602,23 @@ const RESIDENT_EXPERT_MAX: usize = 8 << 30;
 impl Q4Model {
     pub fn load(path: &str, vk: Arc<VkContext>, verbose: bool, opts: Q4Options) -> Self {
         let t0 = now_s();
-        let mut files = open_shards(path);
+        let mut files = open_shards(path, opts.ple.as_deref());
         if Arch::of(&files[0]) != Arch::Qwen4Exp {
             die!("{path}: not a qwen4exp model");
         }
         let hp = Q4Params::load(&files);
+        if let Some(table) = &opts.ple {
+            let p = hp.ple.as_ref().unwrap_or_else(|| die!("--ple: checkpoint has no PLE hash metadata"));
+            let t = &files[1].tensors[0];
+            if t.ne[0] != p.head_dim as i64
+                || (0..p.n_heads).any(|h| p.head_offsets[h].saturating_add(p.head_vocab[h]) > t.ne[1] as u64)
+            {
+                die!("{table}: n-gram table shape incompatible with checkpoint");
+            }
+            if verbose {
+                eprintln!("qwen4exp: using {} n-gram table {table}", qtype(t.ty).name);
+            }
+        }
         // sizing pass (resident layout), then decide where the experts go
         let new_loader = |al, stream_experts| Loader {
             files: &files,
@@ -785,55 +813,127 @@ impl Q4Model {
     }
 
     /// PLE n-gram embeddings of `toks` (preceded by `prev`, oldest first):
-    /// `out[t]` = the `n_heads` table rows of token t, head-major. When `gather` is Some, reads rows via
-    /// O_DIRECT + io_uring (zero OS page-cache bloat, parallel NVMe QD); otherwise falls back to mmap.
-    pub(crate) fn ple_embed(&self, prev: &[i32], toks: &[i32], out: &mut [f32], gather: Option<&mut crate::model::DirectGather>) {
+    /// `out[t]` = the `n_heads` table rows of token t, head-major. When `gather` is Some, reads unique rows
+    /// in ascending file order via O_DIRECT + io_uring (zero OS page-cache bloat, parallel NVMe QD);
+    /// otherwise falls back to mmap.
+    pub(crate) fn ple_embed(
+        &self, prev: &[i32], toks: &[i32], out: &mut [f32], gather: Option<&mut crate::model::DirectGather>, rows: &mut PleRows,
+    ) {
         let (Some(p), Some((fi, t))) = (self.hp.ple.as_ref(), self.ple_table.as_ref()) else { die!("qwen4exp: no PLE table") };
-        let (hd, nh) = (p.head_dim, p.n_heads);
+        let hd = p.head_dim;
         let rb = row_bytes(t.ty, hd as i64);
-        let n_rows = t.ne[1] as u64;
-        let at = |i: usize, s: usize| -> Option<i32> {
-            // token s positions before toks[i]
-            if s <= i { Some(toks[i - s]) } else { prev.len().checked_sub(s - i).map(|j| prev[j]) }
-        };
-        let mut ctx = vec![0u64; p.ngram];
-        let mut rows = Vec::with_capacity(toks.len() * nh);
-        for (i, &tok) in toks.iter().enumerate() {
-            ctx[0] = tok as u64;
-            let mut cut = false;
-            for (s, c) in ctx.iter_mut().enumerate().skip(1) {
-                let tk = if cut { None } else { at(i, s) };
-                cut = cut || tk.is_none_or(|v| v < 0 || v == p.eos);
-                *c = if cut { p.eos as u64 } else { tk.unwrap() as u64 };
+        rows.prepare(p, prev, toks, t.ne[1] as u64);
+        let mut decode = |group: &[(usize, usize)], bytes: &[u8]| {
+            let first = group[0].1 * hd;
+            dequant_row(t.ty, bytes, &mut out[first..first + hd], hd);
+            for &(_, idx) in &group[1..] {
+                out.copy_within(first..first + hd, idx * hd);
             }
-            for n in 2..=p.ngram {
-                let mut mixed = ctx[0].wrapping_mul(p.multipliers[0]);
-                for j in 1..n {
-                    mixed ^= ctx[j].wrapping_mul(p.multipliers[j]);
-                }
-                for g in 0..p.heads_per_ngram {
-                    let h = (n - 2) * p.heads_per_ngram + g;
+        };
+        let groups = || rows.order.chunk_by(|a, b| a.0 == b.0);
+        if let Some(g) = gather {
+            rows.offsets.clear();
+            rows.offsets.extend(groups().map(|group| (t.file_offset + group[0].0 * rb) as u64));
+            // read_rows delivers callbacks in offset order even when completions arrive out of order.
+            let mut pending = groups();
+            g.read_rows(&rows.offsets, rb, |_, bytes| decode(pending.next().unwrap(), bytes));
+        } else {
+            let data = self.files[*fi].tensor_data(t);
+            for group in groups() {
+                let start = group[0].0 * rb;
+                decode(group, &data[start..start + rb]);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PleRows {
+    // (table row, destination slot), grouped in file order
+    order: Vec<(usize, usize)>,
+    offsets: Vec<u64>,
+}
+
+impl PleRows {
+    fn prepare(&mut self, p: &PleParams, prev: &[i32], toks: &[i32], n_rows: u64) {
+        self.order.clear();
+        self.order.reserve(toks.len() * p.n_heads);
+        for (i, &tok) in toks.iter().enumerate() {
+            let mut mixed = (tok as u64).wrapping_mul(p.multipliers[0]);
+            let mut cut = false;
+            for s in 1..p.ngram {
+                let earlier = if s <= i {
+                    toks[i - s]
+                } else {
+                    prev.len().checked_sub(s - i).map_or(p.eos, |j| prev[j])
+                };
+                cut |= earlier < 0 || earlier == p.eos;
+                let id = if cut { p.eos } else { earlier };
+                mixed ^= (id as u64).wrapping_mul(p.multipliers[s]);
+                for h in (s - 1) * p.heads_per_ngram..s * p.heads_per_ngram {
                     let row = mixed % p.head_vocab[h] + p.head_offsets[h];
                     if row >= n_rows {
                         die!("qwen4exp: PLE row {row} out of range");
                     }
-                    rows.push(row as usize);
+                    self.order.push((row as usize, self.order.len()));
                 }
             }
         }
-        if let Some(g) = gather {
-            let base = t.file_offset as u64;
-            let offsets: Vec<u64> = rows.iter().map(|&r| base + (r * rb) as u64).collect();
-            g.read_rows(&offsets, rb, |idx, bytes| {
-                let o = idx * hd;
-                dequant_row(t.ty, bytes, &mut out[o..o + hd], hd);
-            });
-        } else {
-            let data = self.files[*fi].tensor_data(t);
-            for (idx, &r) in rows.iter().enumerate() {
-                let o = idx * hd;
-                dequant_row(t.ty, &data[r * rb..(r + 1) * rb], &mut out[o..o + hd], hd);
-            }
+        if toks.len() > 1 {
+            self.order.sort_unstable_by_key(|&(r, _)| r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PleParams, PleRows};
+
+    fn test_ple() -> PleParams {
+        PleParams {
+            layer: 1,
+            ngram: 3,
+            heads_per_ngram: 2,
+            n_heads: 4,
+            head_dim: 4,
+            conv_kernel: 2,
+            eos: 99,
+            multipliers: vec![131, 257, 521],
+            head_offsets: vec![0, 100, 200, 300],
+            head_vocab: vec![97, 89, 83, 79],
+        }
+    }
+
+    fn expand(p: &PleParams, prev: &[i32], toks: &[i32]) -> Vec<usize> {
+        let mut rows = PleRows::default();
+        rows.prepare(p, prev, toks, 400);
+        assert!(rows.order.windows(2).all(|w| w[0].0 <= w[1].0));
+        let mut out = vec![usize::MAX; toks.len() * p.n_heads];
+        for (row, idx) in rows.order {
+            out[idx] = row;
+        }
+        out
+    }
+
+    #[test]
+    fn ple_dedup_matches_chunked_history_and_eos_cuts() {
+        let p = test_ple();
+        let toks = [10, 20, 30, 10, 20, 30, 99, 10, 20, 30, 99, 99, 10, 20];
+        let full = expand(&p, &[], &toks);
+        assert_eq!(&full[8..12], &full[20..24]);
+        // Verify EOS cuts predecessor leakage across chunk boundaries (chunk sizes 1..=5).
+        for cs in 1..=5 {
+            let mut hist = Vec::new();
+            let mut got = Vec::new();
+            for chunk in toks.chunks(cs) {
+                got.extend_from_slice(&expand(&p, &hist, chunk));
+                hist.extend_from_slice(chunk);
+                let drop = hist.len().saturating_sub(p.ngram - 1);
+                hist.drain(..drop);
+            }
+            assert_eq!(got, full, "chunk size {cs} diverged from full lookup");
+        }
+        assert_eq!(expand(&p, &[], &[20]), expand(&p, &[30, 99], &[20]));
+        assert_ne!(expand(&p, &[], &[20]), expand(&p, &[30, 10], &[20]));
     }
 }

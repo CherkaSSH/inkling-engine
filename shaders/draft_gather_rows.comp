@@ -1,0 +1,45 @@
+#version 460
+// Draft-vocabulary shortlist: copy whole rows of a packed LM head (every plane, row-major) into a compact head.
+// LIST holds n pairs (dst row, src row); each workgroup copies whole rows, striding over the list.
+// Plane row bytes are even for every packed type; 0 marks an absent plane.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t SRC_Q;
+    uint64_t SRC_S;
+    uint64_t SRC_H;
+    uint64_t DST_Q;
+    uint64_t DST_S;
+    uint64_t DST_H;
+    uint64_t LIST;
+    uint rb_q;
+    uint rb_s;
+    uint rb_h;
+    uint n;
+} pc;
+
+void copy_row(uint64_t src, uint64_t dst, uint rb, uint s_row, uint d_row) {
+    if (rb == 0u) return;
+    const uint64_t so = src + uint64_t(s_row) * uint64_t(rb);
+    const uint64_t d0 = dst + uint64_t(d_row) * uint64_t(rb);
+    if ((rb & 3u) == 0u) {
+        PU32 s = PU32(so);
+        PU32 d = PU32(d0);
+        for (uint i = gl_LocalInvocationID.x; i < (rb >> 2); i += 256u) d.v[i] = s.v[i];
+    } else {
+        PU16 s = PU16(so);
+        PU16 d = PU16(d0);
+        for (uint i = gl_LocalInvocationID.x; i < (rb >> 1); i += 256u) d.v[i] = s.v[i];
+    }
+}
+
+void main() {
+    for (uint e = gl_WorkGroupID.x; e < pc.n; e += gl_NumWorkGroups.x) {
+        const uvec2 p = PU32x2(pc.LIST).v[e];
+        copy_row(pc.SRC_Q, pc.DST_Q, pc.rb_q, p.y, p.x);
+        copy_row(pc.SRC_S, pc.DST_S, pc.rb_s, p.y, p.x);
+        copy_row(pc.SRC_H, pc.DST_H, pc.rb_h, p.y, p.x);
+    }
+}

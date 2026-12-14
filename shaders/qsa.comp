@@ -6,8 +6,9 @@
 //   RMS-normed and rotated to its first member. A token at p sees the complete blocks b < (p+1)/KP and its
 //   tail (the (p+1) % KP newest cells). It attends to the tail plus the TOPN best visible blocks by
 //   score = sum_h relu(q_h . key_b) / sqrt(Di) (all visible blocks when there are at most TOPN). Scores tie
-//   (often at 0 after the ReLU), so the selection replays llama.cpp's CPU top_k: libstdc++ std::partial_sort
-//   (heap select) over the block indices in order, comparing score[a] > score[b].
+//   (often at 0 after the ReLU), so a tie at the cutoff is resolved as llama.cpp's CPU top_k does: libstdc++
+//   std::partial_sort (heap select) over the block indices in order, comparing score[a] > score[b]. Without such a
+//   tie the selection is unique and found in parallel (OP 4).
 // K/V and the indexer keys are stored as f16 (llama.cpp's default f16 cache).
 #include "common.glsl"
 
@@ -222,13 +223,29 @@ void main() {
 }
 
 #elif OP == 4
-// per-token block selection, replaying std::partial_sort(idx, idx + K, idx + n, score[a] > score[b]) as in
-// ggml's CPU top_k: heap select over the cache's n = (pos0 + ntok) / KP blocks, invisible ones at -inf.
-// Rewrites the score row as a mask (1 selected, -1 not) and sets the threshold to 0.5; when at most K blocks
-// are visible all of them are kept (threshold 0, scores untouched). Thread 0 only.
-//   A = scores [t][N6], B = threshold [t]; N3 = pos0, N5 = KP, N4 = ntok, N7 = K (<= 512); grid (T)
+// per-token block selection. Selects what std::partial_sort(idx, idx + K, idx + nv, score[a] > score[b]) selects in
+// ggml's CPU top_k (the K best of the nv blocks this token sees), in parallel:
+//   1. radix select (four 8-bit MSD histogram passes over the float bits; visible scores are >= +0, so their bits
+//      order like unsigned integers) finds the K-th largest score and how many blocks tie with it;
+//   2. when the tie group at the cutoff is exactly what is still needed, the selection is unique (score >= cutoff)
+//      and an order-preserving compaction writes its K block indices in ascending order;
+//   3. otherwise the tie would be broken by the heap's internal order: thread 0 replays the libstdc++ heap select
+//      and the K chosen blocks are sorted by rank.
+// Blocks invisible to this token (b >= nv) never enter the heap in the original (they compare as -inf), so the
+// heap runs over [0, nv). A token that sees at most K blocks keeps all of them: its count is 0xFFFFFFFF (dense
+// traversal) and its scores stay untouched. With N0 = 1 (--dump) the score row is also rewritten as the 1 / -1
+// selection mask over the n blocks of the cache.
+//   A = scores [t][N6], B = selection rows [t][N2] u32: (count, K ascending block indices);
+//   N0 = write mask, N2 = selection row stride (>= K + 1), N3 = pos0, N4 = ntok, N5 = KP, N6 = score row stride,
+//   N7 = K (<= 512); grid (T)
 shared uint hp[512];
+shared uint s_sorted[512];
+shared uint s_hist[256];
+shared uint s_sc[16];
+shared uint s_res[3];
+shared uint s_cnt[2][16];
 uint g_row;
+uint kb(uint b) { return floatBitsToUint(PF32(pc.A).v[g_row + b]); }
 bool cmp(uint a, uint b) { return PF32(pc.A).v[g_row + a] > PF32(pc.A).v[g_row + b]; }
 void push_heap(uint hole, uint top, uint value) {
     uint parent = (hole - 1u) / 2u;
@@ -258,116 +275,293 @@ void adjust_heap(uint hole, uint len, uint value) {
 void main() {
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint nv = (pc.N3 + t + 1u) / pc.N5, n = (pc.N3 + pc.N4) / pc.N5, k = pc.N7;
+    PU32 sel = PU32(pc.B + uint64_t(t) * uint64_t(pc.N2) * 4ul);
     if (nv <= k) {
-        if (tid == 0u) PF32(pc.B).v[t] = 0.0;
+        if (tid == 0u) sel.v[0] = 0xFFFFFFFFu;
         return;
     }
     g_row = t * pc.N6;
-    if (tid == 0u) {
-        // invisible blocks of this chunk compare as -inf
-        for (uint b = nv; b < n; ++b) PF32(pc.A).v[g_row + b] = uintBitsToFloat(0xFF800000u);
-        for (uint i = 0; i < k; ++i) hp[i] = i;
-        if (k >= 2u) {
-            uint parent = (k - 2u) / 2u;
-            while (true) {
-                adjust_heap(parent, k, hp[parent]);
-                if (parent == 0u) break;
-                parent--;
+
+    // radix select of the K-th largest score: after the loop the blocks with key >= pref are the K best when exact
+    uint pref = 0u, pmask = 0u, need = k;
+    bool exact = false;
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint sh = 24u - 8u * pass;
+        s_hist[tid] = 0u;
+        barrier();
+        for (uint b = tid; b < nv; b += 256u) {
+            const uint key = kb(b);
+            if ((key & pmask) == pref) atomicAdd(s_hist[(key >> sh) & 255u], 1u);
+        }
+        barrier();
+        // thread i holds bin 255 - i: the inclusive scan counts the blocks in bins >= its own
+        const uint hv = s_hist[255u - tid];
+        uint incl = subgroupInclusiveAdd(hv);
+        if (lane == gl_SubgroupSize - 1u) s_sc[sg] = incl;
+        barrier();
+        for (uint s = 0u; s < sg; ++s) incl += s_sc[s];
+        if (incl >= need && incl - hv < need) {
+            s_res[0] = 255u - tid;
+            s_res[1] = need - (incl - hv);
+            s_res[2] = hv;
+        }
+        barrier();
+        pref |= s_res[0] << sh;
+        pmask |= 0xFFu << sh;
+        need = s_res[1];
+        // the cutoff bin holds exactly the blocks still needed: nothing left to break ties between
+        if (s_res[2] == need) {
+            exact = true;
+            break;
+        }
+    }
+
+    if (exact) {
+        // ascending compaction of key >= pref, 4 consecutive blocks per thread per tile of 1024
+        uint base = 0u, par = 0u;
+        for (uint tile = 0u; tile < nv; tile += 1024u) {
+            const uint i0 = tile + tid * 4u;
+            bool f[4];
+            uint c = 0u;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                f[j] = i0 + j < nv && kb(i0 + j) >= pref;
+                c += f[j] ? 1u : 0u;
+                // each block is read once here by its owner, so the mask can overwrite the score in place
+                if (pc.N0 != 0u && i0 + j < nv) PF32(pc.A).v[g_row + i0 + j] = f[j] ? 1.0 : -1.0;
+            }
+            const uint ex = subgroupExclusiveAdd(c);
+            if (lane == gl_SubgroupSize - 1u) s_cnt[par][sg] = ex + c;
+            barrier();
+            uint off = base;
+            for (uint s = 0u; s < sg; ++s) off += s_cnt[par][s];
+            uint tot = off - base;
+            for (uint s = sg; s < gl_NumSubgroups; ++s) tot += s_cnt[par][s];
+            uint o = off + ex;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                if (f[j]) {
+                    if (o < k) sel.v[1u + o] = i0 + j;
+                    ++o;
+                }
+            }
+            base += tot;
+            par ^= 1u;
+        }
+        if (pc.N0 != 0u) for (uint b = nv + tid; b < n; b += 256u) PF32(pc.A).v[g_row + b] = -1.0;
+    } else {
+        if (tid == 0u) {
+            for (uint i = 0; i < k; ++i) hp[i] = i;
+            if (k >= 2u) {
+                uint parent = (k - 2u) / 2u;
+                while (true) {
+                    adjust_heap(parent, k, hp[parent]);
+                    if (parent == 0u) break;
+                    parent--;
+                }
+            }
+            for (uint i = k; i < nv; ++i)
+                if (cmp(i, hp[0])) adjust_heap(0u, k, i);
+        }
+        barrier();
+        // block indices are distinct: the number of smaller ones is the ascending rank
+        for (uint e = tid; e < k; e += 256u) {
+            const uint v = hp[e];
+            uint r = 0u;
+            for (uint j = 0u; j < k; ++j) r += hp[j] < v ? 1u : 0u;
+            sel.v[1u + r] = v;
+            s_sorted[r] = v;
+        }
+        if (pc.N0 != 0u) {
+            barrier();
+            for (uint b = tid; b < n; b += 256u) {
+                uint lo = 0u, hi = k;
+                while (lo < hi) {
+                    const uint mid = (lo + hi) >> 1;
+                    if (s_sorted[mid] < b) lo = mid + 1u; else hi = mid;
+                }
+                PF32(pc.A).v[g_row + b] = (lo < k && s_sorted[lo] == b) ? 1.0 : -1.0;
             }
         }
-        for (uint i = k; i < n; ++i)
-            if (cmp(i, hp[0])) adjust_heap(0u, k, i);
-        for (uint b = 0; b < n; ++b) PF32(pc.A).v[g_row + b] = -1.0;
-        for (uint i = 0; i < k; ++i) PF32(pc.A).v[g_row + hp[i]] = 1.0;
-        PF32(pc.B).v[t] = 0.5;
     }
+    if (tid == 0u) sel.v[0] = k;
 }
 
 #elif OP == 5
-// attention over the tail + the selected blocks, then the sigmoid output gate. grid (nh, T); 16 subgroups of 16
-// lanes, each lane 16 of the D = 256 dims; subgroups take cells round-robin (online softmax), merged at the end.
-//   E = Q [t][nh][D], F = gate [t][nh][D], G = K f16, H = V f16, A = scores [t][N6], B = threshold [t],
-//   C = out [t][nh*D]; N0 = nh, N1 = nkv, N2 = D (256), N3 = pos0, N5 = KP, N6 = score stride; F0 = kq scale
-shared float s_m[16], s_l[16];
+// attention over the tail + the selected blocks, then the sigmoid output gate. grid (nh / HG, T): a workgroup takes
+// the HG query heads that share one KV head, so every K/V row is loaded and unpacked once for all of them. 16
+// subgroups of 16 lanes, each lane 16 of the D = 256 dims; subgroup sg takes the cells c = sg (mod 16) in ascending
+// order (online softmax per head), merged at the end. A selected block b owns the cells b * KP .. b * KP + KP - 1;
+// walking the selected blocks in ascending order and then the tail visits every subgroup's cells in the same order
+// as a scan over all cells, without touching the unselected ones.
+//   E = Q [t][nh][D], F = gate [t][nh][D], G = K, H = V, A = selection rows [t][N6] (see OP 4), C = out [t][nh*D];
+//   N0 = nh, N1 = nkv, N2 = D (256), N3 = pos0, N5 = KP, N6 = selection row stride, N7 = TOPN (0: dense);
+//   F0 = kq scale; -DHG = query heads per workgroup (divides nh / nkv); -DKV_TQ4: TurboQuant 4-bit K/V, else f16
+#ifndef HG
+#error "HG not set"
+#endif
+shared float s_m[HG][16], s_l[HG][16];
 shared float s_acc[16][256];
-void main() {
-    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
-    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    const uint nh = pc.N0, nkv = pc.N1, d = pc.N2, kp = pc.N5;
-    const uint p = pc.N3 + t, kvh = h / (nh / nkv);
-    const uint nv = (p + 1u) / kp, tail0 = nv * kp;
-    const bool sparse = pc.N7 != 0u;
-    const float thr = sparse ? PF32(pc.B).v[t] : -1e30;
-    float q[16];
-    [[unroll]] for (uint r = 0; r < 16u; ++r) q[r] = PF32(pc.E).v[(t * nh + h) * d + lane * 16u + r];
-    float m = -1e30, l = 0.0;
-    float acc[16];
-    [[unroll]] for (uint r = 0; r < 16u; ++r) acc[r] = 0.0;
-    for (uint c = sg; c <= p; c += 16u) {
-        if (sparse && c < tail0 && PF32(pc.A).v[t * pc.N6 + c / kp] < thr) continue;
-        float s = 0.0;
-        if (pc.N4 == 1u) {
-            const uint r34 = (c * nkv + kvh) * 34u;
-            const uint kw0 = PU32(pc.G).v[r34 + lane * 2u];
-            const uint kw1 = PU32(pc.G).v[r34 + lane * 2u + 1u];
-            const float sk = PF32(pc.G).v[r34 + 32u + (lane >> 3)];
-            [[unroll]] for (uint r = 0; r < 8u; ++r) s += q[r] * TQ4_CB[(kw0 >> (r * 4u)) & 15u];
-            [[unroll]] for (uint r = 0; r < 8u; ++r) s += q[8u + r] * TQ4_CB[(kw1 >> (r * 4u)) & 15u];
-            s = subgroupAdd(s * sk) * pc.F0;
-            const float mn = max(m, s);
-            const float corr = exp(m - mn), e = exp(s - mn);
-            l = l * corr + e;
-            const uint vw0 = PU32(pc.H).v[r34 + lane * 2u];
-            const uint vw1 = PU32(pc.H).v[r34 + lane * 2u + 1u];
-            const float ev = e * PF32(pc.H).v[r34 + 32u + (lane >> 3)];
-            [[unroll]] for (uint r = 0; r < 8u; ++r) acc[r] = acc[r] * corr + ev * TQ4_CB[(vw0 >> (r * 4u)) & 15u];
-            [[unroll]] for (uint r = 0; r < 8u; ++r) acc[8u + r] = acc[8u + r] * corr + ev * TQ4_CB[(vw1 >> (r * 4u)) & 15u];
-            m = mn;
-        } else {
-            const uint ko8 = ((c * nkv + kvh) * d + lane * 16u) >> 3;
-            const uvec4 kv0 = PU32x4(pc.G).v[ko8];
-            const uvec4 kv1 = PU32x4(pc.G).v[ko8 + 1u];
-            const vec2 ka = unpackHalf2x16(kv0.x), kb = unpackHalf2x16(kv0.y), kc = unpackHalf2x16(kv0.z), kd = unpackHalf2x16(kv0.w);
-            const vec2 ke = unpackHalf2x16(kv1.x), kf = unpackHalf2x16(kv1.y), kg = unpackHalf2x16(kv1.z), kh = unpackHalf2x16(kv1.w);
-            s = q[0]*ka.x + q[1]*ka.y + q[2]*kb.x + q[3]*kb.y + q[4]*kc.x + q[5]*kc.y + q[6]*kd.x + q[7]*kd.y
-              + q[8]*ke.x + q[9]*ke.y + q[10]*kf.x + q[11]*kf.y + q[12]*kg.x + q[13]*kg.y + q[14]*kh.x + q[15]*kh.y;
-            s = subgroupAdd(s) * pc.F0;
-            const float mn = max(m, s);
-            const float corr = exp(m - mn), e = exp(s - mn);
-            l = l * corr + e;
-            const uvec4 vv0 = PU32x4(pc.H).v[ko8];
-            const uvec4 vv1 = PU32x4(pc.H).v[ko8 + 1u];
-            const vec2 va = unpackHalf2x16(vv0.x), vb = unpackHalf2x16(vv0.y), vc = unpackHalf2x16(vv0.z), vd = unpackHalf2x16(vv0.w);
-            const vec2 ve = unpackHalf2x16(vv1.x), vf = unpackHalf2x16(vv1.y), vg = unpackHalf2x16(vv1.z), vh = unpackHalf2x16(vv1.w);
-            acc[0]  = acc[0]  * corr + e * va.x; acc[1]  = acc[1]  * corr + e * va.y;
-            acc[2]  = acc[2]  * corr + e * vb.x; acc[3]  = acc[3]  * corr + e * vb.y;
-            acc[4]  = acc[4]  * corr + e * vc.x; acc[5]  = acc[5]  * corr + e * vc.y;
-            acc[6]  = acc[6]  * corr + e * vd.x; acc[7]  = acc[7]  * corr + e * vd.y;
-            acc[8]  = acc[8]  * corr + e * ve.x; acc[9]  = acc[9]  * corr + e * ve.y;
-            acc[10] = acc[10] * corr + e * vf.x; acc[11] = acc[11] * corr + e * vf.y;
-            acc[12] = acc[12] * corr + e * vg.x; acc[13] = acc[13] * corr + e * vg.y;
-            acc[14] = acc[14] * corr + e * vh.x; acc[15] = acc[15] * corr + e * vh.y;
-            m = mn;
+shared uint s_sel[512];
+
+float g_q[HG * 16];
+float g_acc[HG * 16];
+float g_m[HG], g_l[HG];
+uint g_kvh;
+
+// one cell (K/V row of the group's KV head) for the whole subgroup, all HG heads.
+// Stream K into the dot product before loading V. Keep the serial F16 addition order.
+void attend(uint c) {
+    const uint lane = gl_SubgroupInvocationID;
+    float sc[HG], corr[HG], e[HG];
+#ifdef KV_TQ4
+    const uint r34 = (c * pc.N1 + g_kvh) * 34u;
+    const uvec2 kw = PU32x2(pc.G).v[(r34 >> 1) + lane];
+    const float sk = PF32(pc.G).v[r34 + 32u + (lane >> 3)];
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] = 0.0;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const float kv = s_x[(kw.x >> (r * 4u)) & 15u];
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] += g_q[hh * 16u + r] * kv;
+    }
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const float kv = s_x[(kw.y >> (r * 4u)) & 15u];
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] += g_q[hh * 16u + 8u + r] * kv;
+    }
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] = subgroupAdd(sc[hh] * sk) * pc.F0;
+#else
+    const uint ko8 = ((c * pc.N1 + g_kvh) * 256u + lane * 16u) >> 3;
+    const uvec4 kv0 = PU32x4(pc.G).v[ko8], kv1 = PU32x4(pc.G).v[ko8 + 1u];
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] = 0.0;
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const vec2 a = unpackHalf2x16(kv0[r]);
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+            sc[hh] += g_q[hh * 16u + 2u * r] * a.x;
+            sc[hh] += g_q[hh * 16u + 2u * r + 1u] * a.y;
         }
     }
-    if (lane == 0u) { s_m[sg] = m; s_l[sg] = l; }
-    [[unroll]] for (uint r = 0; r < 16u; ++r) s_acc[sg][lane * 16u + r] = acc[r];
-    barrier();
-    const uint i = gl_LocalInvocationID.x;
-    float M = -1e30;
-    for (uint k = 0; k < 16u; ++k) M = max(M, s_m[k]);
-    float L = 0.0, o = 0.0;
-    for (uint k = 0; k < 16u; ++k) {
-        const float w = exp(s_m[k] - M);
-        L += s_l[k] * w;
-        o += s_acc[k][i] * w;
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const vec2 b = unpackHalf2x16(kv1[r]);
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+            sc[hh] += g_q[hh * 16u + 8u + 2u * r] * b.x;
+            sc[hh] += g_q[hh * 16u + 8u + 2u * r + 1u] * b.y;
+        }
     }
-    float res = o / L;
-    if (pc.N4 == 1u) res = rht_inv(res, i);
-    const float g = PF32(pc.F).v[(t * nh + h) * d + i];
-    PF32(pc.C).v[(t * nh + h) * d + i] = res * (1.0 / (1.0 + exp(-g)));
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) sc[hh] = subgroupAdd(sc[hh]) * pc.F0;
+#endif
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+        const float mn = max(g_m[hh], sc[hh]);
+        corr[hh] = exp(g_m[hh] - mn);
+        e[hh] = exp(sc[hh] - mn);
+        g_l[hh] = g_l[hh] * corr[hh] + e[hh];
+        g_m[hh] = mn;
+    }
+#ifdef KV_TQ4
+    const uvec2 vw = PU32x2(pc.H).v[(r34 >> 1) + lane];
+    const float sv = PF32(pc.H).v[r34 + 32u + (lane >> 3)];
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) e[hh] *= sv;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const float vv = s_x[(vw.x >> (r * 4u)) & 15u];
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh)
+            g_acc[hh * 16u + r] = g_acc[hh * 16u + r] * corr[hh] + e[hh] * vv;
+    }
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        const float vv = s_x[(vw.y >> (r * 4u)) & 15u];
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh)
+            g_acc[hh * 16u + 8u + r] = g_acc[hh * 16u + 8u + r] * corr[hh] + e[hh] * vv;
+    }
+#else
+    const uvec4 vv0 = PU32x4(pc.H).v[ko8], vv1 = PU32x4(pc.H).v[ko8 + 1u];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const vec2 a = unpackHalf2x16(vv0[r]);
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+            g_acc[hh * 16u + 2u * r] = g_acc[hh * 16u + 2u * r] * corr[hh] + e[hh] * a.x;
+            g_acc[hh * 16u + 2u * r + 1u] = g_acc[hh * 16u + 2u * r + 1u] * corr[hh] + e[hh] * a.y;
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const vec2 b = unpackHalf2x16(vv1[r]);
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+            g_acc[hh * 16u + 8u + 2u * r] = g_acc[hh * 16u + 8u + 2u * r] * corr[hh] + e[hh] * b.x;
+            g_acc[hh * 16u + 8u + 2u * r + 1u] = g_acc[hh * 16u + 8u + 2u * r + 1u] * corr[hh] + e[hh] * b.y;
+        }
+    }
+#endif
+}
+
+void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint nh = pc.N0, nkv = pc.N1, kp = pc.N5;
+    const uint h0 = gl_WorkGroupID.x * uint(HG);
+    const uint p = pc.N3 + t;
+    const uint nv = (p + 1u) / kp, tail0 = nv * kp;
+    g_kvh = h0 / (nh / nkv);
+    PU32 sel = PU32(pc.A + uint64_t(t) * uint64_t(pc.N6) * 4ul);
+    const uint cnt = pc.N7 != 0u ? sel.v[0] : 0xFFFFFFFFu;
+    const bool dense = cnt == 0xFFFFFFFFu;
+    if (!dense) {
+        for (uint i = tid; i < cnt; i += 256u) s_sel[i] = sel.v[1u + i];
+    }
+#ifdef KV_TQ4
+    // The inverse rotation reuses this scratch only after the reduction barrier.
+    if (tid < 16u) s_x[tid] = TQ4_CB[tid];
+    barrier();
+#else
+    if (!dense) barrier();
+#endif
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+        const uint qb = ((t * nh + h0 + hh) * 256u + lane * 16u) >> 2;
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const vec4 v = PF32x4(pc.E).v[qb + r];
+            g_q[hh * 16u + 4u * r] = v.x; g_q[hh * 16u + 4u * r + 1u] = v.y;
+            g_q[hh * 16u + 4u * r + 2u] = v.z; g_q[hh * 16u + 4u * r + 3u] = v.w;
+        }
+        g_m[hh] = -1e30;
+        g_l[hh] = 0.0;
+        [[unroll]] for (uint r = 0u; r < 16u; ++r) g_acc[hh * 16u + r] = 0.0;
+    }
+    if (dense) {
+        for (uint c = sg; c <= p; c += 16u) attend(c);
+    } else {
+        for (uint it = 0u; it < cnt; it += 16u) {
+            const uint e = it + lane;
+            const uint b = e < cnt ? s_sel[e] : 0u;
+            // the cells of block b that this subgroup owns: j = j0, j0 + 16, ... < KP
+            const bool hit = e < cnt && ((sg - b * kp) & 15u) < kp;
+            uint msk = subgroupBallot(hit).x;
+            while (msk != 0u) {
+                const uint l = uint(findLSB(msk));
+                msk &= msk - 1u;
+                const uint bb = s_sel[it + l];
+                for (uint j = (sg - bb * kp) & 15u; j < kp; j += 16u) attend(bb * kp + j);
+            }
+        }
+        for (uint c = tail0 + ((sg - tail0) & 15u); c <= p; c += 16u) attend(c);
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) { s_m[hh][sg] = g_m[hh]; s_l[hh][sg] = g_l[hh]; }
+    }
+    [[unroll]] for (uint hh = 0u; hh < uint(HG); ++hh) {
+        [[unroll]] for (uint r = 0u; r < 16u; ++r) s_acc[sg][lane * 16u + r] = g_acc[hh * 16u + r];
+        barrier();
+        float M = -1e30;
+        for (uint k = 0u; k < 16u; ++k) M = max(M, s_m[hh][k]);
+        float L = 0.0, o = 0.0;
+        for (uint k = 0u; k < 16u; ++k) {
+            const float w = exp(s_m[hh][k] - M);
+            L += s_l[hh][k] * w;
+            o += s_acc[k][tid] * w;
+        }
+        barrier();
+        float res = o / L;
+#ifdef KV_TQ4
+        res = rht_inv(res, tid);
+#endif
+        const uint oi = (t * nh + h0 + hh) * 256u + tid;
+        const float g = PF32(pc.F).v[oi];
+        PF32(pc.C).v[oi] = res * (1.0 / (1.0 + exp(-g)));
+    }
 }
 
 #else

@@ -10,7 +10,7 @@ use inkling::dflash::DFlash;
 use inkling::qwen4::model::Arch;
 use inkling::dspark::Dspark;
 use inkling::engine::{Engine, KvType};
-use inkling::generate::{Drafter, decode_tokens, warmup_engine};
+use inkling::generate::{DraftOptions, Drafter, decode_tokens, warmup_engine};
 use inkling::gguf::GgufFile;
 use inkling::model::{Model, ModelOptions, MoeCacheStats};
 use inkling::sampler::{Sampler, SamplerParams};
@@ -48,7 +48,8 @@ fn usage() {
   --profile       per-kernel GPU time for one decode step\n\
   --kbench        isolated kernel launch-shape sweep (development)\n\
   --ubatch N      prompt tokens per forward pass (1..1024, default 1024); buffers are sized for max(N, 128)\n\
-  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller)\n\
+  --kv TYPE       KV cache: f16 (default), tq4 / tq3 = TurboQuant 4 / 3 bit (3.8x / 4.9x smaller),\n\
+                  mixed = f16 sliding-window layers + tq4 full-attention layers\n\
   --requant-attn  requantize Q8_0 attention weights to Q4_K at load time (faster decode on IQ1_S)\n\
   --mem SIZE      total memory limit (e.g. 20G, 18000M, 16.5G): reserves exact KV cache & runtime first,\n\
                   pins highest-priority MoE layers, and streams the rest from SSD via O_DIRECT LRU cache\n\
@@ -62,8 +63,10 @@ fn usage() {
   --dflash-q4     pack the DFlash2 backbone as Q4_K instead of Q8_0 (half the weights, lower acceptance)\n\
   --dflash-full-head  draft with the target LM head instead of the drafter-only Q4_K copy (slower drafting)\n\
   --draft-n N     draft tokens per step (1..7, default 3; DFlash2 default 7; with --suffix/--dflash the adaptive upper bound)\n\
-  --suffix        CPU suffix speculative decoding: draft the continuation of the latest earlier match of the\n\
-                  context suffix (prompt + output); no drafter weights, greedy output unchanged\n\
+  --suffix        CPU prompt lookup alone or before DFlash2 / Qwen MTP\n\
+  --draft-vocab N limit neural draft projection to a dynamic vocabulary (0 = full, default)\n\
+  --draft-auto    tune DFlash2 / Qwen MTP length by measured time per emitted token\n\
+  --ple PATH      Qwen GSQ: use this GGUF n-gram table instead of the dedicated second shard\n\
   --2dsd [DIR|none] enable 2DSD two-dimensional speculative decoding (default: auto HF cache snapshot;\n\
                   'none' runs depth-only 2DSD without a drafter)\n\
   --2dsd-stage S  2DSD schedule: stage1, stage2a, or stage2b (default stage1 with drafter, stage2b without)\n\
@@ -78,7 +81,7 @@ fn usage() {
   --serve [HOST:]PORT  OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)\n\
                   with prompt caching; -n sets the default max_tokens (default: rest of the context)\n\
   --cache-slots N prompt-cache checkpoints kept by the server (default 1; each holds the conv rings and\n\
-                  the sliding-window KV, ~210 MiB with f16 KV, ~65 MiB with tq4)\n\
+                  the sliding-window KV, ~210 MiB with f16 or mixed KV, ~65 MiB with tq4)\n\
   --idle-unload S unload MoE experts after S seconds of server inactivity (default: 300s when streaming, 0 = off)\n\
   --no-warmup     skip startup warmup in --serve and -i (compile Vulkan pipelines lazily on first turn)\n\
   -v              verbose\n"
@@ -194,25 +197,15 @@ fn prefill_inject(
     mut df: Option<&mut DFlash>,
     toks: &[i32],
 ) -> Vec<f32> {
-    let n_vocab = m.hp.n_vocab;
-    let mut lg = Vec::new();
-    let ub = e.ubatch.max(1);
-    let mut i = 0;
-    while i < toks.len() {
-        let p0 = e.pos;
-        let n = ub.min(toks.len() - i);
-        lg = e.forward(m, &toks[i..i + n], false)[..n_vocab].to_vec();
-        let taps = e.taps_addr();
-        let stride = e.tap_stride();
+    let end = e.pos + toks.len();
+    e.prefill(m, toks, |e, p0, n| {
         if let Some(dd) = d.as_deref_mut() {
+            let (taps, stride) = (e.taps_addr(), e.tap_stride());
             dd.inject(e, taps, stride, p0 as i32, n as i32);
+        } else if let Some(df) = df.as_deref_mut() {
+            df.inject_prefill(e, p0, n, end);
         }
-        if let Some(df) = df.as_deref_mut() {
-            df.inject(e, taps, stride, p0 as i32, n as i32);
-        }
-        i += n;
-    }
-    lg
+    }).to_vec()
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -296,6 +289,7 @@ fn real_main() -> i32 {
     let mut serve = String::new();
     let mut use_2dsd = false;
     let mut use_suffix = false;
+    let mut draft_opts = DraftOptions::default();
     let mut dflash_dir = String::new();
     let mut dflash_q4 = false;
     let mut dflash_full_head = false;
@@ -369,6 +363,8 @@ fn real_main() -> i32 {
                 draft_n_set = true;
             }
             "--suffix" => use_suffix = true,
+            "--draft-auto" => draft_opts.auto = true,
+            "--draft-vocab" => draft_opts.vocab = next().parse().unwrap_or_else(|_| die!("--draft-vocab needs a nonnegative integer")),
             "--2dsd" => {
                 use_2dsd = true;
                 if i + 1 < argc && !argv[i + 1].starts_with('-') {
@@ -435,7 +431,8 @@ fn real_main() -> i32 {
                     "f16" => KvType::F16,
                     "tq4" => KvType::Tq4,
                     "tq3" => KvType::Tq3,
-                    _ => die!("--kv must be f16, tq4 or tq3"),
+                    "mixed" => KvType::Mixed,
+                    _ => die!("--kv must be f16, tq4, tq3 or mixed"),
                 }
             }
             "--requant-attn" => mopts.requant_attn = true,
@@ -479,10 +476,13 @@ fn real_main() -> i32 {
     }
     let n_spec = usize::from(!dspark_path.is_empty())
         + usize::from(!dflash_dir.is_empty())
-        + usize::from(use_suffix)
+        + usize::from(use_suffix && dflash_dir.is_empty())
         + usize::from(use_2dsd);
     if n_spec > 1 {
-        die!("only one of --dspark, --dflash, --suffix, --2dsd may be enabled");
+        die!("--dspark and --2dsd cannot be combined with another draft source");
+    }
+    if dflash_dir.is_empty() && (draft_opts.auto || draft_opts.vocab != 0) {
+        die!("--draft-auto and --draft-vocab require --dflash on Inkling");
     }
     if use_2dsd {
         if !serve.is_empty() {
@@ -566,11 +566,7 @@ fn real_main() -> i32 {
     let eff_ctx = if bench { n_ctx.max(pp + tg + 32) } else { n_ctx };
     let eff_ctx_u = eff_ctx.max(0) as usize;
     mopts.n_ctx = eff_ctx as _;
-    mopts.kv_code_bytes = match kv {
-        KvType::F16 => 256,
-        KvType::Tq4 => 68,
-        KvType::Tq3 => 52,
-    } as _;
+    mopts.kv = kv;
     mopts.cache_slots = (if serve.is_empty() { 0 } else { cache_slots.max(0) }) as _;
     mopts.with_dspark = !dspark_path.is_empty() || !dflash_dir.is_empty() || (use_2dsd && !twodsd_dir.is_empty());
     if ubatch < 1 || ubatch > Engine::MAX_T as i64 {
@@ -647,6 +643,7 @@ fn real_main() -> i32 {
             max_tokens: if n_new_set { n_new.max(0) as usize } else { 0 },
             cache_slots: cache_slots.max(0) as usize,
             draft_n,
+            draft_opts,
             suffix: use_suffix,
             idle_unload_s: idle_unload_s as i32,
             warmup,
@@ -776,7 +773,7 @@ fn real_main() -> i32 {
         e.timing = Default::default();
         m.moe_stats = Default::default();
         let t0 = now_s();
-        let mut lg = prefill_inject(&mut m, &mut e, d.as_mut(), df.as_mut(), &ids);
+        let lg = prefill_inject(&mut m, &mut e, d.as_mut(), df.as_mut(), &ids);
         let t1 = now_s();
         let pp_timing = e.timing;
         let pp_moe = m.moe_stats;
@@ -789,6 +786,21 @@ fn real_main() -> i32 {
             dd.timing = Default::default();
         }
         let mut t_sample = 0.0;
+
+        if use_suffix || draft_opts.auto || draft_opts.vocab != 0 {
+            let drafter = Drafter::prepare(None, df.as_mut(), suffix.as_mut(), draft_opts, &ids, false);
+            let r = decode_tokens(
+                &mut m, &mut e, drafter, draft_n, &mut sm, n_vocab, -1, -1, tg_u + 1, &lg,
+                |_, _| true, |_, _, _, _| {},
+            );
+            let generated = r.generated.saturating_sub(1);
+            println!(
+                "pp{}: {:.1} tok/s   tg{} (adaptive n={}): {:.2} tok/s ({} steps, {:.1}% acc)",
+                pp, pp as f64 / (t1 - t0), generated, draft_n, generated as f64 / (now_s() - t2),
+                r.spec_steps, 100.0 * r.draft_accepted as f64 / r.draft_proposed.max(1) as f64,
+            );
+            return 0;
+        }
 
         if let Some(dfl) = df.as_mut() {
             dfl.t_draft_s = 0.0;
@@ -805,9 +817,9 @@ fn real_main() -> i32 {
                 vt.clear();
                 vt.push(next);
                 vt.extend_from_slice(&dt[..k]);
-                let all_lg = e.forward(&mut m, &vt, true)[..(k + 1) * n_vocab].to_vec();
+                let all_lg = e.forward(&mut m, &vt, true);
                 let ts = now_s();
-                let (n_acc, bonus) = sm.verify_draft(&all_lg, n_vocab, &dt[..k], None);
+                let (n_acc, bonus) = sm.verify_draft(all_lg, n_vocab, &dt[..k], None);
                 t_sample += now_s() - ts;
                 let n_commit = n_acc + 1;
                 e.pos = p0 + n_commit;
@@ -853,9 +865,9 @@ fn real_main() -> i32 {
         match d.as_mut() {
             None => {
                 for _ in 0..tg {
-                    lg = e.forward(&mut m, &[next], false)[..n_vocab].to_vec();
+                    let row = e.forward(&mut m, &[next], false);
                     let ts = now_s();
-                    next = sm.sample(&lg);
+                    next = sm.sample(&row[..n_vocab]);
                     t_sample += now_s() - ts;
                 }
                 let t3 = now_s();
@@ -910,9 +922,9 @@ fn real_main() -> i32 {
                     vt.clear();
                     vt.push(next);
                     vt.extend_from_slice(&dt[..k]);
-                    let all_lg = e.forward(&mut m, &vt, true)[..(k + 1) * n_vocab].to_vec();
+                    let all_lg = e.forward(&mut m, &vt, true);
                     let ts = now_s();
-                    let (n_acc, bonus) = sm.verify_draft(&all_lg, n_vocab, &dt[..k], None);
+                    let (n_acc, bonus) = sm.verify_draft(all_lg, n_vocab, &dt[..k], None);
                     t_sample += now_s() - ts;
                     let n_commit = n_acc + 1;
                     e.pos = p0 + n_commit;
@@ -1129,20 +1141,7 @@ fn real_main() -> i32 {
         let t1 = now_s();
         e.timing = Default::default();
         m.moe_stats = Default::default();
-        let drafter = match (d.as_mut(), df.as_mut(), suffix.as_mut()) {
-            (Some(dd), _, _) => Some(Drafter::Dspark(dd)),
-            (None, Some(df), _) => Some(Drafter::Dflash(df)),
-            (None, None, Some(sp)) => {
-                // interactive turns keep earlier turns in the KV cache, so the history keeps growing
-                if interactive {
-                    sp.extend(&ids);
-                } else {
-                    sp.reset(&ids);
-                }
-                Some(Drafter::Suffix(sp))
-            }
-            (None, None, None) => None,
-        };
+        let drafter = Drafter::prepare(d.as_mut(), df.as_mut(), suffix.as_mut(), draft_opts, &ids, interactive);
         let max_new = if n_new_set { n_new_u } else { e.n_ctx.saturating_sub(e.pos) };
         let r = decode_tokens(
             &mut m,
@@ -1183,6 +1182,9 @@ fn real_main() -> i32 {
                 r.generated,
                 r.generated as f64 / (t2 - t1).max(1e-9)
             );
+        }
+        if draft_opts.vocab != 0 && let Some(df) = df.as_ref() {
+            msg += &format!(" | draft vocab: {}", df.draft_vocab_status());
         }
         let ms = &m.moe_stats;
         if m.has_streamed() && (ms.hits + ms.misses) > 0 {

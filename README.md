@@ -7,14 +7,14 @@ Everything runs on the iGPU through Vulkan compute; the CPU only tokenizes, look
 ## Build and run
 
 ```sh
-nix-shell                      # shaderc, vulkan headers/loader, cpp-httplib, nlohmann_json, cmake, ninja
-cmake -B build -G Ninja && ninja -C build
-./build/inkling -p "Explain the Monty Hall problem."            # chat-formatted prompt, streams the reply
-./build/inkling -i                                               # interactive chat
-./build/inkling -m ~/.lmstudio/models/AtomicChat/Inkling-2-Mini-GGUF/Inkling-2-Mini-AD-IQ1_S.gguf -p "..."
-./build/inkling --kv tq4 -c 65536 -p "..."                      # TurboQuant KV cache, long context
-./build/inkling --bench --pp 512 --tg 64                         # throughput
-./build/inkling --profile                                        # per-kernel GPU time (decode step, prefill chunk)
+nix-shell                      # shader compiler and Vulkan loader
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+inkling --presets
+inkling -P inkling -p "Explain the Monty Hall problem."
+inkling -P inkling-mixed -c 65536 -i
+inkling -P qwen-iq2s --draft-auto --draft-vocab 32768 --serve 8080
+inkling -P inkling-fast --bench --pp 512 --tg 64
 ```
 
 Options: `--temp/--top-k/--top-p/--min-p/--seed`, `--effort 0..0.99` (thinking effort line of the chat
@@ -26,10 +26,32 @@ Supported weight types: Q4_K, Q6_K, Q8_0, Q5_0, Q2_0, IQ1_S (+ f32/f16 small ten
 `lmstudio-community/Inkling-2-Mini-Q4_K_M.gguf` (16.0 GiB on GPU) and `AtomicChat/Inkling-2-Mini-AD-IQ1_S.gguf`
 (6.2 GiB on GPU).
 
+### Drafting and long prompts
+
+- `--suffix` tries a prompt or output copy before DFlash2 or Qwen MTP. It can also run alone.
+  The target verifies every proposal, including runs of repeated tokens.
+- `--draft-auto` adjusts the draft length by time per emitted token. `--draft-n` (Inkling) or
+  `--draft` (Qwen) sets the upper bound. Leave it off to use the usual acceptance-based policy.
+- `--draft-vocab N` restricts the neural draft head, not the target vocabulary. A smaller shortlist
+  may lower acceptance or change MTP confidence. `0` keeps the full head. Compare generation speed
+  on your own prompts, especially for prose.
+- `--kv mixed` (Inkling) keeps sliding windows in F16 and stores global keys and values in TQ4.
+  `--kv tq4` compresses all target attention layers. Both are lossy. Use `--kv f16` for comparison.
+- `--ple PATH` replaces the dedicated second shard of a two-shard Qwen GSQ model. Use the
+  [matching n-gram GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#token-embedding-and-n-gram-table).
+  BF16 needs 40.96 GB of disk space. It does not change KV precision. `--q8-bf16` is a separate
+  weight option, not an n-gram selector.
+
+The `qwen-iq2s-1207` preset expects the [updated MTP](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF#speculative-decoding)
+in a copy of the IQ2_S first shard under `mtp-1207/` alongside a link to the original second shard.
+`qwen-iq2s-bf16` uses that first shard with `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` and TQ4 KV.
+See [presets.toml](presets.toml) for paths. Use `-P qwen-iq2s --ple /path/to/table.gguf --kv tq4`
+to select a table without making an MTP copy.
+
 ### OpenAI-compatible server
 
 ```sh
-./build/inkling --serve 127.0.0.1:8080              # add --cache-slots 2 to keep one more prompt checkpoint
+inkling -P inkling --serve 127.0.0.1:8080           # add --cache-slots 2 to keep one more prompt checkpoint
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low","stream":true}'
 ```

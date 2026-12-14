@@ -452,7 +452,7 @@ def main() -> int:
     ap.add_argument("--effort", type=float, default=0.35, help="Thinking effort 0..0.99 (default 0.35)")
     ap.add_argument("--temp", type=float, default=0.6, help="Sampling temperature (default 0.6)")
     ap.add_argument("-c", "--ctx", type=int, default=16384, help="Context size (default 16384)")
-    ap.add_argument("--kv", default="f16", choices=["f16", "tq4", "tq3"], help="KV cache format (default f16)")
+    ap.add_argument("--kv", default="f16", choices=["f16", "tq4", "tq3", "mixed"], help="KV cache format (default f16)")
     ap.add_argument(
         "--dspark",
         nargs="?",

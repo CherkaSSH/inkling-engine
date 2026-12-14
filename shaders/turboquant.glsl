@@ -7,6 +7,8 @@
 //
 // Row layout per (cell, kv head): codes (KV_TQ == 4: 64 B, nibble i in byte i/2; KV_TQ == 3: three
 // 16-byte bit planes) in the codes plane, f32 scale in the scale plane.
+// TQ_CODEBOOK_ONLY: only the codebook (no s_rht shared array or subgroup transform), for kernels with
+// other workgroup / subgroup shapes.
 
 #if KV_TQ == 4
 #define TQ_LEVELS 16u
@@ -19,9 +21,10 @@ const float TQ_CB[16] = float[16](-2.7326, -2.0690, -1.6181, -1.2562, -0.9424, -
 const float TQ_CB[8] = float[8](-2.1520, -1.3440, -0.7560, -0.2451, 0.2451, 0.7560, 1.3440, 2.1520);
 #endif
 
-shared float s_rht[128];
-
 float rht_sign(uint i) { return ((i * 0x9E3779B1u) & 0x10000u) != 0u ? -1.0 : 1.0; }
+
+#ifndef TQ_CODEBOOK_ONLY
+shared float s_rht[128];
 
 // unnormalized Walsh-Hadamard transform of the 128 values held one per invocation
 float fwht128(float v, uint i) {
@@ -40,6 +43,7 @@ float fwht128(float v, uint i) {
 }
 float rht_forward(float x, uint i) { return fwht128(x * rht_sign(i), i) * 0.08838834764831845; }
 float rht_inverse(float u, uint i) { return fwht128(u, i) * rht_sign(i) * 0.08838834764831845; }
+#endif
 
 #ifdef KV_TQ
 // code of coordinate z (in units of the expected coordinate std): number of decision thresholds below z
