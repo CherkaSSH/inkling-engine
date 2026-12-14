@@ -8,8 +8,8 @@ use ash::vk as avk;
 
 use crate::die;
 use crate::gguf::{
-    T_BF16, T_F16, T_IQ1_M, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_XS, T_NVFP4, T_Q2_0,
-    T_Q2_K, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
+    T_BF16, T_F16, T_IQ1_M, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS,
+    T_NVFP4, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
 };
 use crate::model::{GpuMat, HParams, Model};
 use crate::shaders::find_shader;
@@ -281,6 +281,7 @@ pub(crate) fn tname(t: u32) -> &'static str {
         T_IQ2_S => "IQ2_S",
         T_IQ3_XXS => "IQ3_XXS",
         T_IQ3_S => "IQ3_S",
+        T_IQ4_NL => "IQ4_NL",
         T_IQ4_XS => "IQ4_XS",
         T_NVFP4 => "NVFP4",
         T_BF16 => "BF16",
@@ -299,7 +300,7 @@ pub(crate) fn moe_tname(w: &GpuMat) -> &'static str {
 /// elements per integer-dot unit (shaders/quantq.glsl)
 pub(crate) fn unit_of(t: u32) -> u32 {
     match t {
-        T_Q4_K | T_Q5_K | T_IQ4_XS | T_Q2_K | T_Q8_0 | T_Q5_0 | T_IQ2_XXS | T_IQ3_XXS | T_IQ3_S => 32,
+        T_Q4_K | T_Q5_K | T_IQ4_NL | T_IQ4_XS | T_Q2_K | T_Q8_0 | T_Q5_0 | T_IQ2_XXS | T_IQ3_XXS | T_IQ3_S => 32,
         T_Q6_K | T_Q2_0 | T_IQ1_S | T_IQ1_M | T_IQ2_XS | T_IQ2_S | T_NVFP4 | T_BF16 | T_F16 => 16,
         _ => die!("no integer-dot kernel for type {t}"),
     }
@@ -873,6 +874,7 @@ impl Engine {
             }
         }
         let c = self.vk.begin(true);
+        self.vk.barrier_full(c);
         let mut off = 0u64;
         for (buf, size) in parts {
             let r = [avk::BufferCopy {
@@ -885,6 +887,7 @@ impl Engine {
             unsafe { self.vk.device().cmd_copy_buffer(c, src, dstb, &r) };
             off += size as u64;
         }
+        self.vk.barrier_full(c);
         self.vk.end(c);
         self.vk.submit_wait(c);
         self.vk.free_cmd(c);
@@ -2030,10 +2033,10 @@ impl Engine {
         out
     }
 
-    pub(crate) fn output(&mut self, m: &Model, cur: u64, blocks: &[u64], all_logits: bool) {
+    fn final_features(&mut self, m: &Model, cur: u64, blocks: &[u64], quantized: u64) {
         let e = self.hp.n_embd;
         let (s, n) = states_with(blocks, cur);
-        self.mix(&s[..n], m.output_res_query, 1, self.b_fin, Some(&[m.output_norm]), 0, self.b_finq, true);
+        self.mix(&s[..n], m.output_res_query, 1, self.b_fin, Some(&[m.output_norm]), 0, quantized, true);
         if let Some(tb) = &self.taps_buf {
             let r = [avk::BufferCopy {
                 src_offset: self.b_fin - self.act.addr,
@@ -2044,6 +2047,11 @@ impl Engine {
             // SAFETY: recording command buffer, live buffers, in-bounds region
             unsafe { self.vk.device().cmd_copy_buffer(self.cb, self.act.buf, tb.buf, &r) };
         }
+    }
+
+    pub(crate) fn output(&mut self, m: &Model, cur: u64, blocks: &[u64], all_logits: bool) {
+        self.final_features(m, cur, blocks, self.b_finq);
+        let e = self.hp.n_embd;
         let first = if all_logits { 0 } else { self.ntok - 1 };
         let x = self.b_finq + first as u64 * blob(e as u32) as u64;
         let ep = MvqEpi { rows: self.hp.n_vocab as u32, ..MvqEpi::default() }; // padded vocabulary rows are skipped
@@ -2069,11 +2077,17 @@ impl Engine {
 
     /// Runs tokens at positions [pos, pos+n). Logits of the last token (all n if all_logits), unpadded vocab.
     pub fn forward(&mut self, m: &mut Model, toks: &[i32], all_logits: bool) -> &[f32] {
+        let rows = if all_logits { toks.len() } else { 1 };
+        self.forward_chunk(m, toks, rows);
+        self.out_logits.as_f32_slice(rows * self.hp.n_vocab)
+    }
+
+    fn forward_chunk(&mut self, m: &mut Model, toks: &[i32], rows: usize) {
         let n = toks.len();
         if !(1..=self.max_t).contains(&n) {
             die!("forward: 1..{} tokens per call", self.max_t);
         }
-        if all_logits && n > Self::NT {
+        if rows > Self::NT {
             die!("forward: all_logits needs <= {} tokens", Self::NT);
         }
         if self.pos + n > self.n_ctx {
@@ -2159,22 +2173,25 @@ impl Engine {
             let next_ip = (ip + 1 < n_layer).then_some(ip + 1);
             cur = self.layer(m, ip, ip, cur, next_buf(cur), &mut blocks, None, 0, next_ip);
         }
-        self.output(m, cur, &blocks, all_logits);
+        if rows > 0 {
+            self.output(m, cur, &blocks, rows == n);
+        } else if self.taps_buf.is_some() {
+            self.final_features(m, cur, &blocks, 0);
+        }
 
         self.flush_cb(m);
         self.timing.calls += 1;
         self.pos += n;
-        let rows = if all_logits { n } else { 1 };
-        self.out_logits.as_f32_slice(rows * self.hp.n_vocab)
     }
 
     /// process a long prompt in chunks of ubatch (<= max_t) tokens; returns the last token's logits
     /// `on_chunk(engine, p0, n)` runs after each chunk (e.g. DSpark tap injection).
     pub fn prefill<F: FnMut(&mut Engine, usize, usize)>(&mut self, m: &mut Model, toks: &[i32], mut on_chunk: F) -> &[f32] {
         let ub = self.ubatch.max(1);
-        for chunk in toks.chunks(ub) {
+        let mut chunks = toks.chunks(ub);
+        while let Some(chunk) = chunks.next() {
             let p0 = self.pos;
-            self.forward(m, chunk, false);
+            self.forward_chunk(m, chunk, usize::from(chunks.len() == 0));
             on_chunk(self, p0, chunk.len());
         }
         if toks.is_empty() {

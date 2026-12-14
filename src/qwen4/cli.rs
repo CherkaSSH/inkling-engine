@@ -20,6 +20,7 @@
 //!   --draft N        most MTP drafts per step (default 6; adapts per step to the accepted length; 0 = plain decoding)
 //!   --draft-full-head  MTP drafts read the target LM head (default: a Q4_K copy, half the bytes)
 //!   --ubatch N       prompt tokens per forward pass (default 512)
+//!   --cache-slots N  server prompt checkpoints (default 1; 0 disables checkpoints)
 //!   --moe-cache MiB  stream routed experts from the SSD through a GPU slot cache of MiB (default: resident when the
 //!                    experts fit 8 GiB, else streamed through a cache that fills 22 GiB of GPU memory in total)
 //!   --mem SIZE       cap GPU + RSS memory (e.g. 22.5G, 23000M); sizes expert cache and trims segments to stay under SIZE
@@ -37,7 +38,7 @@
 //!   --load-only      load the weights, report memory, exit
 use crate::die;
 use crate::qwen4::dflash::Q4DFlash;
-use crate::qwen4::engine::Q4Engine;
+use crate::qwen4::engine::{MAX_VERIFY, Q4Engine};
 use crate::qwen4::model::{Q4Model, Q4Options};
 use crate::sampler::SamplerParams;
 use crate::generate::DraftOptions;
@@ -66,6 +67,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     let mut kbench = false;
     let mut chat = String::new();
     let mut serve = String::new();
+    let mut cache_slots = 1usize;
     let mut think = false;
     let mut effort: f64 = 0.0;
     let mut sp = SamplerParams { temp: 0.0, ..Default::default() };
@@ -137,6 +139,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             "--chat" => chat = next(),
             "-i" => chat = "-".into(),
             "--serve" => serve = next(),
+            "--cache-slots" => cache_slots = num(next()),
             "--think" => {
                 think = true;
                 effort = 0.9;
@@ -184,10 +187,24 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         }
         i += 1;
     }
+    let ub = ubatch.clamp(1, 4096);
+    if spec_k > 0 && spec_k >= ub.min(MAX_VERIFY) {
+        die!("--spec-selftest: K + 1 must fit --ubatch and be at most {MAX_VERIFY}");
+    }
+    // A single-row batch cannot verify drafts. DFlash takes precedence over
+    // either form of MTP, and --draft 0 must not even open a sidecar.
+    if draft_k == 0 || ub == 1 {
+        dflash_dir.clear();
+        opts.no_mtp = true;
+    } else {
+        opts.no_mtp = !dflash_dir.is_empty();
+    }
+    if opts.no_mtp {
+        opts.mtp = None;
+    }
     let vk = VkContext::init(true);
     let cache_mib = opts.moe_cache_mib;
     opts.mem_cap_bytes = mem_cap_bytes;
-    opts.no_mtp = !dflash_dir.is_empty() && opts.mtp.is_none();
     let m = Q4Model::load(model_path, vk.clone(), true, opts);
     if (draft_opts.auto || draft_opts.vocab > 0) && (draft_k == 0 || (dflash_dir.is_empty() && m.mtp.is_none())) {
         die!("--draft-auto and --draft-vocab require DFlash2 or MTP and nonzero --draft");
@@ -224,9 +241,8 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             None => ("127.0.0.1", serve.as_str()),
         };
         let port: u16 = port_s.parse().unwrap_or_else(|_| die!("--serve: bad port '{port_s}'"));
-        let ub = ubatch.clamp(1, 4096);
         let dflash = (!dflash_dir.is_empty()).then(|| Q4DFlash::new(&dflash_dir, &m, vk.clone(), ub, n_ctx, dflash_q4));
-        let mut e = Q4Engine::new(&m, vk.clone(), ub, n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
+        let mut e = Q4Engine::with_checkpoints(&m, vk.clone(), ub, n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4, cache_slots);
         if let Some(df) = dflash.as_ref() {
             e.enable_taps(m.hp.n_embd, df.tap_layers());
         }
@@ -253,14 +269,13 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
             draft_n: draft_k,
             draft_opts,
             suffix: use_suffix,
-            cache_slots: 0,
+            cache_slots,
             idle_unload_s: 0,
             warmup: false,
         };
         return run_server_qwen4(m, e, dflash, tok, sopt, draft_conf);
     }
     if !chat.is_empty() {
-        let ub = ubatch.clamp(1, 4096);
         let mut dflash = (!dflash_dir.is_empty()).then(|| Q4DFlash::new(&dflash_dir, &m, vk.clone(), ub, n_ctx, dflash_q4));
         let mut e = Q4Engine::new(&m, vk.clone(), ub, n_ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
         if let Some(df) = dflash.as_ref() {
@@ -291,9 +306,13 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         let s: Vec<String> = ids.iter().map(|t| t.to_string()).collect();
         std::fs::write(&ids_out, s.join(" ")).unwrap_or_else(|err| die!("--ids-out {ids_out}: {err}"));
     }
-    let ub = ubatch.clamp(1, 4096);
-    let ctx = n_ctx.max(ids.len() + n_gen);
-    let mut dflash = (!dflash_dir.is_empty()).then(|| Q4DFlash::new(&dflash_dir, &m, vk.clone(), ub, ctx, dflash_q4));
+    // The self-test's reference run includes K lookahead positions after
+    // the requested output, including when -n defaults to zero.
+    if spec_k > 0 {
+        n_gen = n_gen.max(16);
+    }
+    let ctx = n_ctx.max(ids.len() + n_gen + spec_k);
+    let mut dflash = (spec_k == 0 && !dflash_dir.is_empty()).then(|| Q4DFlash::new(&dflash_dir, &m, vk.clone(), ub, ctx, dflash_q4));
     let mut e = Q4Engine::new(&m, vk.clone(), ub, ctx, cache_mib, mem_cap_bytes, direct_io, kv_tq4);
     if let Some(df) = dflash.as_ref() {
         e.enable_taps(m.hp.n_embd, df.tap_layers());
@@ -309,7 +328,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         e.set_dump(&dump, &dump_only);
     }
     if spec_k > 0 {
-        return spec_selftest(&m, &mut e, &ids, n_gen.max(16), spec_k);
+        return spec_selftest(&m, &mut e, &ids, n_gen, spec_k);
     }
     let t0 = now_s();
     let logits = e.forward_with_dflash(&m, dflash.as_mut(), &ids, 0);
@@ -334,8 +353,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
         out.push(t);
         if let Some(tk) = tok.as_ref() {
             use std::io::Write;
-            eprint!("{}", tk.decode(t));
-            let _ = std::io::stderr().flush();
+            std::io::stderr().write_all(&tk.decode_bytes(t)).unwrap_or_else(|err| die!("stderr: {err}"));
         }
     });
     if n_gen > 0 {
@@ -459,12 +477,12 @@ fn run_chat(
             hist.extend_from_slice(&ids);
         }
         let mut reply = Vec::new();
+        let mut stdout = std::io::stdout().lock();
         let st = decode(m, e, dflash.as_deref_mut(), logits, &hist, &mut pos, max_new, cfg, &|t| t == im_end || t == eos, &mut |t| {
             if track {
                 reply.push(t);
             }
-            print!("{}", tok.decode(t));
-            let _ = std::io::stdout().flush();
+            stdout.write_all(&tok.decode_bytes(t)).and_then(|()| stdout.flush()).unwrap_or_else(|err| die!("stdout: {err}"));
         });
         let n = st.tokens;
         // close the turn as the template does: the reply ends with <|im_end|>
@@ -652,13 +670,13 @@ fn decode(
 fn spec_selftest(m: &Q4Model, e: &mut Q4Engine, ids: &[i32], n_gen: usize, k: usize) -> i32 {
     let nv = m.hp.n_vocab;
     let mut logits = e.forward(m, ids, 0);
-    let mut plain = Vec::with_capacity(n_gen);
-    let mut plain_lg = Vec::with_capacity(n_gen);
+    let mut plain = Vec::with_capacity(n_gen + k);
+    let mut plain_lg = Vec::with_capacity(n_gen + k);
     let t0 = now_s();
     for pos in (ids.len()..).take(n_gen + k) {
         let t = argmax(&logits);
         plain.push(t);
-        plain_lg.push(logits.clone());
+        plain_lg.push(logits);
         logits = e.forward(m, &[t], pos);
     }
     let t_plain = (now_s() - t0) / (n_gen + k) as f64;
@@ -693,6 +711,7 @@ fn spec_selftest(m: &Q4Model, e: &mut Q4Engine, ids: &[i32], n_gen: usize, k: us
         steps += 1;
         accepted += a;
     }
+    e.drain_commits();
     out.truncate(n_gen);
     let same = out == plain[..n_gen];
     let t_spec = (now_s() - t0) / steps as f64;

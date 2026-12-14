@@ -22,12 +22,23 @@ template), `--raw` (prompt fed verbatim, special tokens parsed), `--ubatch N` (p
 `--logits FILE` (dump next-token logits), `--tokens` (print token ids), `--dspark [PATH]` / `--draft-n N`
 (speculative decoding with the DSpark drafter, see below).
 
-Supported weight types: Q4_K, Q6_K, Q8_0, Q5_0, Q2_0, IQ1_S (+ f32/f16 small tensors). Tested files:
+`-P inkling-q2-k-xl` and `-P inkling-iq3-s` use the [DASLab mixed-precision weights](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+in `~/models/Inkling-2-Mini-GSQ-RCO-GGUF/`, including IQ4_NL down projections. These are lossy alternatives to NVFP4.
+Both presets add DFlash2 Q4_K, prompt lookup and `--kv mixed`. Over 384-token replies they ran at 18.9 (Q2_K_XL)
+and 18.3 tok/s (IQ3_S) against 16.3 for `inkling-mixed`, with 9.8 and 11.2 GiB peak instead of 17.0
+([measurements](opt/ACCELERATION.md#daslab-inkling-gsq-weights)).
+
+Other supported types include Q4_K, Q6_K, Q8_0, Q5_0, Q2_0 and IQ1_S. Tested files:
 `lmstudio-community/Inkling-2-Mini-Q4_K_M.gguf` (16.0 GiB on GPU) and `AtomicChat/Inkling-2-Mini-AD-IQ1_S.gguf`
 (6.2 GiB on GPU).
 
 ### Drafting and long prompts
 
+- Qwen `--draft 0` runs the target alone. It skips the MTP layer and DFlash2, including their weights and caches.
+- Qwen MTP picks its proposal and computes confidence on the GPU. `QWEN_MTP_GPU=0` moves that work
+  back to the CPU; both give the same drafts.
+  `INKLING_DFLASH_XMX=1` uses XMX for DFlash2 prompt projections above 64 tokens on both engines.
+  It affects the drafter only. Compare acceptance and generated tokens per second on your workload.
 - `--suffix` tries a prompt or output copy before DFlash2 or Qwen MTP. It can also run alone.
   The target verifies every proposal, including runs of repeated tokens.
 - `--draft-auto` adjusts the draft length by time per emitted token. `--draft-n` (Inkling) or
@@ -64,11 +75,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   name or 0..0.99), `tools` / `tool_calls` / `tool` messages. The reply's thinking is returned as
   `reasoning_content`; tool calls as `tool_calls` with `finish_reason: "tool_calls"`. Not supported: `n > 1`,
   logprobs, images.
-- **Prompt caching.** One request runs at a time. A request reuses the longest prefix of the previous one that
-  can be restored: an extension of the previous conversation (send `reasoning_content` back and the whole
-  previous reply is reused), a short rollback into the generated tail, or a checkpoint saved at the end of each
-  prompt (a follow-up turn without the reasoning, an edited or regenerated last message). A checkpoint holds
-  the state later positions overwrite: the conv rings and the sliding-window KV, ~200 MiB with f16 KV.
+- **Prompt caching.** Both engines reuse extensions of the current sequence and save prompt boundaries.
+  `--cache-slots N` keeps up to N checkpoints on the current conversation branch (default 1, 0 disables snapshots).
+  Regenerating a reply or omitting previous reasoning can reuse a saved prompt. Changing its prefix invalidates it.
+  Inkling also supports short rollbacks within the generated tail. A checkpoint holds recurrent state and any
+  sliding-window KV. Full-attention KV stays in place.
   `usage.prompt_tokens_details.cached_tokens` reports the reuse. Measured on AD-IQ1_S: a 3.8K-token prompt takes
   47 s cold and 3.2 s for the follow-up turn.
 

@@ -3,12 +3,12 @@
 // with 2-tap grouped dynamic depthwise convs (attention_conv, mlp_conv) -> target LM head top-16 candidates ->
 // pairwise candidate path selector (softcap after the correction).
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ash::vk;
 
 use crate::die;
-use crate::engine::{Engine, MV_WG, R_ROWS, lpr_for, mvq_name};
+use crate::engine::{Engine, MV_WG, R_ROWS, ToF16Push, XmxPush, lpr_for, mvq_name};
 use crate::gguf::{T_Q4_K, T_Q8_0};
 use crate::model::{GpuMat, Model, requant_rows_q4k};
 use crate::sampler::DsparkDraw;
@@ -52,11 +52,11 @@ struct MvPush {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ConcatQ8Push {
+struct ConcatPush {
     taps: u64,
-    outq: u64,
+    out: u64,
     tap_stride: u32,
-    pad0: u32,
+    n_embd: u32,
 }
 
 #[repr(C)]
@@ -176,6 +176,129 @@ const fn blob(k: u32) -> u32 {
     k + k / 2
 }
 
+static DFLASH_XMX: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("INKLING_DFLASH_XMX").as_deref() == Ok("1"));
+
+/// FC consumes the concatenated taps before normalization or KV projection starts.
+/// Reuse that storage for the normalized hidden rows followed by the KV output.
+pub(crate) struct InjectScratch {
+    pub packed: u64,
+    pub hidden: u64,
+    pub kv: u64,
+}
+
+impl InjectScratch {
+    pub fn allocate(take: &mut impl FnMut(usize) -> usize, t: usize, taps: usize, ne: usize, kv: usize) -> Self {
+        let stride = if Self::use_xmx(t) { 2 * ne } else { blob(ne as u32) as usize };
+        let kv_off = align256(t * stride);
+        let packed = take((t * taps * stride).max(kv_off + t * kv * 4));
+        Self { packed: packed as u64, hidden: take(t * ne * 4) as u64, kv: (packed + kv_off) as u64 }
+    }
+
+    pub fn bind(mut self, base: u64) -> Self {
+        self.packed += base;
+        self.hidden += base;
+        self.kv += base;
+        self
+    }
+
+    pub fn use_xmx(n: usize) -> bool {
+        n > 64 && *DFLASH_XMX
+    }
+
+    // All supported draft backbones use one weight type for FC and KV and K divisible by 64.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_xmx(
+        &self,
+        vk: &VkContext,
+        cb: vk::CommandBuffer,
+        mut pipe: impl FnMut(&str, u32, u32) -> Arc<VkPipeline>,
+        fc: &GpuMat,
+        norm_shader: &str,
+        norm: u64,
+        taps: u64,
+        tap_stride: u32,
+        ntok: u32,
+    ) -> Arc<VkPipeline> {
+        let ne = fc.m;
+        let cp = ConcatPush { taps, out: self.packed, tap_stride, n_embd: ne };
+        let concat = pipe("dflash_concat_f16", 0, 16);
+        vk.dispatch_bytes(cb, &concat, as_bytes(&cp), ne.div_ceil(512), ntok, fc.k / ne);
+        vk.barrier(cb);
+
+        let dense = pipe(match fc.ty {
+            T_Q4_K => "mm_dense_Q4_K",
+            T_Q8_0 => "mm_dense_Q8_0",
+            _ => unreachable!("unsupported draft backbone"),
+        }, 256, 8);
+        self.project(vk, cb, &dense, fc, ntok, self.hidden);
+
+        let np = ElemNormPush { x: self.hidden, nw: norm, o: self.hidden, ..Default::default() };
+        vk.dispatch_bytes(cb, &pipe(norm_shader, 0, 16), as_bytes(&np), ntok, 1, 1);
+        vk.barrier(cb);
+        let hp = ToF16Push { x: self.hidden, y: self.packed, n8: ntok * (ne / 8), pad: 0 };
+        vk.dispatch_bytes(cb, &pipe("to_f16", 256, 16), as_bytes(&hp), hp.n8.div_ceil(256), 1, 1);
+        vk.barrier(cb);
+        dense
+    }
+
+    pub fn project(&self, vk: &VkContext, cb: vk::CommandBuffer, pipe: &VkPipeline, w: &GpuMat, ntok: u32, y: u64) {
+        let p = XmxPush {
+            wq: w.q, ws: w.s, wh: w.h, x: self.packed, y,
+            k: w.k, m: w.m, blk_row: w.blk_row, ntok, xstride: w.k, ystride: w.m,
+            ..Default::default()
+        };
+        vk.dispatch_bytes(cb, pipe, as_bytes(&p), ntok.div_ceil(128), w.m.div_ceil(64), 1);
+        vk.barrier(cb);
+    }
+}
+
+#[test]
+fn injection_scratch_separates_live_rows_for_partial_tiles() {
+    for (taps, ne, kv) in [(4, 2304, 2048), (5, 2048, 512), (5, 2560, 2048)] {
+        for t in [63, 65, 129] {
+            let mut end = 0;
+            let mut take = |bytes| {
+                let start = end;
+                end += align256(bytes);
+                start
+            };
+            let s = InjectScratch::allocate(&mut take, t, taps, ne, kv).bind(0);
+            let stride = if InjectScratch::use_xmx(t) { 2 * ne } else { 3 * ne / 2 };
+            assert!(s.packed + (t * taps * stride) as u64 <= s.hidden);
+            assert!(s.packed + (t * stride) as u64 <= s.kv);
+            assert!(s.kv + (t * kv * 4) as u64 <= s.hidden);
+            assert!(s.hidden + (t * ne * 4) as u64 <= end as u64);
+        }
+    }
+}
+
+pub(crate) fn copy_draft_state(
+    vk: &Arc<VkContext>,
+    kv: &VkBuffer,
+    saved: &mut Vec<Option<VkBuffer>>,
+    slot: usize,
+    save: bool,
+) {
+    if save && saved.len() <= slot {
+        saved.resize_with(slot + 1, || None);
+    }
+    let checkpoint = if save {
+        saved[slot].get_or_insert_with(|| vk.alloc(kv.size, "dflash checkpoint", false)).buf
+    } else {
+        saved.get(slot).and_then(Option::as_ref).unwrap_or_else(|| die!("dflash: load_state: empty slot {slot}")).buf
+    };
+    let (src, dst) = if save { (kv.buf, checkpoint) } else { (checkpoint, kv.buf) };
+    let region = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: kv.size as u64 };
+    let cb = vk.begin(true);
+    vk.barrier_full(cb);
+    unsafe { vk.device().cmd_copy_buffer(cb, src, dst, &[region]) };
+    vk.barrier_full(cb);
+    vk.end(cb);
+    vk.submit_wait(cb);
+    vk.free_cmd(cb);
+}
+
 /// Rows [r0, r0 + rows) of a packed matrix (Q8_0 / Q4_K planes are row-major).
 fn row_slice(w: &GpuMat, r0: usize, rows: usize) -> GpuMat {
     let m = w.m as usize;
@@ -230,10 +353,7 @@ pub struct DFlash {
     cells: u32,
 
     act_buf: VkBuffer,
-    b_concat_q: u64,
-    b_ctx_f32: u64,
-    b_ctx_q: u64,
-    b_kv_tmp: u64,
+    injection: InjectScratch,
     b_x: u64,
     b_norm: u64,
     b_tmp: u64,
@@ -412,6 +532,9 @@ impl DFlash {
         };
 
         let fc = mat(&mut wa, &["fc.weight".into()]);
+        if fc.m as usize != n_embd || fc.k as usize != 4 * n_embd {
+            die!("dflash: unexpected fc shape {}x{}", fc.m, fc.k);
+        }
         let b_hidden_norm = vec_f32(&mut wa, "hidden_norm.weight", n_embd);
         let b_output_norm = vec_f32(&mut wa, "norm.weight", n_embd);
         let sel_proj = wa.upload_q8(&[st.get("candidate_selector.hidden_projection.weight")]);
@@ -426,6 +549,9 @@ impl DFlash {
                     format!("{p}.self_attn.v_proj.weight"),
                 ],
             );
+            if qkv.m as usize != qkv_rows || qkv.k as usize != n_embd {
+                die!("dflash: unexpected QKV shape {}x{}", qkv.m, qkv.k);
+            }
             let kv = row_slice(&qkv, n_head * head_dim, 2 * n_head_kv * head_dim);
             layers.push(LayerW {
                 attn_norm: vec_f32(&mut wa, &format!("{p}.input_layernorm.weight"), n_embd),
@@ -462,10 +588,7 @@ impl DFlash {
             off += align256(bytes);
             o
         };
-        let o_concat_q = take(t * blob((4 * n_embd) as u32) as usize);
-        let o_ctx_f32 = take(t * n_embd * 4);
-        let o_ctx_q = take(t * be);
-        let o_kv_tmp = take(t * 2 * n_head_kv * head_dim * 4);
+        let injection = InjectScratch::allocate(&mut take, t, 4, n_embd, 2 * n_head_kv * head_dim);
         let o_x = take(bl * n_embd * 4);
         let o_norm = take(bl * n_embd * 4);
         let o_tmp = take(bl * n_embd * 4);
@@ -532,10 +655,7 @@ impl DFlash {
             k_cache,
             v_cache,
             cells: cells as u32,
-            b_concat_q: at(o_concat_q),
-            b_ctx_f32: at(o_ctx_f32),
-            b_ctx_q: at(o_ctx_q),
-            b_kv_tmp: at(o_kv_tmp),
+            injection: injection.bind(act_buf.addr),
             b_x: at(o_x),
             b_norm: at(o_norm),
             b_tmp: at(o_tmp),
@@ -609,33 +729,12 @@ impl DFlash {
         self.kv_buf.size
     }
 
-    fn copy_state(&mut self, slot: usize, save: bool) {
-        if save {
-            if self.saved.len() <= slot {
-                self.saved.resize_with(slot + 1, || None);
-            }
-            if self.saved[slot].is_none() {
-                self.saved[slot] = Some(self.vk.alloc(self.kv_buf.size, "dflash checkpoint", false));
-            }
-        } else if slot >= self.saved.len() || self.saved[slot].is_none() {
-            die!("dflash: load_state: empty slot {slot}");
-        }
-        let sbuf = self.saved[slot].as_ref().unwrap().buf;
-        let (src, dst) = if save { (self.kv_buf.buf, sbuf) } else { (sbuf, self.kv_buf.buf) };
-        let r = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: self.kv_buf.size as u64 };
-        let cb = self.vk.begin(true);
-        unsafe { self.vk.device().cmd_copy_buffer(cb, src, dst, &[r]) };
-        self.vk.end(cb);
-        self.vk.submit_wait(cb);
-        self.vk.free_cmd(cb);
-    }
-
     pub fn save_state(&mut self, slot: usize) {
-        self.copy_state(slot, true);
+        copy_draft_state(&self.vk, &self.kv_buf, &mut self.saved, slot, true);
     }
 
     pub fn load_state(&mut self, slot: usize) {
-        self.copy_state(slot, false);
+        copy_draft_state(&self.vk, &self.kv_buf, &mut self.saved, slot, false);
     }
 
     /// Draft length for the next step, at most `limit`; 0 = run a plain single-token step.
@@ -743,22 +842,33 @@ impl DFlash {
     fn record_inject(&self, e: &mut Engine, cb: vk::CommandBuffer, taps_addr: u64, tap_stride: u32, pos0: i32, n: i32) {
         let nu = n as u32;
         let ne = self.n_embd as u32;
-        let cp = ConcatQ8Push { taps: taps_addr, outq: self.b_concat_q, tap_stride, pad0: 0 };
-        let pipe = e.pipe("dflash_concat_q8", 0, 32, &[]);
-        self.dispatch(cb, &pipe, &cp, 4 * ne / 256, nu, 1, true);
-
-        let fc = self.fc;
-        self.mvq_run(e, cb, &fc, self.b_concat_q, blob(4 * ne), self.b_ctx_f32, ne, n as usize, true);
-        let np = ElemNormPush { x: self.b_ctx_f32, nw: self.b_hidden_norm, oq: self.b_ctx_q, ..Default::default() };
-        let pipe = e.pipe("dspark_elem_norm", 0, 16, &[]);
-        self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
+        let s = &self.injection;
+        let dense = if InjectScratch::use_xmx(n as usize) {
+            Some(s.prepare_xmx(
+                &self.vk, cb, |name, wg, sg| e.pipe(name, wg, sg, &[]),
+                &self.fc, "dspark_elem_norm", self.b_hidden_norm, taps_addr, tap_stride, nu,
+            ))
+        } else {
+            let cp = ConcatPush { taps: taps_addr, out: s.packed, tap_stride, n_embd: ne };
+            let pipe = e.pipe("dflash_concat_q8", 0, 32, &[]);
+            self.dispatch(cb, &pipe, &cp, 4 * ne / 256, nu, 1, true);
+            self.mvq_run(e, cb, &self.fc, s.packed, blob(4 * ne), s.hidden, ne, n as usize, true);
+            let np = ElemNormPush { x: s.hidden, nw: self.b_hidden_norm, oq: s.packed, ..Default::default() };
+            let pipe = e.pipe("dspark_elem_norm", 0, 16, &[]);
+            self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
+            None
+        };
 
         let kv_dim = (2 * self.n_head_kv * self.head_dim) as u32;
         for l in 0..self.n_layer {
             let lw = self.layers[l];
-            self.mvq_run(e, cb, &lw.kv, self.b_ctx_q, blob(ne), self.b_kv_tmp, kv_dim, n as usize, true);
+            if let Some(pipe) = &dense {
+                s.project(&self.vk, cb, pipe, &lw.kv, nu, s.kv);
+            } else {
+                self.mvq_run(e, cb, &lw.kv, s.packed, blob(ne), s.kv, kv_dim, n as usize, true);
+            }
             let ksp = KvStorePush {
-                kv: self.b_kv_tmp,
+                kv: s.kv,
                 knorm: lw.k_norm,
                 kc: self.k_cache[l],
                 vc: self.v_cache[l],

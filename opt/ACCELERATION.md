@@ -39,6 +39,58 @@ runs below compare settings, not sustained throughput.
   0.006929 for BF16 + TQ4. All four chose token 5983. One prediction cannot
   establish a quality ranking.
 
+## Long outputs, 2026-12-14 evening
+
+Battery, balanced profile, same watchdog. Three greedy chat prompts (code, B+tree explanation, story),
+384 generated tokens each, after warmup. Decode rows give generated tokens over decode time for all three.
+The prefill row comes from a separate bracketed run of the same binaries. The control is `7f50879`; the
+candidate is the working tree.
+
+| Configuration | Control before | Candidate | Control after |
+|---|---:|---:|---:|
+| Qwen IQ2_S `--draft 0` | 18.70 | 19.88 | 18.38 |
+| Qwen IQ2_S MTP | 23.26 | 24.82 | 22.73 |
+| Qwen IQ2_S DFlash2 Q4_K | 21.48 | 22.83 | 21.90 |
+| Qwen IQ2_S 513-token prefill | 253.0 | 344.1 | 257.3 |
+| Inkling NVFP4 `inkling-mixed` | 16.23 | 16.25 | 16.31 |
+
+- Most of the Qwen gain comes from GPU-local memory. Activations, recurrent state and IQ lookup tables
+  no longer live in imported host pages; only logits, the MTP selection and streamed-expert routing stay
+  in a small host-cached buffer. Peak memory fell from 12.85 to 11.88 GiB. In a 128-token CLI A/B,
+  GPU-local memory alone gave 18.82 tok/s against controls of 18.22 and 18.78, and 289.7 against
+  241.3–241.5 tok/s on a 2,001-token prefill. Applying the GDN Q/K L2 norm inside the convolution
+  dispatch (batches of 64 tokens or fewer) was within noise on its own; it saves one dispatch per GDN
+  layer and stays on. MTP selection now runs on the GPU by default.
+- Candidate and control texts matched for all nine Qwen prompt runs. The control emits U+FFFD for
+  multibyte characters split across tokens, so those were compared up to the first replacement.
+- 16-token panels overstate decode speed. The server counts the first token, which comes from the
+  prompt pass, and Inkling slows with position: the CLI gave 15.3–15.8 tok/s at 32 tokens and 14.2–14.5
+  at 384, with the GPU at 2,250 MHz throughout.
+- Inkling DFlash2 is not reproducible at temperature 0 over long outputs, in either binary. Two runs
+  of the candidate differed on two of three prompts. The plain-step fallback in `DFlash::record` compares
+  wall-clock rates, so the verification batch shapes vary between runs, and batched verification is not
+  bitwise equal to single-token decode.
+
+### DASLab Inkling GSQ weights
+
+| Build | Peak (GiB) | Plain (tok/s) | + DFlash2 Q4_K, `--kv mixed --suffix` (tok/s) | KL vs llama.cpp CPU | KL vs NVFP4 |
+|---|---:|---:|---:|---:|---:|
+| NVFP4 | 17.10 | 13.89 | 16.25–16.66 | — | — |
+| Q2_K_XL | 9.37 / 9.81 | 16.00 | 18.88 | 0.000002, top-10 8/10 | 0.000003, top-10 7/10 |
+| IQ3_S | 10.98 / 11.17 | 14.71 | 18.31 | 0.000000, top-10 10/10 | 0.000001, top-10 8/10 |
+
+KL values come from one 46-token code prompt. Both builds retrieved the needle at 1,938 tokens, and
+`--stream 4096` produced byte-identical logits to resident weights. Either build beats NVFP4 + DFlash2
+while using 6–8 GiB less memory.
+
+### Full BF16 n-gram table
+
+`--ple Qwen4-35B-A3B-ngram-BF16.gguf` on the MTP preset, 16-token panel: 21.93 tok/s against
+21.98 for Q8_0 (58.1% vs 61.7% acceptance). With `--kv tq4` it reached 21.02 against 22.26 for Q8_0 + TQ4.
+Every variant retrieved a 3,166-token needle. Next-token KL against BF16 + F16 on four prompts:
+Q8_0 + F16 0.000002–0.0246, Q8_0 + TQ4 0.000002–0.0506, BF16 + TQ4 0.000001–0.0276. All twelve chose
+the reference token. BF16 doesn't make up for TQ4 and isn't faster, so Q8_0 stays the default.
+
 ## Research and original hypotheses, 2026-12-13
 
 The engine descriptions below refer to the baseline before these experiments.

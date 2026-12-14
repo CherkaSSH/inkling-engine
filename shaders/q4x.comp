@@ -221,13 +221,20 @@ void main() {
 #elif OP == 6
 // GDN causal depthwise conv + SiLU over the token rows, carrying the last N1-1 inputs per channel in STATE.
 //   A = X [t][N3 stride], B = W [N0][N1] (file layout), C = Y [t][N0], D = STATE [N0][N1-1] (oldest first);
-//   N2 = tokens, N3 = input row stride (0 -> N0); grid (ceil(N0/256))
+//   N2 = tokens, N3 = input row stride (0 -> N0);
+//   Optional fused Q/K L2-norm on channels [0, E) in power-of-2 heads of size F (16..=256, E % 256 == 0, E <= N0):
+//   F0 = eps / F, F1 = 1 / sqrt(F); grid (ceil(N0/256))
 void main() {
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint c = gl_GlobalInvocationID.x;
     if (c >= pc.N0) return;
     const uint K = pc.N1;
     const uint xstride = pc.N3 != 0u ? pc.N3 : pc.N0;
+    const uint qk_dim = uint(pc.E);
+    const uint sd = uint(pc.F);
+    const bool do_norm = (qk_dim != 0u) && ((gl_WorkGroupID.x * 256u) < qk_dim);
+    const uint sg_per_head = do_norm ? (sd / gl_SubgroupSize) : 0u;
+    const uint head_sg0 = do_norm ? (gl_SubgroupID & ~(sg_per_head - 1u)) : 0u;
     float hist[7];   // conv kernel <= 8
     for (uint k = 0; k + 1u < K; ++k) hist[k] = PF32(pc.D).v[c * (K - 1u) + k];
     float w[8];
@@ -239,7 +246,20 @@ void main() {
         s += w[K - 1u] * x;
         for (uint k = 0; k + 2u < K; ++k) hist[k] = hist[k + 1u];
         hist[K - 2u] = x;
-        PF32(pc.C).v[t * pc.N0 + c] = s / (1.0 + exp(-s));
+        float y = s / (1.0 + exp(-s));
+        if (do_norm) {
+            float ss = subgroupAdd(y * y);
+            if (sg_per_head > 1u) {
+                const uint roff = (t & 1u) * 16u;
+                if (gl_SubgroupInvocationID == 0u) s_red[roff + gl_SubgroupID] = ss;
+                barrier();
+                ss = 0.0;
+                for (uint j = 0u; j < sg_per_head; ++j) ss += s_red[roff + head_sg0 + j];
+            }
+            const float inv = 1.0 / sqrt(ss / float(sd) + pc.F0);
+            y = y * inv * pc.F1;
+        }
+        PF32(pc.C).v[t * pc.N0 + c] = y;
         if (t < pc.nsnap) {
             const uint64_t ss = pc.SNAP + uint64_t(t) * pc.snap_stride;
             for (uint k = 0; k + 1u < K; ++k) PF32(ss).v[c * (K - 1u) + k] = hist[k];
@@ -247,6 +267,7 @@ void main() {
     }
     for (uint k = 0; k + 1u < K; ++k) PF32(pc.D).v[c * (K - 1u) + k] = hist[k];
 }
+
 
 #elif OP == 8
 // exact f32 matvec (4 rows per 256-thread workgroup, 4 subgroups of 16 lanes split K per row, up to 8 tokens/WG):

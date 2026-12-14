@@ -20,7 +20,7 @@ fn collect_variants() -> Vec<Variant> {
 
     let qtypes = [
         "Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q5_0", "Q2_0", "Q2_K", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S",
-        "IQ3_XXS", "IQ3_S", "IQ4_XS", "NVFP4", "BF16", "F16",
+        "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "NVFP4", "BF16", "F16",
     ];
     for t in qtypes {
         for lpr in [4u32, 8, 16] {
@@ -158,6 +158,8 @@ fn collect_variants() -> Vec<Variant> {
     add("moe_down_xmx_Q8_0_RAW".into(), "moe_down_xmx.comp", vec!["-DTYPE_Q8_0_RAW".into()]);
 
     add("to_f16".into(), "to_f16.comp", vec![]);
+    add("mtp_select".into(), "mtp_select.comp", vec![]);
+    add("dflash_concat_f16".into(), "dflash_concat_f16.comp", vec![]);
     add("router_n1".into(), "router.comp", vec!["-DTYPE_F32".into(), "-DNT=1".into(), "-DLPR=16".into(), "-DR=2".into()]);
     add("router_n8".into(), "router.comp", vec!["-DTYPE_F32".into(), "-DNT=8".into(), "-DLPR=16".into(), "-DR=1".into()]);
     add("router_mm".into(), "router_mm.comp", vec!["-DTYPE_F32".into(), "-DNT=8".into(), "-DLPR=16".into(), "-DR=2".into()]);

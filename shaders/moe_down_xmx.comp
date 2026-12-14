@@ -144,7 +144,7 @@ void main() {
 #else
         for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
             const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
-            const WU w = wload(row_base(Wq, Ws, Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
+            const WU w = wload_xmx(row_base(Wq, Ws, Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u, pc.blk_row);
             [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
                 const uint base = i * STR_A + ((wpos(u, r) - k0) >> 1);
                 [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) {
@@ -162,8 +162,8 @@ void main() {
             const uint col = tid >> 2, k8_0 = (tid & 3u) << 1;
             const uint ent = col < nt ? s_ent[col] : 0u;
             const uint bo = col * STR_B + 4u * k8_0;
-            const uvec4 xv0 = col < nt ? PU32x4(pc.ACT16).v[ent * astride8 + k8_base + k8_0] : uvec4(0u);
-            const uvec4 xv1 = col < nt ? PU32x4(pc.ACT16).v[ent * astride8 + k8_base + k8_0 + 1u] : uvec4(0u);
+            const uvec4 xv0 = col < nt ? xload_xmx(pc.ACT16, ent * astride8, k8_base + k8_0, pc.K) : uvec4(0u);
+            const uvec4 xv1 = col < nt ? xload_xmx(pc.ACT16, ent * astride8, k8_base + k8_0 + 1u, pc.K) : uvec4(0u);
             s_b[bo] = xv0.x; s_b[bo + 1u] = xv0.y; s_b[bo + 2u] = xv0.z; s_b[bo + 3u] = xv0.w;
             s_b[bo + 4u] = xv1.x; s_b[bo + 5u] = xv1.y; s_b[bo + 6u] = xv1.z; s_b[bo + 7u] = xv1.w;
             barrier();

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use crate::dflash::{InjectScratch, copy_draft_state};
 use crate::die;
 use crate::engine::{MV_WG, R_ROWS, lpr_for, mvq_name};
 use crate::gguf::T_Q8_0;
@@ -228,14 +229,12 @@ pub struct Q4DFlash {
     b_output_norm: u64,
     sel_proj: GpuMat,
     layers: Vec<LayerW>,
-    _kv_buf: VkBuffer,
+    kv_buf: VkBuffer,
+    saved: Vec<Option<VkBuffer>>,
     k_cache: Vec<u64>,
     v_cache: Vec<u64>,
     cells: u32,
-    b_concat_q: u64,
-    b_ctx_f32: u64,
-    b_ctx_q: u64,
-    b_kv_tmp: u64,
+    injection: InjectScratch,
     b_x: u64,
     b_norm: u64,
     b_tmp: u64,
@@ -398,6 +397,9 @@ impl Q4DFlash {
         };
 
         let fc = mat(&mut wa, &["fc.weight".into()]);
+        if fc.m as usize != n_embd || fc.k as usize != N_TAPS * n_embd {
+            die!("q4 dflash: unexpected fc shape {}x{}", fc.m, fc.k);
+        }
         let b_hidden_norm = vec_f32(&mut wa, "hidden_norm.weight", n_embd);
         let b_output_norm = vec_f32(&mut wa, "norm.weight", n_embd);
         let sel_proj = wa.upload_q8(&[st.get("candidate_selector.hidden_projection.weight")]);
@@ -412,6 +414,9 @@ impl Q4DFlash {
                     format!("{p}.self_attn.v_proj.weight"),
                 ],
             );
+            if qkv.m as usize != qkv_rows || qkv.k as usize != n_embd {
+                die!("q4 dflash: unexpected QKV shape {}x{}", qkv.m, qkv.k);
+            }
             let kv = row_slice(&qkv, n_head * head_dim, 2 * n_head_kv * head_dim);
             layers.push(LayerW {
                 attn_norm: vec_f32(&mut wa, &format!("{p}.input_layernorm.weight"), n_embd),
@@ -446,10 +451,7 @@ impl Q4DFlash {
             off += align256(bytes);
             o
         };
-        let o_concat_q = take(t * blob((N_TAPS * n_embd) as u32) as usize);
-        let o_ctx_f32 = take(t * n_embd * 4);
-        let o_ctx_q = take(t * be);
-        let o_kv_tmp = take(t * 2 * n_head_kv * head_dim * 4);
+        let injection = InjectScratch::allocate(&mut take, t, N_TAPS, n_embd, 2 * n_head_kv * head_dim);
         let o_x = take(bl * n_embd * 4);
         let o_norm = take(bl * n_embd * 4);
         let o_tmp = take(bl * n_embd * 4);
@@ -509,14 +511,12 @@ impl Q4DFlash {
             b_output_norm,
             sel_proj,
             layers,
-            _kv_buf: kv_buf,
+            kv_buf,
+            saved: Vec::new(),
             k_cache,
             v_cache,
             cells: cells as u32,
-            b_concat_q: at(o_concat_q),
-            b_ctx_f32: at(o_ctx_f32),
-            b_ctx_q: at(o_ctx_q),
-            b_kv_tmp: at(o_kv_tmp),
+            injection: injection.bind(act_buf.addr),
             b_x: at(o_x),
             b_norm: at(o_norm),
             b_tmp: at(o_tmp),
@@ -615,31 +615,47 @@ impl Q4DFlash {
         self.vk.free_cmd(cb);
     }
 
+    pub(crate) fn save_state(&mut self, slot: usize) {
+        copy_draft_state(&self.vk, &self.kv_buf, &mut self.saved, slot, true);
+    }
+
+    pub(crate) fn load_state(&mut self, slot: usize) {
+        copy_draft_state(&self.vk, &self.kv_buf, &mut self.saved, slot, false);
+    }
+
     fn record_inject(&self, e: &mut Q4Engine, cb: vk::CommandBuffer, pos0: usize, n: usize) {
         let taps_addr = e.taps_addr();
         let tap_stride = e.tap_stride(self.n_embd);
         let nu = n as u32;
         let ne = self.n_embd as u32;
 
-        // 1. concat the 5 taps -> q8_1 [n][5 * n_embd]
-        let cp = ConcatQ8Push { taps: taps_addr, outq: self.b_concat_q, tap_stride, pad0: 0 };
-        let pipe = e.pipe(self.shaders.concat_q8, 0, 32);
-        self.dispatch(cb, &pipe, &cp, (N_TAPS as u32) * ne / 256, nu, 1, true);
+        let s = &self.injection;
+        let dense = if InjectScratch::use_xmx(n) {
+            Some(s.prepare_xmx(
+                &self.vk, cb, |name, wg, sg| e.pipe(name, wg, sg),
+                &self.fc, self.shaders.elem_norm, self.b_hidden_norm, taps_addr, tap_stride, nu,
+            ))
+        } else {
+            let cp = ConcatQ8Push { taps: taps_addr, outq: s.packed, tap_stride, pad0: 0 };
+            let pipe = e.pipe(self.shaders.concat_q8, 0, 32);
+            self.dispatch(cb, &pipe, &cp, (N_TAPS as u32) * ne / 256, nu, 1, true);
+            self.mvq_run(e, cb, &self.fc, s.packed, blob((N_TAPS as u32) * ne), s.hidden, ne, n, true);
+            let np = ElemNormPush { x: s.hidden, nw: self.b_hidden_norm, oq: s.packed, ..Default::default() };
+            let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
+            self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
+            None
+        };
 
-        // 2. fc -> hidden_norm -> q8_1 context hidden [n][n_embd]
-        let fc = self.fc;
-        self.mvq_run(e, cb, &fc, self.b_concat_q, blob((N_TAPS as u32) * ne), self.b_ctx_f32, ne, n, true);
-        let np = ElemNormPush { x: self.b_ctx_f32, nw: self.b_hidden_norm, oq: self.b_ctx_q, ..Default::default() };
-        let pipe = e.pipe(self.shaders.elem_norm, 0, 16);
-        self.dispatch(cb, &pipe, &np, nu, 1, 1, true);
-
-        // 3. per layer: K/V projection of the context hidden, k_norm + RoPE, store
         let kv_dim = (2 * self.n_head_kv * self.head_dim) as u32;
         for l in 0..self.n_layer {
             let lw = self.layers[l];
-            self.mvq_run(e, cb, &lw.kv, self.b_ctx_q, blob(ne), self.b_kv_tmp, kv_dim, n, true);
+            if let Some(pipe) = &dense {
+                s.project(&self.vk, cb, pipe, &lw.kv, nu, s.kv);
+            } else {
+                self.mvq_run(e, cb, &lw.kv, s.packed, blob(ne), s.kv, kv_dim, n, true);
+            }
             let ksp = KvStorePush {
-                kv: self.b_kv_tmp,
+                kv: s.kv,
                 knorm: lw.k_norm,
                 kc: self.k_cache[l],
                 vc: self.v_cache[l],

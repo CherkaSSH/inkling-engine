@@ -5,8 +5,8 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::die;
-use crate::engine::Engine;
-use crate::gguf::{T_BF16, T_F16, T_IQ1_S, T_NVFP4, T_Q2_0, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0};
+use crate::engine::{Engine, lpr_for, mvq_name, tname};
+use crate::gguf::T_Q4_K;
 use crate::model::{GpuMat, Model};
 use crate::shaders::find_shader;
 use crate::st_weights::{HostPtr, SafetensorsFile, StDtype, WAlloc, parallel_rows, quant_q8_block};
@@ -181,44 +181,6 @@ fn f32_to_bf16(f: f32) -> u16 {
     let lsb = (u >> 16) & 1;
     u = u.wrapping_add(0x7FFF + lsb);
     (u >> 16) as u16
-}
-
-fn tname(t: u32) -> &'static str {
-    match t {
-        T_Q4_K => "Q4_K",
-        T_Q6_K => "Q6_K",
-        T_Q8_0 => "Q8_0",
-        T_Q5_0 => "Q5_0",
-        T_Q2_0 => "Q2_0",
-        T_IQ1_S => "IQ1_S",
-        T_NVFP4 => "NVFP4",
-        T_BF16 => "BF16",
-        T_F16 => "F16",
-        _ => die!("twodsd_drafter: no kernel for weight type {}", t),
-    }
-}
-
-fn unit_of(t: u32) -> u32 {
-    match t {
-        T_Q4_K | T_Q8_0 | T_Q5_0 => 32,
-        T_Q6_K | T_Q2_0 | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16 => 16,
-        _ => die!("twodsd_drafter: no unit size for type {}", t),
-    }
-}
-
-fn lpr_for(t: u32, k: u32) -> u32 {
-    let units = k / unit_of(t);
-    if units.is_multiple_of(8) && units >= 48 {
-        return 8;
-    }
-    if units.is_multiple_of(16) {
-        return 16;
-    }
-    4
-}
-
-fn mvq_name(t: u32, nt: usize, epi: i32, lpr: u32, r: u32) -> String {
-    format!("mvq_{}_n{}_e{}_l{}_r{}", tname(t), nt, epi, lpr, r)
 }
 
 #[inline]

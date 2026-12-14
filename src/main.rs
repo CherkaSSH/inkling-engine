@@ -1107,7 +1107,7 @@ fn real_main() -> i32 {
             let r = exec.generate(&mut m, &mut e, r2, d2.as_mut(), &run_ids, max_new, &eos_set, |t| {
                 if !eos_set.contains(&t) {
                     let mut out = std::io::stdout();
-                    let _ = out.write_all(tok.decode(t).as_bytes());
+                    let _ = out.write_all(&tok.decode_bytes(t));
                     let _ = out.flush();
                 }
                 true
@@ -1156,7 +1156,7 @@ fn real_main() -> i32 {
             &lg,
             |t, _| {
                 let mut out = std::io::stdout();
-                let _ = out.write_all(tok.decode(t).as_bytes());
+                let _ = out.write_all(&tok.decode_bytes(t));
                 let _ = out.flush();
                 true
             },

@@ -111,6 +111,16 @@ desc = "Inkling-2-Mini NVFP4 + DFlash2 Q8_0 + --requant-attn (lossless)"
 model = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"
 args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--requant-attn"]
 
+[inkling-q2-k-xl]
+desc = "Inkling-2-Mini GSQ-RCO Q2_K_XL + DFlash2 Q4_K, prompt lookup, mixed KV (lossy weights, ~9.8 GiB)"
+model = "~/models/Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf"
+args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--dflash-q4", "--requant-attn", "--kv", "mixed", "--suffix"]
+
+[inkling-iq3-s]
+desc = "Inkling-2-Mini GSQ-RCO IQ3_S + DFlash2 Q4_K, prompt lookup, mixed KV (lossy weights, ~11.2 GiB)"
+model = "~/models/Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
+args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--dflash-q4", "--requant-attn", "--kv", "mixed", "--suffix"]
+
 [inkling-mixed]
 desc = "Inkling NVFP4, DFlash2 Q4_K with prompt lookup, F16 windows and TQ4 global KV"
 model = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"

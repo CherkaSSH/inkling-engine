@@ -35,7 +35,7 @@ pub struct ServerOptions {
     pub sp: SamplerParams,
     /// default completion budget (0: rest of the context)
     pub max_tokens: usize,
-    /// prompt-cache checkpoints (each holds conv rings + sliding-window KV)
+    /// Saved prompt boundaries, including recurrent state and any sliding-window KV.
     pub cache_slots: usize,
     /// draft tokens per step (DSpark / DFlash2 1..7; suffix drafts cap at Engine::NT - 1)
     pub draft_n: usize,
@@ -178,22 +178,77 @@ impl Default for GenStats {
 
 #[derive(Default)]
 struct Checkpoint {
-    toks: Vec<i32>,    // empty: unused slot
-    logits: Vec<f32>, // after the last token
-    used: u64,
+    len: usize, // zero marks a reusable GPU slot
+    logits: Vec<f32>,
 }
 
-// The engine plus the prompt cache; one request at a time (behind a Mutex).
-//
-// toks are the tokens whose state is in the engine (positions [0, E.pos)); cell_toks[p] is the token whose K/V
-// was last written to full-attention cell p (cells past E.pos keep older sequences). A request reuses state:
-//  - extend: toks is a prefix of the request, only the new tokens are evaluated;
-//  - small rollback into the decoded tail: decode steps write every position's conv history, and the ring and the
-//    sliding-window cells still hold positions >= pos - 13, so pos can simply move back;
-//  - checkpoint: the deepest saved state (taken at the end of earlier prompts) that is a prefix of the request and
-//    whose full-attention cells are still intact, i.e. the usual follow-up chat turn where the client re-sends the
-//    conversation without the reasoning, or an edited / regenerated last message;
-//  - otherwise start over.
+// Full-attention KV is not copied. Every live slot must be a prefix of
+// the current committed tokens. Discard descendants before branching, even
+// if a later request happens to put the same token IDs back in those cells.
+struct PromptCache {
+    slots: Vec<Checkpoint>,
+    limit: usize,
+}
+
+impl PromptCache {
+    fn new(limit: usize) -> Self {
+        Self { slots: Vec::new(), limit }
+    }
+
+    fn branch(&mut self, shared: usize) -> Option<(usize, &Checkpoint)> {
+        for c in &mut self.slots {
+            if c.len > shared {
+                c.len = 0;
+            }
+        }
+        self.slots.iter().enumerate().filter(|(_, c)| c.len > 0).max_by_key(|(_, c)| c.len)
+    }
+
+    // Along one branch the shallowest boundary is also the oldest.
+    fn save(&mut self, len: usize, logits: &[f32]) -> Option<usize> {
+        if self.limit == 0 {
+            return None;
+        }
+        let slot = if let Some(slot) = self.slots.iter().position(|c| c.len == 0) {
+            slot
+        } else if self.slots.len() < self.limit {
+            self.slots.push(Checkpoint::default());
+            self.slots.len() - 1
+        } else {
+            self.slots.iter().enumerate().min_by_key(|(_, c)| c.len)?.0
+        };
+        let c = &mut self.slots[slot];
+        c.len = len;
+        c.logits.clear();
+        c.logits.extend_from_slice(logits);
+        Some(slot)
+    }
+}
+
+// Speculative verification writes every row, including rejected drafts.
+// A rollback must still have the three preceding convolution inputs.
+#[derive(Default)]
+struct DecodeHistory {
+    start: usize,
+    written_end: usize,
+}
+
+impl DecodeHistory {
+    fn reset(&mut self, pos: usize) {
+        self.start = pos;
+        self.written_end = pos;
+    }
+
+    fn record(&mut self, pos: usize, committed: usize, rejected: usize) {
+        self.written_end = self.written_end.max(pos + committed + rejected);
+    }
+
+    fn can_rewind(&self, pos: usize, dspark: bool) -> bool {
+        let window = if dspark { (Engine::RING - 3).min(Dspark::FRNN_RING - 1) } else { Engine::RING - 3 };
+        pos >= self.start && self.written_end.saturating_sub(pos) <= window
+    }
+}
+
 struct InklingSession {
     m: Model,
     e: Engine,
@@ -206,22 +261,13 @@ struct InklingSession {
     end_sampling: i32,
     last_activity: f64,
     toks: Vec<i32>,
-    cell_toks: Vec<i32>,
     last_logits: Vec<f32>,
-    dec_start: i64, // positions >= dec_start were run with full conv history kept
-    ckpts: Vec<Checkpoint>, // slot i <-> engine (+ drafter) state slot i
-    clock: u64,
+    history: DecodeHistory,
+    cache: PromptCache,
 }
 
 fn lcp(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
-
-fn set_cell(cell_toks: &mut Vec<i32>, p: usize, t: i32) {
-    if cell_toks.len() <= p {
-        cell_toks.resize(p + 1, -1);
-    }
-    cell_toks[p] = t;
 }
 
 impl InklingSession {
@@ -248,11 +294,9 @@ impl InklingSession {
             end_sampling,
             last_activity: now_s(),
             toks: Vec::new(),
-            cell_toks: Vec::new(),
             last_logits: Vec::new(),
-            dec_start: -1,
-            ckpts: (0..opt.cache_slots).map(|_| Checkpoint::default()).collect(),
-            clock: 0,
+            history: DecodeHistory::default(),
+            cache: PromptCache::new(opt.cache_slots),
         }
     }
 
@@ -286,7 +330,7 @@ impl InklingSession {
         let n_vocab = self.n_vocab();
         let eos = self.tok.eos;
         let toks = &mut self.toks;
-        let cell_toks = &mut self.cell_toks;
+        let history = &mut self.history;
         let drafter = Drafter::prepare(self.d.as_mut(), self.df.as_mut(), self.suffix.as_mut(), self.draft_opts, ids, false);
         let r = decode_tokens(
             &mut self.m,
@@ -301,13 +345,8 @@ impl InklingSession {
             &lg,
             on_token,
             |p0: usize, committed: &[i32], n_commit: usize, n_invalidated: usize| {
-                for (j, &c) in committed[..n_commit].iter().enumerate() {
-                    set_cell(cell_toks, p0 + j, c);
-                    toks.push(c);
-                }
-                for j in 0..n_invalidated {
-                    set_cell(cell_toks, p0 + n_commit + j, -1);
-                }
+                toks.extend_from_slice(&committed[..n_commit]);
+                history.record(p0, n_commit, n_invalidated);
             },
         );
         self.last_logits = r.last_logits;
@@ -350,53 +389,34 @@ impl InklingSession {
             *cached = l;
             return self.last_logits.clone();
         }
-        let want = l.min(req.len() - 1); // the last prompt token is always evaluated for its logits
-        let mut start = 0usize;
-        let ring = Engine::RING as i64;
-        let max_rb = if self.d.is_some() { (ring - 3).min(Dspark::FRNN_RING as i64 - 1) } else { ring - 3 };
-        if l == self.toks.len() && want == l {
-            start = l;
-        } else if self.dec_start >= 0 && want as i64 >= self.dec_start && self.e.pos as i64 - want as i64 <= max_rb {
-            start = want;
+        let want = l.min(req.len() - 1);
+        let start = if l == self.toks.len() && l < req.len() {
+            l
         } else {
-            // deepest checkpoint that is a prefix of the request with its full-attention cells intact
-            let limit = lcp(&self.cell_toks, req);
-            let mut best: Option<usize> = None;
-            for (i, c) in self.ckpts.iter().enumerate() {
-                if c.toks.is_empty() || c.toks.len() > limit {
-                    continue; // also guarantees c.toks == req[0, size)
-                }
-                if best.is_none_or(|b| c.toks.len() > self.ckpts[b].toks.len()) {
-                    best = Some(i);
-                }
-            }
-            if let Some(best) = best {
-                self.clock += 1;
-                let c = &mut self.ckpts[best];
-                c.used = self.clock;
-                self.e.load_state(best);
+            let saved = self.cache.branch(l);
+            if self.history.can_rewind(want, self.d.is_some()) && saved.is_none_or(|(_, c)| c.len <= want) {
+                want
+            } else if let Some((slot, c)) = saved {
+                self.e.load_state(slot);
                 if let Some(d) = self.d.as_mut() {
-                    d.load_state(best);
+                    d.load_state(slot);
                 } else if let Some(df) = self.df.as_mut() {
-                    df.load_state(best);
+                    df.load_state(slot);
                 }
-                self.e.pos = c.toks.len();
-                self.toks = c.toks.clone();
-                self.dec_start = -1;
-                if c.toks.len() == req.len() {
-                    *cached = req.len();
-                    self.last_logits = c.logits.clone();
-                    return self.last_logits.clone();
+                if c.len == req.len() {
+                    self.e.pos = c.len;
+                    self.toks.truncate(c.len);
+                    self.history.reset(c.len);
+                    *cached = c.len;
+                    return c.logits.clone();
                 }
-                start = c.toks.len();
+                c.len
+            } else {
+                0
             }
-        }
+        };
         self.e.pos = start;
-        self.toks.truncate(start);
         *cached = start;
-        for (p, &t) in req.iter().enumerate().skip(start) {
-            set_cell(&mut self.cell_toks, p, t);
-        }
         let n_vocab = self.n_vocab();
         let lg: Vec<f32> = {
             let d = &mut self.d;
@@ -412,30 +432,16 @@ impl InklingSession {
                 })[..n_vocab]
                 .to_vec()
         };
-        self.toks = req.to_vec();
-        self.dec_start = req.len() as i64;
-        if !self.ckpts.is_empty() {
-            // checkpoint the end of this prompt (in a free or the least recently used slot)
-            let mut slot = 0usize;
-            for i in 0..self.ckpts.len() {
-                if self.ckpts[i].toks == req {
-                    slot = i;
-                    break;
-                }
-                if self.ckpts[i].toks.is_empty()
-                    || (!self.ckpts[slot].toks.is_empty() && self.ckpts[i].used < self.ckpts[slot].used)
-                {
-                    slot = i;
-                }
-            }
+        self.toks.truncate(start);
+        self.toks.extend_from_slice(&req[start..]);
+        self.history.reset(req.len());
+        if let Some(slot) = self.cache.save(req.len(), &lg) {
             self.e.save_state(slot);
             if let Some(d) = self.d.as_mut() {
                 d.save_state(slot);
             } else if let Some(df) = self.df.as_mut() {
                 df.save_state(slot);
             }
-            self.clock += 1;
-            self.ckpts[slot] = Checkpoint { toks: req.to_vec(), logits: lg.clone(), used: self.clock };
         }
         lg
     }
@@ -443,8 +449,10 @@ impl InklingSession {
 
 
 struct Q4Session {
-    m: Q4Model,
+    // Drop the engine before the weights used by its last asynchronous commit.
     e: Q4Engine,
+    m: Q4Model,
+    cache: PromptCache,
     df: Option<Q4DFlash>,
     im_end: i32,
     eos: i32,
@@ -454,7 +462,7 @@ struct Q4Session {
 }
 
 impl Q4Session {
-    fn new(m: Q4Model, e: Q4Engine, df: Option<Q4DFlash>, tok: &Tokenizer, cfg: DraftConfig) -> Self {
+    fn new(m: Q4Model, e: Q4Engine, df: Option<Q4DFlash>, tok: &Tokenizer, cfg: DraftConfig, slots: usize) -> Self {
         let im_end = tok.find("<|im_end|>");
         let eos = m.files[0].get_int_or("tokenizer.ggml.eos_token_id", im_end as i64) as i32;
         Self {
@@ -464,6 +472,7 @@ impl Q4Session {
             im_end,
             eos,
             cfg,
+            cache: PromptCache::new(slots),
             toks: Vec::new(),
             last_logits: Vec::new(),
         }
@@ -479,11 +488,32 @@ impl Q4Session {
             *cached = l;
             return self.last_logits.clone();
         }
-        let start = if l == self.toks.len() && l > 0 { l } else { 0 };
+        let start = if l == self.toks.len() && l < req.len() {
+            l
+        } else if let Some((slot, c)) = self.cache.branch(l) {
+            self.e.load_state(slot);
+            if let Some(df) = self.df.as_mut() {
+                df.load_state(slot);
+            }
+            if c.len == req.len() {
+                self.toks.truncate(c.len);
+                *cached = c.len;
+                return c.logits.clone();
+            }
+            c.len
+        } else {
+            0
+        };
         *cached = start;
         let lg = self.forward_chunks(&req[start..], start);
-        self.toks = req.to_vec();
-        self.last_logits = lg.clone();
+        self.toks.truncate(start);
+        self.toks.extend_from_slice(&req[start..]);
+        if let Some(slot) = self.cache.save(req.len(), &lg) {
+            self.e.save_state(slot);
+            if let Some(df) = self.df.as_mut() {
+                df.save_state(slot);
+            }
+        }
         lg
     }
 
@@ -522,7 +552,9 @@ impl Q4Session {
             self.last_logits = lg;
         } else {
             let mut x = sm.sample(&lg[..nv]);
-            if !is_stop(x) {
+            if is_stop(x) {
+                self.last_logits = lg;
+            } else {
                 st.completion_tokens = 1;
                 let mut keep_going = on_token(x, &lg[..nv]);
                 if !keep_going || st.completion_tokens == max_new {
@@ -577,12 +609,12 @@ impl Q4Session {
                         let mut hit_stop_or_cancel = false;
                         let mut hit_len = false;
                         for (idx, &tok_id) in cand.iter().enumerate() {
-                            if is_stop(tok_id) {
-                                hit_stop_or_cancel = true;
-                                break;
-                            }
                             if st.completion_tokens >= max_new {
                                 hit_len = true;
+                                break;
+                            }
+                            if is_stop(tok_id) {
+                                hit_stop_or_cancel = true;
                                 break;
                             }
                             st.completion_tokens += 1;
@@ -1076,7 +1108,7 @@ impl<'a> Q4OutputParser<'a> {
             self.trim_after_think = true;
             return d;
         }
-        self.pending.extend_from_slice(self.tok.decode(t).as_bytes());
+        self.pending.extend_from_slice(&self.tok.decode_bytes(t));
         let mut s = take_utf8(&mut self.pending);
         if self.trim_after_think && !s.is_empty() {
             s = s.trim_start_matches('\n').to_string();
@@ -1359,12 +1391,9 @@ fn handle_completions(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
         Value::Array(a) if !a.is_empty() && (a[0].is_i64() || a[0].is_u64()) => {
             let mut ids = Vec::with_capacity(a.len());
             for x in a {
-                let t = match x {
-                    Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(i64::MAX),
-                    Value::Bool(v) => *v as i64,
-                    _ => return bad(format!("invalid JSON: type must be number, but is {}", json_type_name(x))),
+                let Some(t) = x.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                    return bad("expected an integer token id in vocabulary range");
                 };
-                let t = t as i32;
                 if t < 0 || t as usize >= ctx.n_vocab {
                     return bad("token id out of range");
                 }
@@ -1425,17 +1454,6 @@ fn handle_completions(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
     })))
 }
 
-fn json_type_name(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 fn route(ctx: &Ctx, method: &Method, path: &str, body: &str) -> ReqResult<Reply> {
     match (method, path) {
         (Method::Options, _) => Ok(Reply::Empty(204)),
@@ -1450,7 +1468,8 @@ fn route(ctx: &Ctx, method: &Method, path: &str, body: &str) -> ReqResult<Reply>
         // llama.cpp's helper endpoint: the rendered prompt of a chat request
         (Method::Post, "/apply-template") => {
             let b = parse_body(body)?;
-            Ok(Reply::Json(200, dump(&json!({"prompt": chat_prompt(ctx, &b)?}))))
+            let (prompt, _) = chat_prompt(ctx, &b)?;
+            Ok(Reply::Json(200, dump(&json!({"prompt": prompt}))))
         }
         (Method::Post, "/v1/chat/completions") => handle_chat(ctx, body),
         (Method::Post, "/v1/completions") => handle_completions(ctx, body),
@@ -1596,13 +1615,58 @@ pub fn run_server_qwen4(
     let compact_think = m.files[0].get_str("tokenizer.ggml.pre") == "qwen4";
     let tok = Arc::new(tok);
     let cfg = DraftConfig { k: opt.draft_n, confidence: draft_conf, suffix: opt.suffix, opts: opt.draft_opts };
-    let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, cfg)))));
+    let session = Arc::new(Mutex::new(Session::Qwen4(Box::new(Q4Session::new(m, e, dflash, &tok, cfg, opt.cache_slots)))));
     serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Qwen4Exp, compact_think, 0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::StopFilter;
+    use super::{DecodeHistory, PromptCache, Q4OutputParser, StopFilter, Tokenizer, lcp};
+
+    #[test]
+    fn checkpoints_do_not_survive_a_divergent_prefix() {
+        let mut cache = PromptCache::new(2);
+        let a = [1, 2, 3, 4];
+        let b = [1, 9, 3, 4, 5];
+        cache.save(1, &[0.1]);
+        cache.save(a.len(), &[0.2]);
+        let (_, prefix) = cache.branch(lcp(&a, &b)).unwrap();
+        assert_eq!(prefix.len, 1);
+        cache.save(b.len(), &[0.3]);
+        // Same length as A and the tail agrees, but A's KV no longer exists.
+        let (_, prefix) = cache.branch(lcp(&b, &b[..4])).unwrap();
+        assert_eq!(prefix.logits, [0.1]);
+        assert!(cache.branch(0).is_none());
+        assert!(cache.branch(5).is_none());
+    }
+
+    #[test]
+    fn rollback_tracks_rejected_rows_even_after_a_shorter_write() {
+        let mut h = DecodeHistory::default();
+        h.reset(100);
+        h.record(112, 1, 7);
+        h.record(113, 1, 0);
+        assert!(!h.can_rewind(100, false));
+        assert!(!h.can_rewind(106, false));
+        assert!(h.can_rewind(107, false));
+        h.reset(100);
+        assert!(h.can_rewind(100, true));
+        assert!(!h.can_rewind(99, true));
+    }
+
+    #[test]
+    fn qwen_chat_reassembles_utf8_in_both_channels() {
+        let tok = Tokenizer::byte_vocab();
+        for thinking in [true, false] {
+            let mut parser = Q4OutputParser::new(&tok, thinking);
+            let mut text = String::new();
+            for b in "é日".bytes() {
+                let d = parser.push(i32::from(b));
+                text.push_str(if thinking { &d.reasoning } else { &d.content });
+            }
+            assert_eq!(text, "é日");
+        }
+    }
 
     #[test]
     fn stop_filter_no_stops_and_utf8_split() {

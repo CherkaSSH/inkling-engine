@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use crate::engine::{DownPush, GuMmPush, GuPush, MvPush, RoutePush, TopkPush, XmxPush, blob, tname};
+use crate::engine::{
+    DMmPush, DownPush, GuMmPush, GuPush, MV_WG, MvPush, R_ROWS, RoutePush, TopkPush, XmxPush, blob, lpr_for, moe_tname, tname,
+};
 use crate::gguf::{
-    T_IQ1_M, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_XS, T_Q2_K, T_Q5_K, qtype,
+    T_IQ1_M, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS, T_Q2_K, T_Q5_K, qtype,
 };
 use crate::iq_grids::pack_iq_grids;
-use crate::model::dequant_row;
+use crate::model::{GpuMat, dequant_row, mat_plane_sizes};
 use crate::util::{f32_to_fp16, fp16_to_f32};
 use crate::shaders::find_shader;
 use crate::util::as_bytes;
@@ -170,6 +172,55 @@ fn moe_route_512_experts_10_used() {
         tiles += cnt[e].div_ceil(64);
     }
     assert_eq!(ind, vec![7, tiles, 1, 9, tiles, 1]);
+}
+
+// Pruning can redirect enough slots to give one expert two tiles. Dispatch
+// each tile alone: equal writes in a combined dispatch would hide the race.
+#[test]
+fn pruned_expert_projections_write_only_the_selected_tile() {
+    const ENTRIES: usize = 9 * 8;
+    let vk = VkContext::init(false);
+    let (cnt, off, list, tile) = (buf(&vk, 8), buf(&vk, 8), buf(&vk, ENTRIES * 4), buf(&vk, 4));
+    write(&list, &(0..ENTRIES as u32).collect::<Vec<_>>());
+    let k = 256;
+    let stride = blob(k);
+    let zero = buf(&vk, 64 * 84); // 64 Q2_K rows of one block each
+    write(&zero, &[0u8; 64 * 84]);
+    let input = buf(&vk, ENTRIES * stride as usize);
+    write(&input, &vec![0u8; ENTRIES * stride as usize]);
+    let out = buf(&vk, ENTRIES * blob(32) as usize);
+    let gu = GuMmPush {
+        wq: zero.addr, x: input.addr, act: out.addr, cnt: cnt.addr, off: off.addr,
+        list: list.addr, tiles: tile.addr, k, n_ff: 32, blk_row: 1, n_used: 8,
+        xstride: stride, astride: blob(32), ..Default::default()
+    };
+    let down = crate::engine::DMmPush {
+        wq: zero.addr, act: input.addr, mo: out.addr, cnt: cnt.addr, off: off.addr,
+        list: list.addr, tiles: tile.addr, k, m: 8, blk_row: 1, astride: stride,
+        ..Default::default()
+    };
+    for count in [64, 65] {
+        let base = ENTRIES - count;
+        write(&cnt, &[base as u32, count as u32]);
+        write(&off, &[0u32, base as u32]);
+        for j in (0..count).step_by(64) {
+            write(&tile, &[(1u32 << 16) | j as u32]);
+            for gate in [true, false] {
+                let width = if gate { blob(32) as usize } else { 8 * 4 };
+                write(&out, &vec![0xa5u8; ENTRIES * width]);
+                if gate {
+                    run(&vk, "moe_gu_mm_silu_Q2_K_l8", 256, 16, &gu, 1);
+                } else {
+                    run(&vk, "moe_down_mm_Q2_K_l8_r1", 64, 16, &down, 1);
+                }
+                let bytes = read::<u8>(&out, ENTRIES * width);
+                for (entry, row) in bytes.chunks_exact(width).enumerate() {
+                    let expected = if (base + j..base + j + 64).contains(&entry) { 0 } else { 0xa5 };
+                    assert!(row.iter().all(|&b| b == expected), "gate={gate}, count={count}, tile={j}, entry={entry}");
+                }
+            }
+        }
+    }
 }
 
 /// Build an exact int8 activation blob for `x_f32` (`ntok` rows of `k` elements) where each f32 value is
@@ -425,6 +476,10 @@ fn make_quant_matrix(rng: &mut Rng, ty: u32, m: usize, k: usize) -> (Vec<u8>, Ve
             }
             let d = f32_to_fp16(0.005 + rng.f32() * 0.03);
             match ty {
+                T_IQ4_NL => {
+                    let signed = if b.is_multiple_of(2) { d } else { d | 0x8000 };
+                    blk[..2].copy_from_slice(&signed.to_le_bytes());
+                }
                 T_IQ1_M => {
                     // d is spread across top 4 bits of the four u16 scale words at blk[48..56]
                     for i in 0..4 {
@@ -449,15 +504,111 @@ fn make_quant_matrix(rng: &mut Rng, ty: u32, m: usize, k: usize) -> (Vec<u8>, Ve
 }
 
 #[test]
+fn iq4_nl_down_matches_cpu_dequant() {
+    let vk = VkContext::init(false);
+    let mut rng = Rng(0xB1A5_0012);
+    const M: usize = 128;
+    const NT: usize = 5;
+    let ids = buf(&vk, 4);
+    let wts = buf(&vk, 4);
+    let cnt = buf(&vk, 8);
+    let off = buf(&vk, 8);
+    let list = buf(&vk, NT * 4);
+    let tiles = buf(&vk, 4);
+    let slots = buf(&vk, 16);
+    let y = buf(&vk, NT * M * 4);
+    let ring = buf(&vk, M * 4);
+    let zeros = buf(&vk, M * 16);
+    write(&ids, &[1u32]);
+    write(&wts, &[1.0f32]);
+    write(&cnt, &[0u32, NT as u32]);
+    write(&off, &[0u32, 0]);
+    write(&list, &[2u32, 4, 3, 0, 1]);
+    write(&tiles, &[1u32 << 16]);
+    write(&zeros, &[0.0f32; M * 4]);
+
+    // Inkling down K, then three blocks to exercise the half-filled final XMX tile.
+    for k in [1152usize, 96] {
+        let (blk_row, es_q, es_s, es_h) = mat_plane_sizes(T_IQ4_NL, k as u32, M as u32, "down");
+        let w = GpuMat { ty: T_IQ4_NL, k: k as u32, m: M as u32, blk_row, es_q, es_s, es_h, ..Default::default() };
+        let tn = moe_tname(&w);
+        let lpr = lpr_for(w.ty, w.k);
+        let (raw, weights) = make_quant_matrix(&mut rng, w.ty, 2 * M, k);
+        let (xf, xq, xh) = make_exact_q8_blob(&mut rng, NT, k);
+        let bw = buf(&vk, raw.len());
+        let bx = buf(&vk, xq.len());
+        let bx16 = buf(&vk, xh.len() * 2);
+        write(&bw, &raw);
+        write(&bx, &xq);
+        write(&bx16, &xh);
+        // Slot 1 points at physical expert 0, not at resident expert 1.
+        write(&slots, &[bw.addr + es_q, bw.addr]);
+        let check = |got: &[f32], expert: usize, half: bool, kernel: &str| {
+            for (i, &value) in got.iter().enumerate() {
+                let row = (expert * M + i % M) * k;
+                let x = (i / M) * k;
+                let mut want = 0f64;
+                for j in 0..k {
+                    let a = weights[row + j];
+                    let (a, b) = if half {
+                        (fp16_to_f32(f32_to_fp16(a)), fp16_to_f32(xh[x + j]))
+                    } else {
+                        (a, xf[x + j])
+                    };
+                    want += a as f64 * b as f64;
+                }
+                let tol = 2e-3 + 2e-4 * want.abs();
+                assert!((value as f64 - want).abs() <= tol, "{kernel} K={k} i={i}: got {value}, want {want}");
+            }
+        };
+
+        let dp = DownPush {
+            wq: bw.addr, act: bx.addr, ids: ids.addr, wts: wts.addr, y: y.addr, es_q, ring_addr: ring.addr,
+            cw: zeros.addr, res: zeros.addr, k: w.k, m: w.m, blk_row, n_used: 1, ntok: 1, ring: 1,
+            ring_stride: w.m, astride: blob(w.k), ..Default::default()
+        };
+        let name = format!("moe_down_{tn}_n1_l{lpr}_r{R_ROWS}");
+        write(&ring, &[f32::NAN; M]);
+        run(&vk, &name, 16, 16, &dp, w.m.div_ceil(16 / lpr * R_ROWS));
+        // Inkling writes the raw dot to the ring before convolution and residual scaling.
+        check(&read(&ring, M), 1, false, &name);
+
+        let mm = DMmPush {
+            wq: bw.addr, act: bx.addr, mo: y.addr, cnt: cnt.addr, off: off.addr, list: list.addr, tiles: tiles.addr,
+            es_q, slot: slots.addr, k: w.k, m: w.m, blk_row, astride: blob(w.k), ..Default::default()
+        };
+        let name = format!("moe_down_mm_{tn}_l{lpr}_r{R_ROWS}");
+        write(&y, &[f32::NAN; NT * M]);
+        run(&vk, &name, MV_WG, 16, &mm, w.m.div_ceil(MV_WG / lpr * R_ROWS));
+        check(&read(&y, NT * M), 0, false, &name);
+        if vk.has_coopmat {
+            let xm = DMmPush { act: bx16.addr, astride: w.k, ..mm };
+            let name = format!("moe_down_xmx_{tn}");
+            write(&y, &[f32::NAN; NT * M]);
+            run3(&vk, &name, None, 8, &xm, [w.m.div_ceil(128), 1, 1]);
+            check(&read(&y, NT * M), 0, true, &name);
+        }
+    }
+}
+
+#[test]
 fn iq2_s_all_8_quant_types_match_cpu_dequant() {
+    check_quant_types(&[T_Q5_K, T_IQ4_XS, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S], 512);
+}
+
+#[test]
+fn iq4_nl_dense_and_gate_match_cpu_dequant() {
+    check_quant_types(&[T_IQ4_NL], 1152);
+}
+
+fn check_quant_types(types: &[u32], k: usize) {
     let vk = VkContext::init(false);
     let mut rng = Rng(0x1025_9502_CAFE_BABEu64);
     let grids = pack_iq_grids();
     let bgrids = buf(&vk, grids.len());
     write(&bgrids, &grids);
 
-    let types = [T_Q5_K, T_IQ4_XS, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S];
-    let (k, m, ntok) = (512usize, 64usize, 5usize);
+    let (m, ntok) = (64usize, 5usize);
     let (xf32, xblob, xf16) = make_exact_q8_blob(&mut rng, ntok, k);
     let xstride = blob(k as u32);
     let bx = buf(&vk, xblob.len());
@@ -479,8 +630,9 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
     write(&blist, &(0..ntok as u32).collect::<Vec<u32>>());
     write(&btiles, &[0u32]);
 
-    for &ty in &types {
+    for &ty in types {
         let tn = tname(ty);
+        let (blk_row, _, _, _) = mat_plane_sizes(ty, k as u32, m as u32, tn);
         let (raw_w, ref_w) = make_quant_matrix(&mut rng, ty, m, k);
         let bw = buf(&vk, raw_w.len());
         write(&bw, &raw_w);
@@ -510,7 +662,7 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
             b2: m as u32,
             xstride,
             ystride: m as u32,
-            blk_row: (k / 256) as u32,
+            blk_row,
             ntok: 1,
             ..Default::default()
         };
@@ -541,7 +693,7 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
                 y: by.addr,
                 k: k as u32,
                 m: m as u32,
-                blk_row: (k / 256) as u32,
+                blk_row,
                 ntok: ntok as u32,
                 xstride: k as u32,
                 ystride: m as u32,
@@ -575,7 +727,7 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
             es_q: raw_w.len() as u64,
             k: k as u32,
             m: m as u32,
-            blk_row: (k / 256) as u32,
+            blk_row,
             n_used: 1,
             ntok: 1,
             astride: xstride,
@@ -607,7 +759,7 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
             es_q,
             k: k as u32,
             n_ff: n_ff as u32,
-            blk_row: (k / 256) as u32,
+            blk_row,
             n_used: 1,
             xstride,
             astride: blob(n_ff as u32),
@@ -627,7 +779,7 @@ fn iq2_s_all_8_quant_types_match_cpu_dequant() {
             es_q,
             k: k as u32,
             n_ff: n_ff as u32,
-            blk_row: (k / 256) as u32,
+            blk_row,
             n_used: 1,
             xstride,
             astride: blob(n_ff as u32),

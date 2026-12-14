@@ -203,9 +203,10 @@ impl VkContext {
             || f12.storage_buffer8_bit_access == 0
             || f11.storage_buffer16_bit_access == 0
             || f13.subgroup_size_control == 0
+            || f13.synchronization2 == 0
             || f2_features.shader_int64 == 0
         {
-            die!("device lacks required features (bda/int8/fp16/8-16bit storage/subgroup size control/int64)");
+            die!("device lacks required features (bda/int8/fp16/8-16bit storage/subgroup size control/synchronization2/int64)");
         }
         has_coopmat = has_coopmat && fcm.cooperative_matrix != 0;
 
@@ -228,6 +229,7 @@ impl VkContext {
                 .storage_buffer8_bit_access(true)
                 .scalar_block_layout(f12.scalar_block_layout != 0);
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
                 .subgroup_size_control(true)
                 .compute_full_subgroups(f13.compute_full_subgroups != 0)
                 .shader_integer_dot_product(f13.shader_integer_dot_product != 0)
@@ -683,6 +685,7 @@ impl VkContext {
                 vk::AccessFlags2::SHADER_READ
                     | vk::AccessFlags2::SHADER_WRITE
                     | vk::AccessFlags2::TRANSFER_READ
+                    | vk::AccessFlags2::TRANSFER_WRITE
                     | vk::AccessFlags2::INDIRECT_COMMAND_READ,
             )];
         let di = vk::DependencyInfo::default().memory_barriers(&mb);

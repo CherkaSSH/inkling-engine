@@ -5,10 +5,9 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::die;
-use crate::engine::Engine;
+use crate::engine::{Engine, lpr_for, mvq_name, tname};
 use crate::gguf::{
-    GgufFile, GgufTensor, T_BF16, T_F16, T_F32, T_IQ1_S, T_NVFP4, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q6_K,
-    T_Q8_0, qtype, row_bytes,
+    GgufFile, GgufTensor, T_BF16, T_F16, T_F32, T_IQ1_S, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0, qtype, row_bytes,
 };
 use crate::iq1s_grid::repack_iq1s_block;
 use crate::model::{GpuMat, Model};
@@ -273,45 +272,6 @@ const fn blob(k: u32) -> u32 {
 #[inline]
 const fn align256(n: usize) -> usize {
     (n + 255) & !255usize
-}
-
-fn tname(t: u32) -> &'static str {
-    match t {
-        T_Q4_K => "Q4_K",
-        T_Q6_K => "Q6_K",
-        T_Q8_0 => "Q8_0",
-        T_Q5_0 => "Q5_0",
-        T_Q2_0 => "Q2_0",
-        T_Q2_K => "Q2_K",
-        T_IQ1_S => "IQ1_S",
-        T_NVFP4 => "NVFP4",
-        T_BF16 => "BF16",
-        T_F16 => "F16",
-        _ => die!("dspark: no kernel for weight type {t}"),
-    }
-}
-
-fn unit_of(t: u32) -> u32 {
-    match t {
-        T_Q4_K | T_Q2_K | T_Q8_0 | T_Q5_0 => 32,
-        T_Q6_K | T_Q2_0 | T_IQ1_S | T_NVFP4 | T_BF16 | T_F16 => 16,
-        _ => die!("dspark: no unit size for type {t}"),
-    }
-}
-
-fn lpr_for(t: u32, k: u32) -> u32 {
-    let units = k / unit_of(t);
-    if units.is_multiple_of(8) && units >= 48 {
-        8
-    } else if units.is_multiple_of(16) {
-        16
-    } else {
-        4
-    }
-}
-
-fn mvq_name(t: u32, nt: usize, epi: i32, lpr: u32, r: u32) -> String {
-    format!("mvq_{}_n{nt}_e{epi}_l{lpr}_r{r}", tname(t))
 }
 
 fn parallel_rows<F: Fn(i64, i64) + Sync>(n: i64, f: F) {
@@ -1320,6 +1280,7 @@ impl Dspark {
         let sbuf = self.saved[slot].as_ref().unwrap().buf;
         let dev = self.vk.device();
         let cb = self.vk.begin(true);
+        self.vk.barrier_full(cb);
         let cp = |a: vk::Buffer, off_dst: u64, sz: u64| {
             let r = vk::BufferCopy {
                 src_offset: if save { 0 } else { off_dst },
@@ -1339,6 +1300,7 @@ impl Dspark {
             cp(b.buf, off, b.size as u64);
             off += b.size as u64;
         }
+        self.vk.barrier_full(cb);
         self.vk.end(cb);
         self.vk.submit_wait(cb);
         self.vk.free_cmd(cb);

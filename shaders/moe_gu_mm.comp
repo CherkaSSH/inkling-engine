@@ -1,6 +1,6 @@
 #version 460
-// Batched MoE gate/up grouped by expert: workgroup (32-row block, expert e) walks the routing entries of e
-// in tiles of NT staged in shared memory, unpacking each weight unit once per tile; SiTU + int8
+// Batched MoE gate/up: each workgroup handles one 32-row block and one 64-entry moe_route tile.
+// Stage NT entries at a time in shared memory, unpacking each weight unit once per group; SiTU + int8
 // quantization into the entry's activation blob (entry = t * n_used + slot).
 // Workgroup = 32 lane groups of LPR lanes, one gate row + its up row each.
 #include "common.glsl"
@@ -32,9 +32,10 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint grp = tid / LPR, lane = tid % LPR;
     const uint blk = gl_WorkGroupID.x;
-    const uint e = PU32(pc.TILES).v[gl_WorkGroupID.y] >> 16;
-    const uint n_e = PU32(pc.CNT).v[e];
-    if (n_e == 0u) return;
+    const uint tile = PU32(pc.TILES).v[gl_WorkGroupID.y];
+    const uint e = tile >> 16, j_begin = tile & 0xFFFFu;
+    const uint j_end = min(j_begin + 64u, PU32(pc.CNT).v[e]);
+    if (j_begin >= j_end) return;
     wload_init(pc.Wg);
     const uint off = PU32(pc.OFF).v[e];
     const uint row = blk * 32u + grp;
@@ -49,8 +50,8 @@ void main() {
     const rowp rg = row_base(Wq, Ws, Wh, row, pc.blk_row), ru = row_base(Wq, Ws, Wh, row + pc.n_ff, pc.blk_row);
     const uint units = pc.K / UNIT;
 
-    for (uint j0 = 0; j0 < n_e; j0 += NT) {
-        const uint nt = min(NT, n_e - j0);
+    for (uint j0 = j_begin; j0 < j_end; j0 += NT) {
+        const uint nt = min(NT, j_end - j0);
         barrier();   // previous tile consumed
         if (tid < nt) {
             const uint ent = PU32(pc.LIST).v[off + j0 + tid];

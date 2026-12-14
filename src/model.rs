@@ -604,7 +604,7 @@ pub(crate) fn has_gpu_kernel(ty: u32) -> bool {
     matches!(
         ty,
         T_Q4_K | T_Q5_K | T_Q6_K | T_Q8_0 | T_Q5_0 | T_Q2_0 | T_Q2_K | T_IQ1_S | T_IQ1_M
-            | T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS | T_IQ3_S | T_IQ4_XS | T_NVFP4 | T_BF16 | T_F16
+            | T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS | T_IQ3_S | T_IQ4_NL | T_IQ4_XS | T_NVFP4 | T_BF16 | T_F16
     )
 }
 
@@ -788,6 +788,7 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
         (bq, bs, bh) = match ty {
             T_Q4_K => (144, 0, 0),
             T_Q5_K => (176, 0, 0),
+            T_IQ4_NL => (18, 0, 0),
             T_IQ4_XS => (136, 0, 0),
             T_Q6_K => (212, 0, 0),
             T_Q8_0 => (32, 2, 0),
@@ -813,8 +814,8 @@ pub(crate) fn mat_plane_sizes(ty: u32, k: u32, m: u32, name: &str) -> (u32, u64,
 fn is_native_copy_type(ty: u32) -> bool {
     matches!(
         ty,
-        T_BF16 | T_F16 | T_NVFP4 | T_Q4_K | T_Q5_K | T_IQ4_XS | T_Q2_K | T_IQ1_M | T_IQ2_XXS | T_IQ2_XS | T_IQ2_S
-            | T_IQ3_XXS | T_IQ3_S
+        T_BF16 | T_F16 | T_NVFP4 | T_Q4_K | T_Q5_K | T_IQ4_NL | T_IQ4_XS | T_Q2_K | T_IQ1_M | T_IQ2_XXS
+            | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS | T_IQ3_S
     )
 }
 
@@ -938,6 +939,38 @@ unsafe fn repack_one_expert(
             unsafe { repack_block(ty, &row[b * bb..][..bb], g0 + b, dq, ds, dh) };
         }
     }
+}
+
+#[test]
+fn iq4_nl_resident_and_streamed_layout() {
+    const ROW_BYTES: usize = 36 * 18;
+    const EXP_BYTES: usize = 3 * ROW_BYTES;
+    let t = GgufTensor {
+        name: "ffn_down_exps.weight".into(),
+        ty: T_IQ4_NL,
+        ne: [1152, 3, 2, 1],
+        n_dims: 3,
+        offset: 0,
+        file_offset: 0,
+        nbytes: 2 * EXP_BYTES,
+    };
+    let (blk_row, es_q, es_s, es_h) = mat_plane_sizes(t.ty, 1152, 3, &t.name);
+    assert_eq!((blk_row, es_q, es_s, es_h), (36, EXP_BYTES as u64, 0, 0));
+    assert_eq!(expert_bytes(&t), EXP_BYTES);
+    let m = GpuMat { ty: t.ty, blk_row, es_q, es_s, es_h, ..Default::default() };
+    let src: Vec<u8> = (0..t.nbytes).map(|i| (i % 251) as u8).collect();
+    let mut resident = vec![0; t.nbytes];
+    let mut slot = vec![0; EXP_BYTES];
+    let raw = is_raw_copy_type(m.ty, m.raw_layout);
+    let job = make_job(0, EXP_BYTES, &t, &m, slot.as_mut_ptr(), raw, ptr::null());
+    // SAFETY: both buffers cover expert 1 in their respective layouts. IQ4_NL has only a q plane.
+    unsafe {
+        repack_rows(&t, &src, 1, 0, 3, 0, 3, blk_row, resident.as_mut_ptr(), ptr::null_mut(), ptr::null_mut());
+        run_job(&job, src[EXP_BYTES..].as_ptr());
+    }
+    assert!(resident[..EXP_BYTES].iter().all(|&v| v == 0));
+    assert_eq!(&resident[EXP_BYTES..], &src[EXP_BYTES..]);
+    assert_eq!(slot, &src[EXP_BYTES..]);
 }
 
 fn errno() -> i32 {
@@ -1084,18 +1117,45 @@ const IORING_OFF_CQ_RING: libc::off_t = 0x8000000;
 const IORING_OFF_SQES: libc::off_t = 0x10000000;
 const IORING_ENTER_GETEVENTS: u32 = 1;
 
-unsafe fn uring_enter(rfd: i32, to_submit: u32, min_complete: u32, flags: u32) -> libc::c_long {
-    unsafe {
-        libc::syscall(
-            libc::SYS_io_uring_enter,
-            rfd,
-            to_submit,
-            min_complete,
-            flags,
-            ptr::null::<libc::c_void>(),
-            0usize,
-        )
+// A short enter returns before waiting. Leave the SQ tail published and the CQ
+// untouched, so retries submit only the suffix and keep the same completion target.
+fn enter_pending(pending: &mut u32, mut enter: impl FnMut(u32) -> std::io::Result<u32>) -> std::io::Result<()> {
+    loop {
+        let consumed = match enter(*pending) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        // These rings have a single submitter and no SQPOLL. An empty SQ is
+        // expected for a wait-only call, but not with published entries left.
+        if consumed == 0 && *pending != 0 {
+            return Err(std::io::Error::other("io_uring consumed no pending entries"));
+        }
+        *pending -= consumed;
+        if *pending == 0 {
+            return Ok(());
+        }
     }
+}
+
+/// # Safety
+/// The caller must publish the SQEs and keep their buffers live until completion.
+unsafe fn uring_enter(rfd: i32, pending: &mut u32, min_complete: u32) -> std::io::Result<()> {
+    let flags = if min_complete == 0 { 0 } else { IORING_ENTER_GETEVENTS };
+    enter_pending(pending, |to_submit| {
+        // SAFETY: the caller owns the ring and the submitted buffers.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_enter,
+                rfd,
+                to_submit,
+                min_complete,
+                flags,
+                ptr::null::<libc::c_void>(),
+                0usize,
+            )
+        };
+        if ret < 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret as u32) }
+    })
 }
 
 /// Lightweight synchronous-batch Direct I/O row gatherer over Linux `io_uring` (with `pread` fallback).
@@ -1270,18 +1330,11 @@ impl DirectGather {
                 unsafe {
                     (*self.sq_tail).store(self.sq_tail_local, Ordering::Release);
                     let mut done = 0usize;
-                    let mut to_sub = n_sqe as u32;
+                    let mut pending = n_sqe as u32;
                     while done < n_sqe {
-                        let ret = uring_enter(self.rfd, to_sub, (n_sqe - done) as u32, IORING_ENTER_GETEVENTS);
-                        if ret < 0 {
-                            let e = errno();
-                            if e == libc::EINTR {
-                                to_sub = 0;
-                                continue;
-                            }
-                            die!("ple: io_uring_enter failed: {}", errstr(e));
+                        if let Err(e) = uring_enter(self.rfd, &mut pending, (n_sqe - done) as u32) {
+                            die!("ple: io_uring_enter failed: {e}");
                         }
-                        to_sub = 0;
                         let mut head = (*self.cq_head).load(Ordering::Relaxed);
                         let tail = (*self.cq_tail).load(Ordering::Acquire);
                         while head != tail {
@@ -1315,8 +1368,47 @@ impl DirectGather {
 
 #[cfg(test)]
 mod gather_tests {
-    use super::DirectGather;
-    use std::io::Write;
+    use super::{DirectGather, enter_pending};
+    use std::io::{ErrorKind, Write};
+
+    #[test]
+    fn short_submissions_and_interrupts_complete_each_row_once() {
+        let mut rows = [0u8; 5];
+        let mut pending = rows.len() as u32;
+        let mut replies = [Ok(2), Err(ErrorKind::Interrupted), Ok(1), Ok(2)].into_iter();
+        enter_pending(&mut pending, |to_submit| {
+            let start = rows.len() - to_submit as usize;
+            let consumed = replies.next().unwrap()?;
+            for row in &mut rows[start..start + consumed as usize] {
+                *row += 1;
+            }
+            Ok(consumed)
+        })
+        .unwrap();
+        assert_eq!(pending, 0);
+        assert_eq!(rows, [1; 5]);
+    }
+
+    #[test]
+    fn interrupted_wait_retries_without_resubmitting_rows() {
+        let mut pending = 0;
+        let mut replies = [Err(ErrorKind::Interrupted), Ok(0)].into_iter();
+        enter_pending(&mut pending, |to_submit| {
+            assert_eq!(to_submit, 0);
+            Ok(replies.next().unwrap()?)
+        })
+        .unwrap();
+        assert_eq!(replies.len(), 0);
+    }
+
+    #[test]
+    fn stalled_submission_reports_the_unconsumed_suffix() {
+        let mut pending = 3;
+        let mut replies = [1, 0].into_iter();
+        let result = enter_pending(&mut pending, |_| Ok(replies.next().unwrap()));
+        assert!(result.is_err());
+        assert_eq!(pending, 2);
+    }
 
     #[test]
     fn page_crossing_and_partial_final_page_preserve_row_order() {
@@ -1857,33 +1949,20 @@ impl UringReader {
     }
 
     fn flush_sqes_nonblock(&mut self) {
-        if self.pending_sub == 0 {
-            return;
+        if self.pending_sub != 0 {
+            self.enter(0, "submit");
         }
-        unsafe { (*self.sq_tail).store(self.sq_tail_local, Ordering::Release) };
-        let mut r = unsafe { uring_enter(self.rfd, self.pending_sub, 0, 0) };
-        while r < 0 && errno() == libc::EINTR {
-            r = unsafe { uring_enter(self.rfd, self.pending_sub, 0, 0) };
-        }
-        if r < 0 {
-            die!("moe stream: io_uring_enter submit failed: {}", errstr(errno()));
-        }
-        self.pending_sub = 0;
     }
 
-    /// Submit pending SQEs (if any) and block until at least one completion.
-    fn enter_wait(&mut self, what: &str) {
-        if self.pending_sub > 0 {
+    fn enter(&mut self, min_complete: u32, what: &str) {
+        if self.pending_sub != 0 {
+            // SAFETY: the inference thread is the only writer of this mapped SQ tail.
             unsafe { (*self.sq_tail).store(self.sq_tail_local, Ordering::Release) };
         }
-        let mut r = unsafe { uring_enter(self.rfd, self.pending_sub, 1, IORING_ENTER_GETEVENTS) };
-        while r < 0 && errno() == libc::EINTR {
-            r = unsafe { uring_enter(self.rfd, 0, 1, IORING_ENTER_GETEVENTS) };
+        // SAFETY: the inflight slots retain their staging buffers until reap_cqes.
+        if let Err(e) = unsafe { uring_enter(self.rfd, &mut self.pending_sub, min_complete) } {
+            die!("moe stream: io_uring_enter {what} failed: {e}");
         }
-        if r < 0 {
-            die!("moe stream: io_uring_enter {what} failed: {}", errstr(errno()));
-        }
-        self.pending_sub = 0;
     }
 
     pub(crate) fn poll(&mut self) {
@@ -1937,7 +2016,7 @@ impl UringReader {
                 || self.inf.iter().any(|f| f.buf_idx >= 0 && is_target(f.job.pending_counter));
             if self.io_inflight > 0 && target_in_io {
                 let t_enter = now_s();
-                self.enter_wait("wait");
+                self.enter(1, "wait");
                 *out_io_s += now_s() - t_enter;
             } else {
                 self.flush_sqes_nonblock();
@@ -1961,7 +2040,7 @@ impl UringReader {
             self.reap_cqes();
             self.fill_sqes();
             if self.io_inflight > 0 {
-                self.enter_wait("drain");
+                self.enter(1, "drain");
                 continue;
             }
             self.flush_sqes_nonblock();

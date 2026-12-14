@@ -1,6 +1,6 @@
 #version 460
-// Batched MoE down projection grouped by expert: workgroup (row tile, expert e) walks the routing entries
-// of e in tiles of NT staged in shared memory; writes W_e[row] . act[entry] to MO[entry][row]
+// Batched MoE down projection: each workgroup handles one row block and one 64-entry moe_route tile.
+// Stage NT entries at a time in shared memory; write W_e[row] . act[entry] to MO[entry][row]
 // (entry = t * n_used + slot). Groups of LPR lanes own R consecutive rows.
 #include "common.glsl"
 #include "quant.glsl"
@@ -26,9 +26,10 @@ void main() {
     const uint groups_per_wg = gl_WorkGroupSize.x / LPR;
     const uint row0 = (gl_WorkGroupID.x * groups_per_wg + tid / LPR) * R;
     const uint lane = tid % LPR;
-    const uint e = PU32(pc.TILES).v[gl_WorkGroupID.y] >> 16;
-    const uint n_e = PU32(pc.CNT).v[e];
-    if (n_e == 0u) return;
+    const uint tile = PU32(pc.TILES).v[gl_WorkGroupID.y];
+    const uint e = tile >> 16, j_begin = tile & 0xFFFFu;
+    const uint j_end = min(j_begin + 64u, PU32(pc.CNT).v[e]);
+    if (j_begin >= j_end) return;
     wload_init(pc.Wg);
     const uint off = PU32(pc.OFF).v[e];
     uint64_t Wq, Ws, Wh;
@@ -43,8 +44,8 @@ void main() {
     [[unroll]] for (uint r = 0; r < R; ++r) rp[r] = row_base(Wq, Ws, Wh, min(row0 + r, pc.M - 1u), pc.blk_row);
     const uint units = pc.K / UNIT;
 
-    for (uint j0 = 0; j0 < n_e; j0 += NT) {
-        const uint nt = min(NT, n_e - j0);
+    for (uint j0 = j_begin; j0 < j_end; j0 += NT) {
+        const uint nt = min(NT, j_end - j0);
         barrier();
         if (tid < nt) s_ent[tid] = PU32(pc.LIST).v[off + j0 + tid];
         barrier();

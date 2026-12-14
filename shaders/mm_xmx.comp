@@ -95,7 +95,7 @@ void main() {
 #else
         [[dont_unroll]] for (uint idx = tid; idx < BM * units_per_chunk; idx += NTH) {
             const uint i = idx / units_per_chunk, u = u0 + idx % units_per_chunk;
-            const WU w = wload(row_base(pc.Wq, pc.Ws, pc.Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u);
+            const WU w = wload_xmx(row_base(pc.Wq, pc.Ws, pc.Wh, min(r0 + i, pc.M - 1u), pc.blk_row), pc.Wg, u, pc.blk_row);
             [[unroll]] for (uint r = 0; r < WRUNS; ++r) {
                 const uint base = i * STR_A + ((wpos(u, r) - k0) >> 1);
                 [[unroll]] for (uint c = 0; c < WRUNLEN; ++c) {
@@ -115,7 +115,7 @@ void main() {
                 const uint idx = s * NTH + tid;
                 const uint col = idx >> 3, k8 = idx & 7u;
                 const uint tok = min(c0 + col, pc.ntok - 1u);
-                const uvec4 xv = PU32x4(pc.X).v[tok * xstride8 + k8_base + k8];
+                const uvec4 xv = xload_xmx(pc.X, tok * xstride8, k8_base + k8, pc.K);
                 const uint bo = col * STR_B + 4u * k8;
                 s_b[bo] = xv.x; s_b[bo + 1u] = xv.y; s_b[bo + 2u] = xv.z; s_b[bo + 3u] = xv.w;
             }

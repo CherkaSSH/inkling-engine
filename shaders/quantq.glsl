@@ -19,7 +19,7 @@ struct XU { uvec4 a; uvec4 b; vec4 m; };
 #define IQ_OFF_3S    31744ul
 #define IQ_OFF_SIGNS 33792ul
 
-// 2-byte aligned little-endian u32 load (for 66/74/82/98/110 B IQ blocks).
+// 2-byte aligned little-endian u32 load for native IQ blocks.
 uint rd_u32_a2(uint64_t p) {
     const u16vec2 h = PU16x2(p).v[0];
     return uint(h.x) | (uint(h.y) << 16);
@@ -118,7 +118,7 @@ float wdot(WU w, XU x) {
     const int i1 = sdot4(w.b.x, x.b.x) + sdot4(w.b.y, x.b.y) + sdot4(w.b.z, x.b.z) + sdot4(w.b.w, x.b.w);
     return w.f.x * x.m.x * float(i0) + w.f.y * x.m.z * float(i1) - (w.f.z * x.m.y + w.f.w * x.m.w);
 }
-#elif defined(TYPE_IQ4_XS)
+#elif defined(TYPE_IQ4_XS) || defined(TYPE_IQ4_NL)
 #define UNIT 32u
 uint iq4nl_one(uint n) {
     const uint w = (n < 8u) ? ((n < 4u) ? 0xBFAD9881u : 0xF6EADDCFu)
@@ -152,6 +152,13 @@ uint iq4nl_nib4(uint q) {
 }
 #endif
 WU wload(rowp P, uint64_t Wg, uint u) {
+#ifdef TYPE_IQ4_NL
+    // The 18-byte stride alternates alignment. Read exactly the 16 nibble bytes after d.
+    const uint64_t a = P.q + u * BQ;
+    const float scale = float(PF16(a).v[0]);
+    const uvec2 q0 = uvec2(rd_u32_a2(a + 2u), rd_u32_a2(a + 6u));
+    const uvec2 q1 = uvec2(rd_u32_a2(a + 10u), rd_u32_a2(a + 14u));
+#else
     const uint b = u >> 3, ib = u & 7u;
     const uint64_t a = P.q + b * 136u;
     const uvec2 hdr = PU32x2(a).v[0];
@@ -162,6 +169,8 @@ WU wload(rowp P, uint64_t Wg, uint u) {
     const uint64_t qp = a + 8u + 16u * ib;
     const uvec2 q0 = PU32x2(qp).v[0];
     const uvec2 q1 = PU32x2(qp).v[1];
+    const float scale = d * float(int(ls) - 32);
+#endif
     WU w;
 #if defined(IQ_SLM_LUT)
     iq4nl_pair4(q0.x, w.a.x, w.b.x);
@@ -172,7 +181,7 @@ WU wload(rowp P, uint64_t Wg, uint u) {
     w.a = uvec4(iq4nl_nib4(q0.x), iq4nl_nib4(q0.y), iq4nl_nib4(q1.x), iq4nl_nib4(q1.y));
     w.b = uvec4(iq4nl_nib4(q0.x >> 4), iq4nl_nib4(q0.y >> 4), iq4nl_nib4(q1.x >> 4), iq4nl_nib4(q1.y >> 4));
 #endif
-    w.f = vec4(d * float(int(ls) - 32), 0.0, 0.0, 0.0);
+    w.f = vec4(scale, 0.0, 0.0, 0.0);
     return w;
 }
 
@@ -768,9 +777,24 @@ float wdot(WU w, XU x) {
 #else
 #error "no integer-dot kernel for this type"
 #endif
-#if !defined(TYPE_IQ4_XS) && !defined(TYPE_IQ2_XXS) && !defined(TYPE_IQ2_XS) && !defined(TYPE_IQ2_S) && !defined(TYPE_IQ3_XXS) && !defined(TYPE_IQ3_S)
+#if !defined(TYPE_IQ4_XS) && !defined(TYPE_IQ4_NL) && !defined(TYPE_IQ2_XXS) && !defined(TYPE_IQ2_XS) && !defined(TYPE_IQ2_S) && !defined(TYPE_IQ3_XXS) && !defined(TYPE_IQ3_S)
 void wload_init(uint64_t Wg) {}
 #endif
+
+// An odd number of IQ4_NL blocks leaves half a 64-element XMX tile. Pad in SLM,
+// not in the GGUF rows or the activation stride.
+WU wload_xmx(rowp P, uint64_t Wg, uint u, uint blk_row) {
+#ifdef TYPE_IQ4_NL
+    if (u >= blk_row) return WU(uvec4(0u), uvec4(0u), vec4(0.0));
+#endif
+    return wload(P, Wg, u);
+}
+uvec4 xload_xmx(uint64_t X, uint row8, uint k8, uint K) {
+#ifdef TYPE_IQ4_NL
+    if (k8 >= (K >> 3)) return uvec4(0u);
+#endif
+    return PU32x4(X).v[row8 + k8];
+}
 
 // ---- f16 expansion of a weight unit (XMX path), in chunks of 8 halves packed into a uvec4.
 // A unit is WRUNS runs of WRUNLEN chunks; run r starts at row element wpos(u, r). wexp(w, r, c) packs
@@ -802,7 +826,7 @@ uvec4 wexp(WU w, uint r, uint c) {
 #define WRUNLEN 1u
 uint wpos(uint u, uint r) { return q6_ka(u) + 64u * r; }
 uvec4 wexp(WU w, uint r, uint c) { return pk8(w.a[2u * r], w.a[2u * r + 1u], true, r == 0u ? w.f.x : w.f.y, 0.0); }
-#elif defined(TYPE_Q8_0) || defined(TYPE_Q8_0_RAW) || defined(TYPE_Q5_0) || defined(TYPE_IQ4_XS) || defined(TYPE_IQ2_XXS) || defined(TYPE_IQ3_XXS) || defined(TYPE_IQ3_S)
+#elif defined(TYPE_Q8_0) || defined(TYPE_Q8_0_RAW) || defined(TYPE_Q5_0) || defined(TYPE_IQ4_XS) || defined(TYPE_IQ4_NL) || defined(TYPE_IQ2_XXS) || defined(TYPE_IQ3_XXS) || defined(TYPE_IQ3_S)
 #define WRUNS 1u
 #define WRUNLEN 4u
 uint wpos(uint u, uint r) { return 32u * u; }

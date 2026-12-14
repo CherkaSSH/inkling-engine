@@ -1,0 +1,64 @@
+#version 460
+// MTP top-1 over a full or compact head. First reduce strided chunks of logits,
+// then merge up to 256 (row, sum, max) records in one workgroup. Subgroup size 16.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t src, dst;
+    uint count, merge, confidence;
+} pc;
+
+shared float maxima[16], sums[16];
+shared uint rows[16];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint first = gl_GlobalInvocationID.x, stride = gl_NumWorkGroups.x * 256u;
+    const float neg_inf = uintBitsToFloat(0xff800000u);
+    float value = neg_inf, mass = 0.0;
+    uint row = 0xffffffffu;
+    if (pc.merge != 0u) {
+        if (first < pc.count) {
+            const uvec4 part = PU32x4(pc.src).v[first];
+            row = part.x;
+            mass = uintBitsToFloat(part.y);
+            value = uintBitsToFloat(part.z);
+        }
+    } else {
+        // Strict comparison skips NaNs. Each lane visits its rows in increasing order.
+        for (uint i = first; i < pc.count; i += stride) {
+            const float v = PF32(pc.src).v[i];
+            if (v > value) { value = v; row = i; }
+        }
+    }
+    const float sm = subgroupMax(value);
+    const uint si = subgroupMin(value == sm ? row : 0xffffffffu);
+    if (lane == 0u) { maxima[sg] = sm; rows[sg] = si; }
+    barrier();
+    const float mx = subgroupMax(maxima[lane]);
+    const uint best = subgroupMin(maxima[lane] == mx ? rows[lane] : 0xffffffffu);
+
+    float sum = 0.0;
+    if (pc.confidence != 0u) {
+        // A partial sum is relative to its own maximum. Rebase it to the global
+        // maximum; chunks consisting entirely of -inf contribute zero.
+        if (pc.merge != 0u) {
+            if (value != neg_inf) mass *= exp(value - mx);
+        } else {
+            for (uint i = first; i < pc.count; i += stride) {
+                const float v = PF32(pc.src).v[i];
+                if (v != neg_inf) mass += exp(v - mx);
+            }
+        }
+        const float partial = subgroupAdd(mass);
+        if (lane == 0u) sums[sg] = partial;
+        barrier();
+        sum = subgroupAdd(sums[lane]);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        // As in sampler::argmax, return row zero if no logit beats -infinity.
+        PU32x4(pc.dst).v[gl_WorkGroupID.x] = uvec4(best == 0xffffffffu ? 0u : best,
+                                                  floatBitsToUint(sum), floatBitsToUint(mx), 0u);
+    }
+}

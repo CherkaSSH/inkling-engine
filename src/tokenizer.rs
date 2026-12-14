@@ -220,6 +220,21 @@ impl Tokenizer {
         out
     }
 
+    #[cfg(test)]
+    pub(crate) fn byte_vocab() -> Self {
+        let tokens: Vec<_> = (0..=255).map(|b| unicode::byte_to_utf8(b).to_owned()).collect();
+        Self {
+            tok2id: tokens.iter().cloned().zip(0..).collect(),
+            tokens,
+            types: Vec::new(),
+            merge_rank: HashMap::new(),
+            specials: Vec::new(),
+            pre: PreTokenizer::Qwen35,
+            ignore_merges: false,
+            eos: -1,
+        }
+    }
+
     /// Raw bytes of one token (special tokens returned as their UTF-8 text).
     pub fn decode_bytes(&self, id: i32) -> Vec<u8> {
         if id < 0 || (id as usize) >= self.tokens.len() {
