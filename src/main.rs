@@ -43,6 +43,9 @@ fn usage() {
   --effort E      thinking effort 0..0.99 (default 0.9); Nano: low, high (default) or max\n\
   --mmproj FILE   Nano Pixtral vision projector; --image FILE adds a PNG or JPEG\n\
   --mtp FILE      Nano or Qwen MTP sidecar; --draft 0 skips the draft head\n\
+  --draft-q4      Nano: use Q4_K for the MTP vocabulary head only\n\
+  --prefetch      Nano: overlap streamed expert reads with the mixer and shared FFN\n\
+  --ngram         Nano: try rolling 4-token lookup before MTP\n\
   --raw           feed the prompt as-is (special tokens parsed)\n\
   --bench         benchmark: --pp N prompt tokens, --tg N generated tokens\n\
   --logits FILE   write last-token logits of the prompt (f32) and exit\n\

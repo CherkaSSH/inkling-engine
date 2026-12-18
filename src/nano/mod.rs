@@ -9,6 +9,7 @@ mod gdp;
 mod graph;
 pub(crate) mod image;
 mod model;
+mod ngram;
 mod storage;
 mod vision;
 
@@ -134,6 +135,10 @@ impl Session {
             s.extend(ids);
             s.push(anchor);
         }
+        let mut grams = (limit > 0 && self.e.opt.ngram).then(|| ngram::Ngrams::new(ids, max));
+        if let Some(table) = &mut grams {
+            table.push(anchor);
+        }
         let neural = limit > 0 && self.e.has_mtp();
         if neural {
             self.e.set_prompt(ids);
@@ -156,8 +161,16 @@ impl Session {
                 }
             }
             let copy = !draft.is_empty();
+            if !copy && let Some(table) = &grams {
+                table.propose(room, &mut draft);
+                // Don't displace the neural drafter with an isolated match.
+                if neural && draft.len() == 1 && room > 1 {
+                    draft.clear();
+                }
+            }
+            let lookup = !draft.is_empty();
             let t = now_s();
-            if !copy && neural {
+            if !lookup && neural {
                 self.e.propose(anchor, pos, cap.min(room), &mut draft);
             }
             let n = draft.len() + 1;
@@ -178,6 +191,9 @@ impl Session {
                     if let Some(s) = &mut suffix {
                         s.push(anchor);
                     }
+                    if let Some(table) = &mut grams {
+                        table.push(anchor);
+                    }
                     stop = !emit(anchor, lg);
                 }
                 let matched = draft.get(row) == Some(&anchor);
@@ -196,7 +212,7 @@ impl Session {
             }
             if copy {
                 suffix.as_mut().unwrap().record(draft.len(), accepted);
-            } else if neural {
+            } else if neural && !lookup {
                 let next = (accepted + 1).min(limit);
                 cap = if let Some(b) = &mut policy { b.next(cap, accepted, now_s() - t, next) } else { next };
             }

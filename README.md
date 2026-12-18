@@ -53,6 +53,23 @@ inkling -m model.gguf --mmproj mmproj-BF16.gguf --image page.png -p 'Transcribe 
 - `--effort low|high|max` defaults to `high`. The server accepts `reasoning_effort`, tool calls and `response_format` in the prompt. A requested schema guides the model, it does not constrain decoding. `--raw` and raw completions never insert a BOS. Use `--tokens` to inspect the exact input.
 - With a matching Pixtral `--mmproj`, chat requests accept PNG/JPEG `image_url` parts as base64 data URLs. The server does not fetch remote URLs or read client-supplied paths. Image requests only reuse cached text preceding the first image.
 
+#### Experimental Nano drafting
+
+```sh
+hf download V3sr/NemoChonk-Nano-95B-A7B-chonk-GGUF mtp-NemoChonk-Nano-Q3Kout-Q2Kexp.gguf --revision 649a2530021bdb01180685b5c223af1cac309688 --local-dir ~/models/NemoChonk-Nano-95B-A7B-chonk-GGUF
+inkling -P nano-mtp --temp 0 -p 'Write a binary search in Rust.'
+```
+
+`nano-mtp` pairs IQ1_S with the [V3sr Q2_K draft experts](https://huggingface.co/V3sr/NemoChonk-Nano-95B-A7B-chonk-GGUF)
+and proposes up to two tokens. Compare it with `nano-plain` and `nano` on your own prompts.
+Try these switches separately:
+
+- `--prefetch` starts fetching the target's selected experts before attention. It only affects streamed layers.
+- `--draft-q4` builds a Q4_K copy of the target vocabulary head for MTP, also used by `--draft-vocab`.
+  It needs 432 MiB extra for a Q8_0 target. The target still verifies with its original head.
+- `--ngram` chains observed four-token continuations within the current request. It runs after `--suffix`
+  and before MTP, or alone without an MTP layer. It does not share prompt data between clients.
+
 ### Drafting and long prompts
 
 - Qwen `--draft 0` runs the target alone. It skips the MTP layer and DFlash2, including their weights and caches.

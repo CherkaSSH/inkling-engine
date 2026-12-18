@@ -1,7 +1,7 @@
 use super::{
     Graph,
     attention::{Attention, Cache},
-    experts::Experts,
+    experts::{Experts, Routing},
     gdp::{Gdp, REPLAY_BYTES, STATE_BYTES},
     model::{Ffn, Mixer, Model, Options},
     storage,
@@ -58,23 +58,40 @@ impl Work {
         }
     }
 
+    fn router(&self, g: &mut Graph, weight: u64, route: u64, n: usize) {
+        g.op(
+            "q4x_mv_f32",
+            [weight, route, self.scores.addr, 0],
+            [3072, 512, 3072, n as u32],
+            [128, (n as u32).div_ceil(8), 1],
+        );
+    }
+
     /// Shared FFN consumes the post-attention read. The router and compressed
     /// experts consume the independent pre-attention shortcut, never that read.
-    fn feed(&self, g: &mut Graph, m: &Model, ff: &Ffn, n: usize) -> u64 {
+    fn feed(&self, g: &mut Graph, m: &Model, ff: &Ffn, n: usize, routing: Routing) -> u64 {
         g.project(ff.up, self.x.addr, self.ff.addr, n);
         g.dispatch("nano_relu2", &[self.ff.addr], [(n as u32 * ff.up.m) / 256, 1, 1]);
         g.project(ff.down, self.ff.addr, self.shared.addr, n);
         let Some(moe) = &ff.moe else { return 0 };
         let route = if moe.pre_norm == 0 { self.x.addr } else { self.shortcut.addr };
-        g.op(
-            "q4x_mv_f32",
-            [moe.router, route, self.scores.addr, 0],
-            [3072, 512, 3072, n as u32],
-            [128, (n as u32).div_ceil(8), 1],
-        );
+        if routing == Routing::Deferred {
+            self.router(g, moe.router, route, n);
+        }
         g.project(moe.down, route, self.latent.addr, n);
         let ([up, down], slots) = m.projections[moe.experts];
-        self.experts.forward(g, up, down, self.scores.addr, moe.bias, self.latent.addr, self.sum.addr, n, slots);
+        self.experts.forward(
+            g,
+            up,
+            down,
+            self.scores.addr,
+            moe.bias,
+            self.latent.addr,
+            self.sum.addr,
+            n,
+            slots,
+            routing,
+        );
         g.rms(self.sum.addr, moe.norm, self.latent.addr, 768, n);
         g.project(moe.up, self.latent.addr, self.update.addr, n);
         self.update.addr
@@ -90,10 +107,16 @@ impl Work {
         let elems = [12, n as u32, 1];
         for l in &m.layers {
             g.dispatch("nano_read", &[res, l.attn.read, l.attn.norm, x], rows);
+            let mut routing = Routing::Deferred;
             if let Some((_, ff)) = &l.ffn
                 && let Some(moe) = &ff.moe
             {
                 g.dispatch("nano_read", &[res, moe.shortcut, moe.pre_norm, self.shortcut.addr], rows);
+                let slots = m.projections[moe.experts].1;
+                if m.prefetch && slots != 0 {
+                    self.router(g, moe.router, self.shortcut.addr, n);
+                    routing = self.experts.prefetch(g, self.scores.addr, moe.bias, n, slots);
+                }
             }
             match &l.mixer {
                 Mixer::Gdp { w, qkv, gate, ab } => {
@@ -125,7 +148,7 @@ impl Work {
             g.dispatch("nano_write", &[res, l.attn.mix, l.attn.write, self.update.addr, 0], elems);
             if let Some((mix, ff)) = &l.ffn {
                 g.dispatch("nano_read", &[res, mix.read, mix.norm, x], rows);
-                let other = self.feed(g, m, ff, n);
+                let other = self.feed(g, m, ff, n, routing);
                 g.dispatch("nano_write", &[res, mix.mix, mix.write, self.shared.addr, other], elems);
             }
         }
@@ -155,7 +178,7 @@ impl Work {
         g.project(w.out, self.ff.addr, self.update.addr, n);
         g.dispatch("nano_pair", &[residual, self.update.addr, residual], [12 * n as u32, 1, 1]);
         g.rms(residual, w.ffn_norm, x, 3072, n);
-        let other = self.feed(g, m, &w.ffn, n);
+        let other = self.feed(g, m, &w.ffn, n, Routing::Deferred);
         g.op("q4x_add2", [self.shared.addr, other, residual, 0], [3072, 0, 0, 0], [12, n as u32, 1]);
         g.rms(residual, w.norm, out, 3072, n);
     }
@@ -197,18 +220,19 @@ impl Engine {
         let mut g = Graph::new(&vk, t);
         let w = Work::new(&vk, t, opt.ctx, opt.tq4, layers);
         let state = vk.alloc(state_bytes, "Nano GDP and last hidden", false);
-        let replay = (opt.draft > 0 && (m.draft.is_some() || opt.suffix) && recurrent > 0)
+        let replay = (opt.draft > 0 && (m.draft.is_some() || opt.suffix || opt.ngram) && recurrent > 0)
             .then(|| vk.alloc(recurrent * REPLAY_BYTES, "Nano verification", false));
         let emb = vk.alloc(t * ROW, "Nano embeddings", false);
         let logits = vk.alloc(8 * vocab * 4, "Nano logits", true);
         let hidden = vk.alloc((t + 1) * ROW, "Nano target hidden", false);
         let draft_hidden = vk.alloc(ROW, "Nano nextn hidden", false);
         let select = vk.alloc(257 * 16, "Nano MTP selection", true);
-        let head = DraftHead::new(m.output, vocab);
+        let head = DraftHead::new(m.draft_output, vocab);
         let overhead = (256 << 20)
             + if vision.is_some() { 384 << 20 } else { 0 }
             + reserve
-            + opt.vocab.min(vocab) * ((m.output.es_q + m.output.es_s + m.output.es_h) as usize / vocab + 8);
+            + opt.vocab.min(vocab)
+                * ((m.draft_output.es_q + m.draft_output.es_s + m.draft_output.es_h) as usize / vocab + 8);
         if vk.allocated() + overhead > cap {
             die!("Nano runtime exceeds memory budget");
         }
@@ -380,7 +404,7 @@ impl Engine {
                 }
                 c.head
             } else {
-                self.m.output
+                self.m.draft_output
             };
             self.g.project(head, self.draft_hidden.addr, self.logits.addr, 1);
             mtp_select(self.logits.addr, self.select.addr, head.m as usize, self.opt.confidence > 0., |p, groups| {

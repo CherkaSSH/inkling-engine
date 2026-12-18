@@ -48,6 +48,13 @@ struct Sum {
     guard: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Routing {
+    Deferred,
+    Ready,
+    Loading,
+}
+
 pub(super) struct Experts {
     batch: usize,
     ids: VkBuffer,
@@ -68,6 +75,21 @@ impl Experts {
         }
     }
 
+    fn weights(&self, n: usize) -> u64 {
+        self.scratch.addr + (n * USED * (blob(HIDDEN as u32) as usize + LATENT * 4)) as u64
+    }
+
+    fn route(&self, g: &mut Graph, logits: u64, bias: u64, n: usize) {
+        g.dispatch("nano_moe_topk", &[logits, bias, self.ids.addr, self.weights(n)], [n as u32, 1, 1]);
+    }
+
+    /// Only the first tile can overlap the mixer. Later tiles reuse its routing scratch.
+    pub(super) fn prefetch(&self, g: &mut Graph, logits: u64, bias: u64, n: usize, slots: u64) -> Routing {
+        let nt = n.min(self.batch);
+        self.route(g, logits, bias, nt);
+        if g.route_slots(slots, &self.ids, nt) { Routing::Loading } else { Routing::Ready }
+    }
+
     /// Nonzero `slots` points to one [up.q,s,h, down.q,s,h] address record per expert.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward(
@@ -81,6 +103,7 @@ impl Experts {
         out: u64,
         n: usize,
         slots: u64,
+        routing: Routing,
     ) {
         let up_name = format!("nano_moe_up_{}", tname(up.ty));
         let down_name = format!("nano_moe_down_{}", tname(down.ty));
@@ -89,7 +112,7 @@ impl Experts {
             let entries = nt * USED;
             let act = self.scratch.addr;
             let outputs = act + (entries * blob(HIDDEN as u32) as usize) as u64;
-            let weights = outputs + (entries * LATENT * 4) as u64;
+            let weights = self.weights(nt);
             let list = weights + (entries * 4) as u64;
             let cnt = list + (entries * 4) as u64;
             let off = cnt + (EXPERTS * 4) as u64;
@@ -98,7 +121,10 @@ impl Experts {
             let logits = logits + (start * EXPERTS * 4) as u64;
             let latent = latent + (start * LATENT * 4) as u64;
             let result = out + (start * LATENT * 4) as u64;
-            g.dispatch("nano_moe_topk", &[logits, bias, ids, weights], [nt as u32, 1, 1]);
+            let tile = if start == 0 { routing } else { Routing::Deferred };
+            if tile == Routing::Deferred {
+                self.route(g, logits, bias, nt);
+            }
             let x = g.quant(latent, LATENT, nt);
 
             // Skip the histogram for decode and short verification batches. Larger batches
@@ -120,11 +146,18 @@ impl Experts {
                     n_gu_blk: (HIDDEN / 32) as u32,
                     n_dn_blk: (LATENT / 8) as u32,
                 };
-                g.dispatch("moe_route", &route, [1, 1, 1]);
+                g.dispatch("nano_route_counts", &route, [1, 1, 1]);
+                g.dispatch("nano_route_list", &route, [(EXPERTS / 16) as u32, 1, 1]);
                 (ind, bound)
             };
-            if slots != 0 {
-                g.stream(slots, &self.ids, nt);
+            match tile {
+                Routing::Loading => g.sync_loading(),
+                Routing::Deferred if slots != 0 => {
+                    if g.route_slots(slots, &self.ids, nt) {
+                        g.cache.as_mut().unwrap().finish_load();
+                    }
+                }
+                Routing::Deferred | Routing::Ready => {}
             }
             let grids = g.grids;
             let projection = |w: GpuMat, x, y| Projection {
@@ -244,7 +277,7 @@ mod tests {
         let (l, b, x) = (upload(&logits), upload(&bias), upload(&latent));
         let out = vk.alloc(N * LATENT * 4, "test output", true);
         for n in [1, N] {
-            experts.forward(&mut g, up, down, l.addr, b.addr, x.addr, out.addr, n, 0);
+            experts.forward(&mut g, up, down, l.addr, b.addr, x.addr, out.addr, n, 0, Routing::Deferred);
             g.sync();
             let got = out.as_f32_slice(n * LATENT);
             for t in 0..n {

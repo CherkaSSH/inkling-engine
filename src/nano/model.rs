@@ -1,7 +1,7 @@
 use super::{attention, gdp, storage::Source};
 use crate::die;
-use crate::gguf::{GgufFile, GgufTensor, T_F32, row_bytes};
-use crate::model::{Allocator, Chunk, GpuMat, RequantQ4k, dense_alloc, dequant_row, upload_mat};
+use crate::gguf::{GgufFile, GgufTensor, T_F32, T_Q4_K, T_Q6_K, T_Q8_0, row_bytes};
+use crate::model::{Allocator, Chunk, GpuMat, RequantQ4k, dense_alloc, dequant_row, requant_rows_q4k, upload_mat};
 use crate::qwen4::model::model_shards;
 use crate::vk::VkContext;
 use std::sync::Arc;
@@ -12,6 +12,9 @@ pub(super) struct Options {
     pub batch: usize,
     pub tq4: bool,
     pub requant: bool,
+    pub prefetch: bool,
+    pub draft_q4: bool,
+    pub ngram: bool,
     pub cache: Option<usize>,
     pub mem: Option<usize>,
     pub mtp: Option<String>,
@@ -83,6 +86,8 @@ pub(super) struct Model {
     pub read: u64,
     pub norm: u64,
     pub output: GpuMat,
+    pub draft_output: GpuMat,
+    pub prefetch: bool,
     embedding: (usize, usize),
 }
 
@@ -181,6 +186,22 @@ impl<'a> Loader<'a, '_> {
         let (i, t) = self.find(name, [k, m, 1]);
         let rq = if name.starts_with("attn_") { self.rq.as_ref() } else { None };
         upload_mat(&self.files[i], &[t], false, rq, &mut self.al)
+    }
+
+    fn draft_head(&mut self, output: GpuMat) -> GpuMat {
+        if output.ty == T_Q4_K {
+            return output;
+        }
+        let (i, t) = self.find("output.weight", [output.k as i64, output.m as i64, 1]);
+        let f = &self.files[i];
+        if matches!(t.ty, T_Q8_0 | T_Q6_K) {
+            return upload_mat(f, &[t], false, Some(&RequantQ4k::new(f)), &mut self.al);
+        }
+        let (k, m) = (output.k, output.m);
+        let bytes = row_bytes(T_Q4_K, k as i64) * m as usize;
+        let (q, host) = self.al.alloc(bytes);
+        requant_rows_q4k(f, t, m as usize, host);
+        GpuMat { ty: T_Q4_K, k, m, q, blk_row: k / 256, es_q: bytes as u64, ..Default::default() }
     }
 
     // Merge consecutive projections when their quant and shard agree. Otherwise
@@ -290,6 +311,11 @@ impl Model {
         let (fi, t) = l.find("token_embd.weight", [3072, vocab as i64, 1]);
         let embedding = (fi, files[fi].tensors.iter().position(|v| std::ptr::eq(v, t)).unwrap());
         let output = l.mat("output.weight", 3072, vocab as i64);
+        let use_mtp = opt.draft > 0 && (embedded || opt.mtp.is_some());
+        if opt.draft_q4 && opt.draft > 0 && !use_mtp {
+            die!("--draft-q4 requires an embedded MTP layer or --mtp FILE");
+        }
+        let draft_output = if use_mtp && opt.draft_q4 { l.draft_head(output) } else { output };
         let read = l.vec("hc_head_read.weight", 3);
         let norm = l.vec("output_norm.weight", 3072);
         let arr = |s: &str| files[0].get_int_arr(&format!("nemochonk.{s}"));
@@ -322,7 +348,7 @@ impl Model {
             };
             layers.push(Layer { attn, mixer, out, ffn });
         }
-        let draft = (opt.draft > 0 && (embedded || opt.mtp.is_some())).then(|| {
+        let draft = use_mtp.then(|| {
             l.prefix = format!("blk.{count}.");
             Draft {
                 enorm: l.vec("nextn.enorm.weight", 3072),
@@ -337,7 +363,20 @@ impl Model {
             }
         });
         let sources = l.sources;
-        Self { files, weights, sources, projections: vec![], layers, draft, read, norm, output, embedding }
+        Self {
+            files,
+            weights,
+            sources,
+            projections: vec![],
+            layers,
+            draft,
+            read,
+            norm,
+            output,
+            draft_output,
+            prefetch: opt.prefetch,
+            embedding,
+        }
     }
 
     pub fn embed(&self, ids: &[i32], dst: &mut [u8]) {

@@ -97,6 +97,9 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
                 })
             }
             "--requant-attn" => opt.requant = true,
+            "--prefetch" => opt.prefetch = true,
+            "--draft-q4" => opt.draft_q4 = true,
+            "--ngram" => opt.ngram = true,
             "--suffix" => opt.suffix = true,
             "--mtp" => opt.mtp = Some(expand_tilde(next())),
             "--mmproj" => opt.mmproj = Some(expand_tilde(next())),

@@ -182,7 +182,8 @@ pub(super) fn place(m: &mut Model, vk: &Arc<VkContext>, opt: &Options, cap: usiz
 impl Cache {
     /// The caller has fenced all earlier reads of the table and cache. Pin all
     /// hits before choosing victims so the current union cannot evict itself.
-    pub fn load(&mut self, table: u64, ids: &[u32]) {
+    pub fn begin_load(&mut self, table: u64, ids: &[u32]) -> bool {
+        let before = self.misses;
         let layer = (table - self.table.addr) as usize / TABLE_BYTES;
         self.tick += 1;
         let tick = self.tick;
@@ -243,12 +244,24 @@ impl Cache {
             }
             self.table.as_mut_slice()[key * 48..key * 48 + 48].copy_from_slice(crate::util::as_bytes(&bases));
         }
+        if before == self.misses {
+            return false;
+        }
+        for r in self.readers.iter_mut().flatten() {
+            if r.io.use_uring && !r.jobs.is_empty() {
+                r.io.enqueue(&r.jobs, false);
+            }
+        }
+        true
+    }
+
+    /// The table and its slot buffers must not be read by the GPU before this returns.
+    pub fn finish_load(&mut self) {
         for r in self.readers.iter_mut().flatten() {
             if r.jobs.is_empty() {
                 continue;
             }
             if r.io.use_uring {
-                r.io.enqueue(&r.jobs, false);
                 r.io.drain_all();
             } else {
                 r.io.run_batch_fallback(&r.jobs, &mut 0.0, &mut 0.0);

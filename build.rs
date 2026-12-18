@@ -167,6 +167,8 @@ fn collect_variants() -> Vec<Variant> {
     add("router_mm".into(), "router_mm.comp", vec!["-DTYPE_F32".into(), "-DNT=8".into(), "-DLPR=16".into(), "-DR=2".into()]);
     add("topk".into(), "topk.comp", vec![]);
     add("moe_route".into(), "moe_route.comp", vec![]);
+    add("nano_route_counts".into(), "moe_route.comp", vec!["-DCOUNTS_ONLY".into()]);
+    add("nano_route_list".into(), "moe_route.comp", vec!["-DSTABLE_LIST".into()]);
     add("moe_route_guard".into(), "moe_route.comp", vec!["-DWITH_GUARD".into()]);
     add("moe_combine".into(), "moe_combine.comp", vec![]);
     add("stream".into(), "stream.comp", vec![]);

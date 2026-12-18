@@ -13,6 +13,25 @@ layout(push_constant) uniform PC {
 #endif
 } pc;
 
+#ifdef STABLE_LIST
+// One subgroup per expert. Scatter in increasing token order so the final
+// partial SIMD tile always contains the same rows, regardless of atomic order.
+void main() {
+    const uint e = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (e >= pc.n_expert) return;
+    uint left = PU32(pc.CNT).v[e];
+    uint dst = PU32(pc.OFF).v[e];
+    for (uint base = 0u; base < pc.n_entries && left > 0u; base += gl_SubgroupSize) {
+        const uint i = base + gl_SubgroupInvocationID;
+        const bool hit = i < pc.n_entries && PU32(pc.IDS).v[i] == e;
+        const uvec4 hits = subgroupBallot(hit);
+        const uint count = subgroupBallotBitCount(hits);
+        if (hit) PU32(pc.LIST).v[dst + subgroupBallotExclusiveBitCount(hits)] = i;
+        dst += count;
+        left -= count;
+    }
+}
+#else
 // n_expert <= 512: 6 KiB of shared memory
 shared uint s_cnt[512];
 shared uint s_off[512];
@@ -58,9 +77,12 @@ void main() {
                 PU32(pc.TILES).v[tb + k] = (e << 16) | j0;
         }
     }
+#ifndef COUNTS_ONLY
     barrier();
     for (uint i = tid; i < pc.n_entries; i += 256u) {
         const uint e = PU32(pc.IDS).v[i];
         PU32(pc.LIST).v[atomicAdd(s_off[e], 1u)] = i;
     }
+#endif
 }
+#endif

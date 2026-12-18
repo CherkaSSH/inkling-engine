@@ -80,6 +80,21 @@ impl Graph {
     pub fn sync(&mut self) {
         self.vk.end(self.cb);
         self.vk.submit_wait(self.cb);
+        self.retire();
+    }
+
+    /// The submitted mixer, shared FFN and route grouping never read expert slots.
+    /// Drain the outstanding SSD reads before recording the first slot consumer.
+    pub fn sync_loading(&mut self) {
+        let cache = self.cache.as_mut().unwrap();
+        self.vk.end(self.cb);
+        self.vk.submit(self.cb);
+        cache.finish_load();
+        self.vk.wait();
+        self.retire();
+    }
+
+    fn retire(&mut self) {
         self.vk.free_cmd(self.cb);
         self.cb = self.vk.begin(true);
         if !self.tags.is_empty() {
@@ -101,9 +116,11 @@ impl Graph {
         }
     }
 
-    pub fn stream(&mut self, slots: u64, ids: &VkBuffer, n: usize) {
+    /// Fence the router and all prior slot reads before the CPU picks victims.
+    /// On a miss, finish the reads directly or overlap them via `sync_loading`.
+    pub fn route_slots(&mut self, slots: u64, ids: &VkBuffer, n: usize) -> bool {
         self.sync();
-        self.cache.as_mut().unwrap().load(slots, ids.as_u32_slice(n * 10));
+        self.cache.as_mut().unwrap().begin_load(slots, ids.as_u32_slice(n * 10))
     }
 
     pub fn copy(&mut self, src: &VkBuffer, off: usize, dst: &VkBuffer, to: usize, bytes: usize) {

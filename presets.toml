@@ -6,6 +6,11 @@ desc = "Mistral 5 Nano Preview IQ1_S, prompt lookup and automatic expert placeme
 model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
 args = ["--suffix", "--draft", "7"]
 
+[nano-mtp]
+desc = "Mistral 5 Nano IQ1_S + V3sr Q2_K MTP, two proposals (experimental)"
+model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
+args = ["--mtp", "~/models/NemoChonk-Nano-95B-A7B-chonk-GGUF/mtp-NemoChonk-Nano-Q3Kout-Q2Kexp.gguf", "--draft", "2"]
+
 [nano-plain]
 desc = "Mistral 5 Nano Preview IQ1_S, no drafting"
 model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
