@@ -15,6 +15,7 @@ use crate::dspark::Dspark;
 use crate::engine::Engine;
 use crate::generate::{DraftOptions, Drafter, decode_tokens, warmup_engine};
 use crate::model::Model;
+use crate::glimmer;
 use crate::qwen4::{DraftConfig, DraftPlan};
 use crate::qwen4::dflash::Q4DFlash;
 use crate::qwen4::engine::Q4Engine;
@@ -689,6 +690,7 @@ impl Q4Session {
 
 enum Session {
     Inkling(Box<InklingSession>),
+    Glimmer(Box<glimmer::Session>),
     Qwen4(Box<Q4Session>),
     Nano(Box<crate::nano::Session>),
 }
@@ -709,6 +711,7 @@ impl Session {
     fn generate<F: FnMut(i32, &[f32]) -> bool>(&mut self, ids: &[i32], g: &GenParams, on_token: F) -> GenStats {
         match self {
             Session::Inkling(s) => s.generate(ids, g, on_token),
+            Session::Glimmer(s) => s.generate(ids, &[], g.sp, g.max_tokens, on_token),
             Session::Qwen4(s) => s.generate(ids, g, on_token),
             Session::Nano(s) => s.generate(ids, &[], g.sp, g.max_tokens, on_token),
         }
@@ -1013,32 +1016,59 @@ fn render_qwen4_chat(messages: &Value, think: bool, compact_think: bool) -> ReqR
     Ok(out)
 }
 
-// chat request -> (prompt text, opened_think_block)
-fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<(String, bool, Vec<crate::nano::image::Image>)> {
+enum ChatInput {
+    Inkling,
+    Qwen4 { think: bool },
+    Nano(Vec<crate::nano::image::Image>),
+    Glimmer { images: Vec<glimmer::vision::Image>, tools: Value },
+}
+
+fn chat_prompt(ctx: &Ctx, b: &mut Value) -> ReqResult<(String, ChatInput)> {
+    let messages = &b["messages"];
+    let kwargs = &b["chat_template_kwargs"];
+    let requested = field(b, "reasoning_effort").or_else(|| field(&b["reasoning"], "effort"));
+    if ctx.arch == Arch::Glimmer {
+        let effort = match requested.or_else(|| field(kwargs, "reasoning_effort")) {
+            Some(v) => glimmer::chat::effort(v.as_str().ok_or_else(|| type_err("reasoning_effort"))?)
+                .map_err(ReqError::Bad)?,
+            None => ctx.opt.effort,
+        };
+        let mut prompt = glimmer::chat::render_with_options(
+            messages, &b["tools"], effort, &b["response_format"], kwargs,
+        ).map_err(ReqError::Bad)?;
+        let images = glimmer::vision::parse(messages).map_err(ReqError::Bad)?;
+        if !images.is_empty() {
+            if !ctx.vision { return bad("image input requires --mmproj"); }
+            prompt = glimmer::vision::expand(&prompt, &images).map_err(ReqError::Bad)?;
+        }
+        let tools = b.get_mut("tools").map_or(Value::Null, Value::take);
+        return Ok((prompt, ChatInput::Glimmer { images, tools }));
+    }
+
     let mut effort = ctx.opt.effort;
-    let ce = |e: crate::chat::ChatError| ReqError::Bad(e.0);
     if let Some(v) = b.get("reasoning_effort").or_else(|| b.get("reasoning")?.get("effort")) {
         if ctx.arch == Arch::NemoChonk && v.is_string() && !matches!(v.as_str(), Some("low" | "high" | "max")) {
             return bad("Nano reasoning_effort must be low, high or max");
         }
-        effort = parse_effort(v).map_err(ce)?;
+        effort = parse_effort(v).map_err(|e| ReqError::Bad(e.0))?;
     }
-    let messages = &b["messages"];
     if ctx.arch == Arch::NemoChonk {
-        let prompt = crate::nano::chat::render_with_format(
+        let mut prompt = crate::nano::chat::render_with_format(
             messages, field(b, "tools"), crate::nano::effort_name(effort), &b["response_format"],
         ).map_err(ReqError::Bad)?;
         let images = crate::nano::image::parse(messages).map_err(ReqError::Bad)?;
-        if images.is_empty() { return Ok((prompt, false, images)); }
-        if !ctx.vision { return bad("image input requires --mmproj"); }
-        let prompt = crate::nano::image::expand(&prompt, &images).map_err(ReqError::Bad)?;
-        return Ok((prompt, false, images));
+        if !images.is_empty() {
+            if !ctx.vision { return bad("image input requires --mmproj"); }
+            prompt = crate::nano::image::expand(&prompt, &images).map_err(ReqError::Bad)?;
+        }
+        return Ok((prompt, ChatInput::Nano(images)));
     }
-    if ctx.arch == Arch::Qwen4Exp {
-        let think = effort > 0.0;
-        return Ok((render_qwen4_chat(messages, think, ctx.compact_think)?, think, vec![]));
+    if ctx.arch == Arch::Inkling2Loop {
+        let prompt = render_chat(messages, &b["tools"], effort).map_err(|e| ReqError::Bad(e.0))?;
+        return Ok((prompt, ChatInput::Inkling));
     }
-    Ok((render_chat(messages, &b["tools"], effort).map_err(ce)?, false, vec![]))
+    let think = effort > 0.0;
+    Ok((render_qwen4_chat(messages, think, ctx.compact_think)?, ChatInput::Qwen4 { think }))
 }
 
 struct ChatAcc {
@@ -1156,8 +1186,7 @@ struct ChatJob {
     want_lp: bool,
     top_lp: usize,
     n_vocab: usize,
-    think: bool,
-    images: Vec<crate::nano::image::Image>,
+    input: ChatInput,
 }
 
 impl ChatJob {
@@ -1181,22 +1210,28 @@ impl ChatJob {
             acc.handle(d, false, lp, emit);
             acc.alive && !acc.stop_hit
         };
-        let (mut st, tail) = match &mut *s {
-            Session::Nano(nano) => {
+        let (mut st, tail) = match (&mut *s, &self.input) {
+            (Session::Nano(nano), ChatInput::Nano(images)) => {
                 let mut parser = crate::nano::chat::OutputParser::new(&self.tok);
-                let st = nano.generate(&self.ids, &self.images, self.g.sp, self.g.max_tokens, |t, lg| handle(t, lg, parser.push(t)));
+                let st = nano.generate(&self.ids, images, self.g.sp, self.g.max_tokens, |t, lg| handle(t, lg, parser.push(t)));
                 (st, parser.flush())
             }
-            Session::Qwen4(q) => {
-                let mut parser = Q4OutputParser::new(&self.tok, self.think);
+            (Session::Qwen4(q), ChatInput::Qwen4 { think }) => {
+                let mut parser = Q4OutputParser::new(&self.tok, *think);
                 let st = q.generate(&self.ids, &self.g, |t, lg| handle(t, lg, parser.push(t)));
                 (st, parser.flush())
             }
-            Session::Inkling(i) => {
+            (Session::Inkling(model), ChatInput::Inkling) => {
                 let mut parser = OutputParser::new(&self.tok);
-                let st = i.generate(&self.ids, &self.g, |t, lg| handle(t, lg, parser.push(t)));
+                let st = model.generate(&self.ids, &self.g, |t, lg| handle(t, lg, parser.push(t)));
                 (st, parser.flush())
             }
+            (Session::Glimmer(model), ChatInput::Glimmer { images, tools }) => {
+                let mut parser = glimmer::chat::OutputParser::new(&self.tok, tools);
+                let st = model.generate(&self.ids, images, self.g.sp, self.g.max_tokens, |t, lg| handle(t, lg, parser.push(t)));
+                (st, parser.flush())
+            }
+            _ => unreachable!("chat input must match the server model"),
         };
         acc.handle(tail, true, None, emit);
         if !acc.calls.is_empty() {
@@ -1207,10 +1242,19 @@ impl ChatJob {
 }
 
 fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
-    let b = parse_body(body)?;
-    let (prompt, think, images) = chat_prompt(ctx, &b)?;
+    let mut b = parse_body(body)?;
+    let (prompt, input) = chat_prompt(ctx, &mut b)?;
     let ids = ctx.tok.encode(&prompt, true);
-    if !images.is_empty() && ids.iter().filter(|&&id| matches!(id, 10 | 12)).count() != images.iter().map(|i| i.tokens()).sum::<usize>() {
+    let valid_images = match &input {
+        ChatInput::Nano(images) if !images.is_empty() => {
+            ids.iter().filter(|&&id| matches!(id, 10 | 12)).count() == images.iter().map(|i| i.tokens()).sum::<usize>()
+        }
+        ChatInput::Glimmer { images, .. } => {
+            ids.iter().filter(|&&id| id == 200092).count() == images.iter().map(|i| i.tokens()).sum::<usize>()
+        }
+        _ => true,
+    };
+    if !valid_images {
         return bad("image token count does not match the supplied images");
     }
     if ids.len() >= ctx.n_ctx {
@@ -1244,8 +1288,7 @@ fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
         want_lp,
         top_lp: top_lp as usize,
         n_vocab: ctx.n_vocab,
-        think,
-        images,
+        input,
     };
 
     if !stream {
@@ -1482,8 +1525,7 @@ fn route(ctx: &Ctx, method: &Method, path: &str, body: &str) -> ReqResult<Reply>
         }
         // llama.cpp's helper endpoint: the rendered prompt of a chat request
         (Method::Post, "/apply-template") => {
-            let b = parse_body(body)?;
-            let (prompt, _, _) = chat_prompt(ctx, &b)?;
+            let (prompt, _) = chat_prompt(ctx, &mut parse_body(body)?)?;
             Ok(Reply::Json(200, dump(&json!({"prompt": prompt}))))
         }
         (Method::Post, "/v1/chat/completions") => handle_chat(ctx, body),
@@ -1561,8 +1603,11 @@ fn serve_loop(
             }
         })
     });
-
-    let vision = matches!(&*lock_session(&session), Session::Nano(s) if s.has_vision());
+    let vision = match &*lock_session(&session) {
+        Session::Nano(s) => s.has_vision(),
+        Session::Glimmer(s) => s.has_vision(),
+        Session::Qwen4(_) | Session::Inkling(_) => false,
+    };
     let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch, compact_think, vision });
     for req in server.incoming_requests() {
         let ctx = ctx.clone();
@@ -1616,6 +1661,12 @@ pub fn run_server(
     }
     let idle_s = if opt.idle_unload_s >= 0 { opt.idle_unload_s } else if has_streamed { 300 } else { 0 };
     serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Inkling2Loop, false, idle_s)
+}
+
+pub(crate) fn run_server_glimmer(s: glimmer::Session, tok: Tokenizer, opt: ServerOptions) -> i32 {
+    let (ctx, vocab) = (s.context(), tok.size());
+    let session = Arc::new(Mutex::new(Session::Glimmer(Box::new(s))));
+    serve_loop(session, Arc::new(tok), opt, ctx, vocab, Arch::Glimmer, false, 0)
 }
 
 pub(crate) fn run_server_nano(s: crate::nano::Session, tok: Tokenizer, opt: ServerOptions) -> i32 {

@@ -3,7 +3,7 @@
 const N: usize = 4;
 const MAX_ENTRIES: usize = 1 << 18;
 
-pub(super) struct Ngrams {
+pub(crate) struct Ngrams {
     rows: Vec<([i32; N], i32)>,
     tail: [i32; N],
 }

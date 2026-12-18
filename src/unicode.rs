@@ -8,6 +8,13 @@ const GPT4O_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[
 static GPT4O_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(GPT4O_PATTERN).expect("invalid GPT-4o pre-tokenizer regex"));
 
+// Muse Glimmer tokenizer.json. Case transitions use Unicode categories, including
+// scripts where the Latin-only tests in GPT4O_PATTERN would join different words.
+const GLIMMER_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+static GLIMMER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(GLIMMER_PATTERN).expect("invalid Glimmer pre-tokenizer regex"));
+
 /// llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35 (Qwen3.5 / Qwen3.8 tokenizer.json)
 const QWEN35_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -25,6 +32,7 @@ static TEKKEN_NUM3_RE: LazyLock<Regex> =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreTokenizer {
     Gpt4o,
+    Glimmer,
     Qwen35,
     TekkenNum3,
 }
@@ -106,6 +114,7 @@ pub(crate) fn byte_encode(piece: &str, enc: &mut String) {
 pub(crate) fn for_each_piece<'a>(text: &'a str, pre: PreTokenizer, mut emit: impl FnMut(&'a str)) {
     let re: &Regex = match pre {
         PreTokenizer::Gpt4o => &GPT4O_RE,
+        PreTokenizer::Glimmer => &GLIMMER_RE,
         PreTokenizer::Qwen35 => &QWEN35_RE,
         PreTokenizer::TekkenNum3 => &TEKKEN_NUM3_RE,
     };
@@ -143,6 +152,13 @@ pub(crate) fn for_each_piece<'a>(text: &'a str, pre: PreTokenizer, mut emit: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_splits_unicode_case_and_keeps_contractions() {
+        let mut pieces = Vec::new();
+        for_each_piece("I'm ÉlÈve1234567.٠١٢٣Ⅳ!", PreTokenizer::Glimmer, |p| pieces.push(p));
+        assert_eq!(pieces, ["I'm", " Él", "Ève", "123", "456", "7", ".", "٠١٢", "٣Ⅳ", "!"]);
+    }
 
     #[test]
     fn tekken_groups_numbers_from_the_right_and_splits_contractions() {

@@ -20,7 +20,7 @@ struct Op {
     extra: [u64; 5],
 }
 
-pub(super) struct Graph {
+pub(crate) struct Graph {
     pub vk: Arc<VkContext>,
     cb: vk::CommandBuffer,
     pipes: HashMap<(u32, u32), HashMap<String, VkPipeline>>,
@@ -28,7 +28,7 @@ pub(super) struct Graph {
     pub grids: u64,
     _lut: VkBuffer,
     packed: VkBuffer,
-    pub cache: Option<Cache>,
+    pub(super) cache: Option<Cache>,
     pub profile: bool,
     timings: HashMap<String, f64>,
     tags: Vec<String>,
@@ -36,6 +36,10 @@ pub(super) struct Graph {
 
 impl Graph {
     pub fn new(vk: &Arc<VkContext>, max_t: usize) -> Self {
+        Self::with_width(vk, max_t, 12288)
+    }
+
+    pub(crate) fn with_width(vk: &Arc<VkContext>, max_t: usize, width: usize) -> Self {
         let lut = pack_iq_grids();
         let mut buf = vk.alloc(lut.len(), "Nano IQ tables", false);
         buf.as_mut_slice()[..lut.len()].copy_from_slice(&lut);
@@ -46,7 +50,7 @@ impl Graph {
             names: HashMap::new(),
             grids: buf.addr,
             _lut: buf,
-            packed: vk.alloc(max_t * 12288 * 2, "Nano activation staging", false),
+            packed: vk.alloc(max_t * width * 2, "activation staging", false),
             cache: None,
             profile: false,
             timings: HashMap::new(),
@@ -58,7 +62,7 @@ impl Graph {
         self.launch(name, 0, 16, p, grid);
     }
 
-    pub(super) fn launch<P: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &P, grid: [u32; 3]) {
+    pub(crate) fn launch<P: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &P, grid: [u32; 3]) {
         assert!(size_of::<P>() <= 192);
         let pipes = self.pipes.entry((wg, sg)).or_default();
         if !pipes.contains_key(name) {
@@ -168,6 +172,25 @@ impl Graph {
         } else {
             self.quant(x, k as usize, n)
         };
+        self.project_packed(groups, q, n, xmx);
+    }
+
+    /// The activation producer can write the DP4A blob directly instead of
+    /// materializing a float matrix and immediately quantizing it again.
+    pub(crate) fn swiglu_down(&mut self, w: GpuMat, gu: u64, tmp: u64, y: u64, n: usize) {
+        let grid = [w.k.div_ceil(256), n as u32, 1];
+        if n > 64 && self.vk.has_coopmat {
+            self.op("q4x_swiglu", [gu, 0, tmp, 0], [w.k; 4], grid);
+            self.project(w, tmp, y, n);
+        } else {
+            let q = self.packed.addr;
+            self.op("q4x_swiglu", [gu, 0, 0, q], [w.k; 4], grid);
+            self.project_packed(&[(&[w], y)], q, n, false);
+        }
+    }
+
+    pub(crate) fn project_packed(&mut self, groups: &[(&[GpuMat], u64)], q: u64, n: usize, xmx: bool) {
+        let k = groups[0].0[0].k;
         for &(parts, y) in groups {
             let stride = parts.iter().map(|w| w.m).sum();
             let mut off = 0;

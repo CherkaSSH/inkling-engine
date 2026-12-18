@@ -1,0 +1,41 @@
+#version 460
+// Normalize the embedding or a sublayer output, add the residual, then
+// produce the next projection's input and any DFlash feature in one pass.
+#include "common.glsl"
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC {
+    uint64_t X, R, POST, PRE, Y, TAP;
+} pc;
+shared float sums[16];
+float inv_rms(float ss, float eps) {
+    float a = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = a;
+    barrier();
+    float total = subgroupAdd(sums[gl_SubgroupInvocationID]);
+    barrier();
+    return inversesqrt(total / 6656.0 + eps);
+}
+void main() {
+    uint t = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, off = t*6656u;
+    float v[26], ss = 0;
+    [[unroll]] for (uint j=0; j<26; ++j) {
+        v[j] = PF32(pc.X).v[off+d+j*256u];
+        ss += v[j]*v[j];
+    }
+    float scale = inv_rms(ss, pc.POST == 0ul ? 1e-5 : 1e-8);
+    ss = 0;
+    [[unroll]] for (uint j=0; j<26; ++j) {
+        uint i = d+j*256u;
+        float x = v[j]*scale;
+        if (pc.POST != 0ul) x = x*PF32(pc.POST).v[i]+PF32(pc.R).v[off+i];
+        PF32(pc.R).v[off+i] = x;
+        if (pc.TAP != 0ul) PF32(pc.TAP).v[t*33280u+i] = x;
+        v[j] = x;
+        ss += x*x;
+    }
+    scale = inv_rms(ss, 1e-5);
+    [[unroll]] for (uint j=0; j<26; ++j) {
+        uint i = d+j*256u;
+        PF32(pc.Y).v[off+i] = v[j]*scale*PF32(pc.PRE).v[i];
+    }
+}

@@ -2,7 +2,7 @@
 name = "inkling"
 version = "0.1.0"
 edition = "2024"
-description = "Vulkan compute inference engine for Inkling, Qwen and Mistral 5 Nano"
+description = "Vulkan compute inference for Muse Glimmer 1.5, Inkling, Qwen and Mistral 5 Nano"
 
 [dependencies]
 ash = "0.38"

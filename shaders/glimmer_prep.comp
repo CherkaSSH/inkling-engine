@@ -1,0 +1,51 @@
+#version 460
+// One 16-lane subgroup per head. The GGUF has folded Q scaling into Q norm.
+#include "common.glsl"
+layout(local_size_x=16) in;
+layout(push_constant) uniform PC {
+    uint64_t X, K, V, QN, KN;
+    uint pos, cells, window;
+} pc;
+void store_kv(uint64_t dst, uint row, uint lane, vec4 a, vec4 b) {
+#ifdef KV_Q4
+    // Four adjacent lanes share one asymmetric INT4 scale and offset (32 values).
+    vec4 lo = min(a,b), hi = max(a,b);
+    float mn = subgroupClusteredMin(min(min(lo.x,lo.y),min(lo.z,lo.w)),4);
+    float mx = subgroupClusteredMax(max(max(hi.x,hi.y),max(hi.z,hi.w)),4);
+    float scale = (mx-mn)/15.0;
+    float inv = scale > 0.0 ? 1.0/scale : 0.0;
+    uvec4 u = uvec4(round(clamp((a-mn)*inv,0.0,15.0)));
+    uvec4 v = uvec4(round(clamp((b-mn)*inv,0.0,15.0)));
+    PU32(dst).v[row*20u+lane] = u.x|(u.y<<4)|(u.z<<8)|(u.w<<12)|(v.x<<16)|(v.y<<20)|(v.z<<24)|(v.w<<28);
+    if ((lane&3u)==0) PU32(dst).v[row*20u+16u+lane/4u] = packHalf2x16(vec2(scale,mn));
+#else
+    PU32x4(dst).v[row*16u+lane] = uvec4(packHalf2x16(a.xy),packHalf2x16(a.zw),packHalf2x16(b.xy),packHalf2x16(b.zw));
+#endif
+}
+vec2 rope(vec2 v, uint pos, uint pair) {
+    float theta = float(pos)*pow(500000.0,-float(pair)/64.0);
+    return cos(theta)*v + sin(theta)*vec2(-v.y,v.x);
+}
+void main() {
+    uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    uint pos = pc.pos+t, i = (t*8704u+h*128u)/4u+lane*2u;
+    vec4 a = PF32x4(pc.X).v[i], b = PF32x4(pc.X).v[i+1];
+    float inv = inversesqrt(subgroupAdd(dot(a,a)+dot(b,b))/128.0+1e-5);
+    uint64_t norm = h < 32u ? pc.QN : pc.KN;
+    a *= inv*PF32x4(norm).v[lane*2u];
+    b *= inv*PF32x4(norm).v[lane*2u+1u];
+    if (pc.window != 0u) {
+        a.xy = rope(a.xy,pos,lane*4u);
+        a.zw = rope(a.zw,pos,lane*4u+1u);
+        b.xy = rope(b.xy,pos,lane*4u+2u);
+        b.zw = rope(b.zw,pos,lane*4u+3u);
+    }
+    if (h < 32u) {
+        PF32x4(pc.X).v[i] = a;
+        PF32x4(pc.X).v[i+1] = b;
+    } else {
+        uint row = (pos%pc.cells)*2u + h-32u;
+        store_kv(pc.K,row,lane,a,b);
+        store_kv(pc.V,row,lane,PF32x4(pc.X).v[i+64u],PF32x4(pc.X).v[i+65u]);
+    }
+}

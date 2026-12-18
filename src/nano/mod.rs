@@ -6,10 +6,10 @@ mod cli;
 mod engine;
 mod experts;
 mod gdp;
-mod graph;
+pub(crate) mod graph;
 pub(crate) mod image;
 mod model;
-mod ngram;
+pub(crate) mod ngram;
 mod storage;
 mod vision;
 

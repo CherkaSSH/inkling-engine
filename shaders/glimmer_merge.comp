@@ -1,0 +1,22 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x=128) in;
+layout(push_constant) uniform PC {
+    uint64_t X, K, V, PART, Y;
+    uint pos, cells, window, n, splits;
+} pc;
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+    uint start = (t*32u+h)*pc.splits*132u;
+    float mx = -1e30;
+    for (uint j=0; j<pc.splits; ++j) mx=max(mx,PF32(pc.PART).v[start+j*132u]);
+    float val=0, sum=0;
+    for (uint j=0; j<pc.splits; ++j) {
+        uint i = start+j*132u;
+        float w=exp(PF32(pc.PART).v[i]-mx);
+        sum += w*PF32(pc.PART).v[i+1];
+        val += w*PF32(pc.PART).v[i+4u+d];
+    }
+    float gate = PF32(pc.X).v[t*8704u+4608u+h*128u+d];
+    PF32(pc.Y).v[t*4096u+h*128u+d] = val/sum*sigmoidf(gate);
+}

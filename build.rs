@@ -195,6 +195,31 @@ fn collect_variants() -> Vec<Variant> {
         add(format!("attn_tq4_g{tg}"), "attn_group.comp", vec!["-DKV_TQ=4".into(), format!("-DTG={tg}u")]);
     }
 
+    add("glimmer_norm".into(), "glimmer_norm.comp", vec![]);
+    add("glimmer_logits".into(), "glimmer_logits.comp", vec![]);
+    add("glimmer_merge".into(), "glimmer_merge.comp", vec![]);
+    for (kv, def) in [("f16", vec![]), ("q4", vec!["-DKV_Q4".to_owned()])] {
+        add(format!("glimmer_prep_{kv}"), "glimmer_prep.comp", def.clone());
+        add(format!("glimmer_attn_{kv}"), "glimmer_attn.comp", def.clone());
+        let mut xmx = def;
+        xmx.push("-DXMX".into());
+        add(format!("glimmer_attn_{kv}_xmx"), "glimmer_attn.comp", xmx);
+    }
+    for (name, src) in [
+        ("glimmer_draft_rope", "glimmer_draft_rope.comp"),
+        ("glimmer_draft_attn", "glimmer_draft_attn.comp"),
+        ("glimmer_draft_conv", "glimmer_draft_conv.comp"),
+        ("glimmer_draft_select", "glimmer_draft_select.comp"),
+        ("glimmer_vision_ops", "glimmer_vision_ops.comp"),
+        ("glimmer_vision_norm", "glimmer_vision_norm.comp"),
+        ("glimmer_vision_attn", "glimmer_vision_attn.comp"),
+        ("glimmer_vision_mm", "glimmer_vision_mm.comp"),
+    ] {
+        add(name.into(), src, vec![]);
+        if matches!(name, "glimmer_vision_mm" | "glimmer_vision_attn") {
+            add(format!("{name}_xmx"), src, vec!["-DXMX".into()]);
+        }
+    }
     // DSpark speculative drafter shaders
     add("dspark_mix".into(), "dspark_mix.comp", vec![]);
     add("dspark_kv_store".into(), "dspark_kv_store.comp", vec![]);

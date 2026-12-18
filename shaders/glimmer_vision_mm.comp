@@ -1,0 +1,127 @@
+#version 460
+// Native GGUF Q4_1. Each block contains an fp16 scale and minimum, then
+// 16 bytes whose low and high nibbles store the first and second 16 values.
+#ifdef XMX
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#include "common.glsl"
+layout(push_constant) uniform PC {
+    uint64_t W, S, H, G, X, Y;
+    uint k, m, blocks, n, xstride, ystride, offset, first;
+} pc;
+
+vec4 nibbles(uint word, vec2 dm) {
+    return vec4((uvec4(word) >> uvec4(0, 8, 16, 24)) & 15u) * dm.x + dm.y;
+}
+
+#ifdef XMX
+// 128 tokens x 64 rows. Each subgroup owns a 16x16 output tile. The
+// activation tile doubles as a staging area for two 64x64 stores.
+layout(local_size_x = 256) in;
+shared uint weights[64 * 36], acts[128 * 36];
+#define Acc coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+
+void main() {
+    const uint id = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    const uint t0 = gl_WorkGroupID.x * 128u, r0 = gl_WorkGroupID.y * 64u;
+    const uint t = sg % 8u * 16u, r = sg / 8u * 16u;
+    const uint count = min(pc.n - t0, 128u);
+    Acc acc[2][2];
+    [[unroll]] for (uint i = 0; i < 2; ++i)
+        [[unroll]] for (uint j = 0; j < 2; ++j) acc[i][j] = Acc(0.0);
+    for (uint k = 0; k < pc.k; k += 64u) {
+        // Two lanes per 32-weight block, each decodes both nibble planes.
+        const uint block = (r0 + id / 4u) * pc.blocks + k / 32u + (id / 2u) % 2u;
+        const vec2 dm = unpackHalf2x16(PU32(pc.W).v[block * 5u]);
+        const uint base = id / 4u * 36u + (id / 2u) % 2u * 16u + id % 2u * 4u;
+        [[unroll]] for (uint j = 0; j < 2; ++j) {
+            const uint word = PU32(pc.W).v[block * 5u + 1u + 2u * (id % 2u) + j];
+            const vec4 lo = nibbles(word, dm), hi = nibbles(word >> 4, dm);
+            weights[base + 2u * j] = packHalf2x16(lo.xy);
+            weights[base + 2u * j + 1u] = packHalf2x16(lo.zw);
+            weights[base + 2u * j + 8u] = packHalf2x16(hi.xy);
+            weights[base + 2u * j + 9u] = packHalf2x16(hi.zw);
+        }
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint row = i * 32u + id / 8u, col = id % 8u;
+            const uint src = (t0 + min(row, count - 1u)) * (pc.k / 8u) + k / 8u + col;
+            const uvec4 x = PU32x4(pc.X).v[src];
+            [[unroll]] for (uint j = 0; j < 4; ++j) acts[row * 36u + col * 4u + j] = x[j];
+        }
+        barrier();
+        if (t < count) {
+            [[dont_unroll]] for (uint d = 0; d < 32; d += 8u) {
+                A a[2];
+                [[unroll]] for (uint i = 0; i < 2; ++i)
+                    coopMatLoad(a[i], acts, (t + 8u * i) * 36u + d, 36u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0; j < 2; ++j) {
+                    B b;
+                    coopMatLoad(b, weights, (r + 8u * j) * 36u + d, 36u, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint i = 0; i < 2; ++i) acc[i][j] = coopMatMulAdd(a[i], b, acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint start = 0; start < count; start += 64u) {
+        if (t >= start && t < start + 64u && t < count) {
+            [[unroll]] for (uint i = 0; i < 2; ++i)
+                [[unroll]] for (uint j = 0; j < 2; ++j)
+                    coopMatStore(acc[i][j], acts, (t - start + i * 8u) * 64u + r + j * 8u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for (uint i = id; i < min(count - start, 64u) * 64u; i += 256u)
+            PF32(pc.Y).v[(t0 + start + i / 64u) * pc.ystride + pc.offset + r0 + i % 64u] = uintBitsToFloat(acts[i]);
+        barrier();
+    }
+}
+#else
+// Preserve f32 activations on non-cooperative devices. Q8_0 has split
+// quant and scale planes in the engine's upload_mat layout.
+layout(local_size_x = 128) in;
+shared vec4 sx[32 * 9], sw[32 * 9];
+vec4 load_weight(uint block, uint col) {
+    if (pc.S != 0ul) {
+        const uint word = PU32(pc.W).v[block * 8u + col];
+        const ivec4 q = ivec4(uvec4(word) << uvec4(24, 16, 8, 0)) >> 24;
+        return vec4(q) * float(PF16(pc.S).v[block]);
+    }
+    const vec2 dm = unpackHalf2x16(PU32(pc.W).v[block * 5u]);
+    const uint word = PU32(pc.W).v[block * 5u + 1u + col % 4u];
+    return nibbles(word >> (col / 4u * 4u), dm);
+}
+void main() {
+    const uint id = gl_LocalInvocationID.x;
+    const uint t0 = gl_WorkGroupID.x * 32u, r0 = gl_WorkGroupID.y * 32u;
+    const uint t = id / 16u, r = id % 16u;
+    vec2 acc[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j) acc[j] = vec2(0.0);
+    for (uint k = 0; k < pc.blocks; ++k) {
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const uint row = id / 8u + i * 16u, col = id % 8u;
+            const uint src = min(t0 + row, pc.n - 1u) * (pc.k / 4u) + k * 8u + col;
+            sx[row * 9u + col] = PF32x4(pc.X).v[src];
+            sw[row * 9u + col] = load_weight((r0 + row) * pc.blocks + k, col);
+        }
+        barrier();
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const vec4 a = sw[r * 9u + i], b = sw[(r + 16u) * 9u + i];
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                const vec4 x = sx[(t + j * 8u) * 9u + i];
+                acc[j] += vec2(dot(a, x), dot(b, x));
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint tok = t0 + t + j * 8u;
+        if (tok >= pc.n) break;
+        const uint dst = tok * pc.ystride + pc.offset + r0 + r;
+        PF32(pc.Y).v[dst] = acc[j].x;
+        PF32(pc.Y).v[dst + 16u] = acc[j].y;
+    }
+}
+#endif

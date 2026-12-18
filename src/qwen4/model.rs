@@ -18,6 +18,7 @@ use crate::vk::VkContext;
 /// Model families the binary can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
+    Glimmer,
     Inkling2Loop,
     Qwen4Exp,
     NemoChonk,
@@ -26,6 +27,7 @@ pub enum Arch {
 impl Arch {
     pub fn of(file: &GgufFile) -> Self {
         match file.get_str("general.architecture") {
+            "muse-glimmer" => Self::Glimmer,
             "inkling2_loop" | "inkling2" => Self::Inkling2Loop,
             "qwen4exp" => Self::Qwen4Exp,
             "nemochonk" => Self::NemoChonk,

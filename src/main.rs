@@ -1,4 +1,5 @@
-// inkling: Inkling 2 Mini inference on the Intel Arc iGPU (Vulkan).
+// inkling: inference on the Intel Arc iGPU (Vulkan).
+mod download;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -32,7 +33,10 @@ fn usage() {
         "usage: inkling [options]\n\
   -P, --preset N       apply named preset from presets.toml (--presets to list)\n\
   --preset-file FILE   load presets from FILE instead of presets.toml\n\
-  -m PATH              model GGUF (Inkling, Qwen or Mistral 5 Nano; default {K_DEFAULT_MODEL})\n\
+  --download NAME      fetch missing preset files and exit (automatic with -P)\n\
+  -m PATH              GGUF (Glimmer, Inkling, Qwen or Mistral 5 Nano; default {K_DEFAULT_MODEL})\n\
+  -P glimmer           Muse Glimmer 1.5 30B, --effort low|medium|high|xhigh, --draft 0..15\n\
+                       --dflash FILE for its GGUF drafter; --kv mixed for 4-bit global KV\n\
   -p TEXT              prompt (chat-formatted unless --raw)\n\
   -f FILE              read prompt from file\n\
   -i              interactive chat\n\
@@ -41,7 +45,7 @@ fn usage() {
   --temp T        temperature (default 1.0, 0 = greedy)\n\
   --top-k K / --top-p P / --min-p P / --seed S\n\
   --effort E      thinking effort 0..0.99 (default 0.9); Nano: low, high (default) or max\n\
-  --mmproj FILE   Nano Pixtral vision projector; --image FILE adds a PNG or JPEG\n\
+  --mmproj FILE   Glimmer or Nano vision projector; --image FILE adds a PNG or JPEG\n\
   --mtp FILE      Nano or Qwen MTP sidecar; --draft 0 skips the draft head\n\
   --draft-q4      Nano: use Q4_K for the MTP vocabulary head only\n\
   --prefetch      Nano: overlap streamed expert reads with the mixer and shared FFN\n\
@@ -271,10 +275,25 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let raw_argv: Vec<String> = std::env::args().collect();
+    let mut raw_argv: Vec<String> = std::env::args().collect();
+    if raw_argv.len() == 1 || matches!(raw_argv[1].as_str(), "-h" | "--help") {
+        usage();
+        return 0;
+    }
+    let download_only = raw_argv[1] == "--download";
+    if download_only {
+        raw_argv[1] = "-P".into();
+    }
+    let preset = raw_argv.iter().any(|a| matches!(a.as_str(), "-P" | "--preset"));
     let Some(argv) = inkling::presets::expand_argv(&raw_argv) else {
         return 0;
     };
+    if preset {
+        download::ensure(&argv).unwrap_or_else(|e| die!("{e}"));
+        if download_only {
+            return 0;
+        }
+    }
     if let Some(i) = argv.iter().rposition(|a| a == "-m")
         && let Some(p) = argv.get(i + 1)
     {
@@ -282,6 +301,7 @@ fn real_main() -> i32 {
         if std::path::Path::new(&path).exists() {
             let file = GgufFile::open(&path);
             match Arch::of(&file) {
+                Arch::Glimmer => return inkling::glimmer::run(&argv, file),
                 Arch::NemoChonk => return inkling::nano::run(&argv, file),
                 Arch::Qwen4Exp => {
                     drop(file);

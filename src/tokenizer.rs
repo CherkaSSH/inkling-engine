@@ -16,7 +16,7 @@ struct Symbol {
 struct BpeScratch {
     symbols: Vec<Symbol>,
     // Rank, left, right, end. The left index breaks equal ranks left-to-right.
-    pairs: BinaryHeap<Reverse<(i32, usize, usize, usize)>>,
+    pairs: BinaryHeap<Reverse<(i64, usize, usize, usize)>>,
     key: String,
 }
 
@@ -26,17 +26,23 @@ impl BpeScratch {
         let end = self.symbols[right].next;
         let start = self.symbols[left].start;
         let stop = self.symbols[end].start;
-        let rank = if tok.pre == PreTokenizer::TekkenNum3 {
+        let mid = self.symbols[right].start;
+        let rank = if tok.pre == PreTokenizer::Glimmer {
+            // Glimmer lists every valid split, ordered by joined ID then left ID.
+            // Use this order directly instead of duplicating 439,802 merge strings.
+            tok.ordinary_id(&word[start..stop]).map(|id| {
+                (i64::from(id) << 32) | i64::from(tok.find(&word[start..mid]))
+            })
+        } else if tok.pre == PreTokenizer::TekkenNum3 {
             // Tekken ranks the joined bytes, not the particular split.
             // IDs are the tiktoken ranks plus a constant special-token offset.
-            tok.ordinary_id(&word[start..stop])
+            tok.ordinary_id(&word[start..stop]).map(i64::from)
         } else {
-            let mid = self.symbols[right].start;
             self.key.clear();
             self.key.push_str(&word[start..mid]);
             self.key.push(' ');
             self.key.push_str(&word[mid..stop]);
-            tok.merge_rank.get(self.key.as_str()).copied()
+            tok.merge_rank.get(self.key.as_str()).copied().map(i64::from)
         };
         if let Some(rank) = rank {
             self.pairs.push(Reverse((rank, left, right, end)));
@@ -99,13 +105,15 @@ impl Tokenizer {
             tok2id.insert(t.clone(), i as i32);
         }
         let (pre, ignore_merges) = match f.get_str("tokenizer.ggml.pre") {
+            // The official Glimmer GGUF shares its pre-tokenizer label with Inkling.
+            "inkling2" if f.get_str("general.architecture") == "muse-glimmer" => (PreTokenizer::Glimmer, true),
             "qwen35" => (PreTokenizer::Qwen35, false),
             "qwen4" => (PreTokenizer::Qwen35, true),
             "tekken-num3" => (PreTokenizer::TekkenNum3, true),
             _ => (PreTokenizer::Gpt4o, true),
         };
         let mut merge_rank = HashMap::new();
-        if pre != PreTokenizer::TekkenNum3 {
+        if !matches!(pre, PreTokenizer::TekkenNum3 | PreTokenizer::Glimmer) {
             let merges = f.get_str_arr("tokenizer.ggml.merges");
             merge_rank.reserve(merges.len());
             for (i, m) in merges.iter().enumerate() {
@@ -154,7 +162,7 @@ impl Tokenizer {
 
     fn ordinary_id(&self, piece: &str) -> Option<i32> {
         self.tok2id.get(piece).copied().filter(|&id| {
-            self.pre != PreTokenizer::TekkenNum3 || !self.is_special(id)
+            !matches!(self.pre, PreTokenizer::TekkenNum3 | PreTokenizer::Glimmer) || !self.is_special(id)
         })
     }
 
@@ -214,10 +222,10 @@ impl Tokenizer {
         let mut start = 0usize;
         while pos < bytes.len() {
             let mut hit = -1i32;
-            if self.pre == PreTokenizer::TekkenNum3 {
-                // All v15 controls use [NAME] or <NAME>. Avoid a scan of 1,000
-                // special tokens at every bracket in source code or JSON.
-                if matches!(bytes[pos], b'[' | b'<') {
+            if matches!(self.pre, PreTokenizer::TekkenNum3 | PreTokenizer::Glimmer) {
+                // All controls in these vocabs end at the first closing bracket.
+                // Avoid scanning thousands of specials for each image patch.
+                if bytes[pos] == b'<' || (self.pre == PreTokenizer::TekkenNum3 && bytes[pos] == b'[') {
                     let close = if bytes[pos] == b'[' { b']' } else { b'>' };
                     if let Some(n) = bytes[pos..].iter().take(max_special).position(|&b| b == close) {
                         let id = self.find(&text[pos..=pos + n]);
@@ -266,18 +274,36 @@ impl Tokenizer {
 
     #[cfg(test)]
     pub(crate) fn tekken_vocab() -> Self {
+        let mut tok = Self::with_markers(PreTokenizer::TekkenNum3, &[
+            "[MODEL_SETTINGS]", "[TOOL_CALLS]", "[/THINK]", "[THINK]", "[INST]", "[ARGS]", "</s>", "<s>",
+        ]);
+        tok.eos = tok.find("</s>");
+        tok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glimmer_vocab() -> Self {
+        let mut tok = Self::with_markers(PreTokenizer::Glimmer, &[
+            "<|begin_of_text|>", "<|end_of_text|>", "<|message|>", "<|start|>", "<|patch|>", "<|eom|>", "<|eot|>",
+        ]);
+        tok.eos = tok.find("<|end_of_text|>");
+        tok
+    }
+
+    #[cfg(test)]
+    fn with_markers(pre: PreTokenizer, markers: &[&str]) -> Self {
         let mut tok = Self::byte_vocab();
-        tok.pre = PreTokenizer::TekkenNum3;
+        tok.pre = pre;
         tok.ignore_merges = true;
         tok.types.resize(tok.tokens.len(), 1);
-        for marker in ["[MODEL_SETTINGS]", "[TOOL_CALLS]", "[/THINK]", "[THINK]", "[INST]", "[ARGS]", "</s>", "<s>"] {
+        for &marker in markers {
             let id = tok.tokens.len() as i32;
             tok.tokens.push(marker.into());
             tok.tok2id.insert(marker.into(), id);
             tok.specials.push(id);
             tok.types.push(3);
         }
-        tok.eos = tok.find("</s>");
+        tok.specials.sort_by_key(|&id| Reverse(tok.tokens[id as usize].len()));
         tok
     }
 

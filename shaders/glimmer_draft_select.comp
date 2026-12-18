@@ -1,0 +1,45 @@
+#version 460
+// Greedy DFlash2 selector. Each subgroup scores one top-16 candidate against
+// the previous winner. Only the chosen token IDs cross back to the CPU.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t pred, succ, gate, logits, ids, dst;
+    uint anchor, count;
+} pc;
+shared uint previous;
+shared float scores[16];
+
+vec4 bf16x4(uint64_t table, uint i) {
+    const uvec2 v = PU32x2(table).v[i];
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+
+void main() {
+    const uint c = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (gl_LocalInvocationID.x == 0u) previous = pc.anchor;
+    barrier();
+    for (uint t = 0u; t < pc.count; ++t) {
+        const uint i = t * 16u + c;
+        const uint id = PU32(pc.ids).v[i];
+        float correction = 0.0;
+        [[unroll]] for (uint j = 0u; j < 64u; j += 16u) {
+            const uint k = j + lane;
+            const vec4 a = bf16x4(pc.pred, previous * 64u + k);
+            const vec4 b = bf16x4(pc.succ, id * 64u + k);
+            correction += dot(a * PF32x4(pc.gate).v[t * 64u + k], b);
+        }
+        const float score = PF32(pc.logits).v[i] + subgroupAdd(correction);
+        if (lane == 0u) scores[c] = score;
+        barrier();
+        if (c == 0u) {
+            const float best = subgroupMax(scores[lane]);
+            const uint winner = subgroupMin(scores[lane] == best ? lane : 16u);
+            if (lane == winner) {
+                previous = PU32(pc.ids).v[t * 16u + lane];
+                PU32(pc.dst).v[t] = previous;
+            }
+        }
+        barrier();
+    }
+}

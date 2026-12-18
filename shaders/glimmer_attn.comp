@@ -1,0 +1,156 @@
+#version 460
+// All 16 queries of a KV head have the same causal mask. Tile across heads
+// instead of time so a single decode token also fills the XMX query tile.
+#ifdef XMX
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#include "common.glsl"
+layout(push_constant) uniform PC {
+    uint64_t X, K, V, PART, Y;
+    uint pos, cells, window, n, splits;
+} pc;
+
+// Read eight adjacent coordinates. Scale metadata is shared by four lanes.
+uvec4 load8(uint64_t buf, uint p, uint g, uint d) {
+    uint row = (p%pc.cells)*2u+g;
+#ifdef KV_Q4
+    uint bits = PU32(buf).v[row*20u+d];
+    vec2 dm = unpackHalf2x16(PU32(buf).v[row*20u+16u+d/4u]);
+    uvec4 v;
+    [[unroll]] for (uint j=0; j<4; ++j)
+        v[j] = packHalf2x16(vec2((uvec2(bits) >> (uvec2(0,4)+8u*j)) & 15u)*dm.x+dm.y);
+    return v;
+#else
+    return PU32x4(buf).v[row*16u+d];
+#endif
+}
+
+#ifdef XMX
+layout(local_size_x=128) in;
+shared uint q[16*64];
+shared uint kv[64*64];
+shared uint prob[16*32];
+shared float factor[16];
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define MAT_A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+#else
+layout(local_size_x=16) in;
+#endif
+
+void main() {
+    uint t=gl_WorkGroupID.y, part=gl_WorkGroupID.z, lane=gl_SubgroupInvocationID;
+    uint end=pc.pos+t+1u, start=pc.window==0u ? 0u : end-min(end,pc.window);
+    uint count=end-start;
+    uint lo=start+count*part/pc.splits, hi=start+count*(part+1u)/pc.splits;
+    float m=-1e30, l=0;
+#ifdef XMX
+    uint tid=gl_LocalInvocationID.x, sg=gl_SubgroupID, g=gl_WorkGroupID.x;
+    uint a=sg/8u, b=sg%8u;
+    uint base=(t*8704u+g*2048u)/4u;
+    for (uint j=tid; j<512; j+=128u) {
+        vec4 v=PF32x4(pc.X).v[base+j];
+        q[2u*j]=packHalf2x16(v.xy);
+        q[2u*j+1u]=packHalf2x16(v.zw);
+    }
+    ACC outv[2];
+    outv[0]=ACC(0.0); outv[1]=ACC(0.0);
+    for (uint p=lo; p<hi; p+=64u) {
+        uint len=min(64u,hi-p);
+        for (uint j=tid; j<1024; j+=128u) {
+            uvec4 v=load8(pc.K,p+min(j/16u,len-1u),g,j%16u);
+            [[unroll]] for (uint i=0; i<4; ++i) kv[4u*j+i]=v[i];
+        }
+        barrier();
+        ACC scores=ACC(0.0);
+        for (uint k=0; k<64; k+=8u) {
+            MAT_A qa; MAT_B kb;
+            coopMatLoad(qa,q,a*512u+k,64u,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(kb,kv,b*512u+k,64u,gl_CooperativeMatrixLayoutColumnMajor);
+            scores=coopMatMulAdd(qa,kb,scores);
+        }
+        barrier();
+        coopMatStore(scores,kv,a*512u+b*8u,64u,gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        // One subgroup computes the online softmax of one query.
+        float vals[8], mx=m;
+        [[unroll]] for (uint j=0; j<8; ++j) {
+            uint c=lane*8u+j;
+            vals[j]=c<len ? uintBitsToFloat(kv[sg*64u+c])*0.08838834764831845 : -1e30;
+            mx=max(mx,vals[j]);
+        }
+        mx=subgroupMax(mx);
+        float alpha=exp(m-mx), sum=0;
+        [[unroll]] for (uint j=0; j<4; ++j) {
+            vec2 v=exp(vec2(vals[2u*j],vals[2u*j+1u])-mx);
+            sum+=v.x+v.y;
+            prob[sg*32u+lane*4u+j]=packHalf2x16(v);
+        }
+        l=l*alpha+subgroupAdd(sum);
+        m=mx;
+        if (lane==0) factor[sg]=alpha;
+        barrier();
+        if (p>lo) {
+            [[unroll]] for (uint j=0; j<2; ++j)
+                coopMatStore(outv[j],kv,a*1024u+b*16u+j*8u,128u,gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            for (uint j=tid; j<2048; j+=128u) kv[j]=floatBitsToUint(uintBitsToFloat(kv[j])*factor[j/128u]);
+            barrier();
+            [[unroll]] for (uint j=0; j<2; ++j)
+                coopMatLoad(outv[j],kv,a*1024u+b*16u+j*8u,128u,gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+        }
+        // V transpose, packing two token rows in each word.
+        for (uint j=tid; j<512; j+=128u) {
+            uint r=j/16u, d=j%16u;
+            uvec4 x=load8(pc.V,p+min(2u*r,len-1u),g,d);
+            uvec4 y=load8(pc.V,p+min(2u*r+1u,len-1u),g,d);
+            [[unroll]] for (uint i=0; i<4; ++i) {
+                uint o=(8u*d+2u*i)*32u+r;
+                kv[o]=(x[i]&65535u)|(y[i]<<16);
+                kv[o+32u]=(x[i]>>16)|(y[i]&0xffff0000u);
+            }
+        }
+        barrier();
+        for (uint k=0; k<32; k+=8u) {
+            MAT_A pa;
+            coopMatLoad(pa,prob,a*256u+k,32u,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j=0; j<2; ++j) {
+                MAT_B vb;
+                coopMatLoad(vb,kv,(b*16u+j*8u)*32u+k,32u,gl_CooperativeMatrixLayoutColumnMajor);
+                outv[j]=coopMatMulAdd(pa,vb,outv[j]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j=0; j<2; ++j)
+        coopMatStore(outv[j],kv,a*1024u+b*16u+j*8u,128u,gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    uint h=g*16u+sg;
+    uint off=((t*32u+h)*pc.splits+part)*132u;
+    for (uint d=lane; d<128; d+=8u) PF32(pc.PART).v[off+4u+d]=uintBitsToFloat(kv[sg*128u+d]);
+#else
+    uint h=gl_WorkGroupID.x, g=h/16u;
+    uint off=((t*32u+h)*pc.splits+part)*132u;
+    vec2 q[4], acc[4];
+    [[unroll]] for (uint j=0;j<4;++j) {
+        q[j]=PF32x2(pc.X).v[t*4352u+h*64u+lane*4u+j];
+        acc[j]=vec2(0);
+    }
+    for (uint p=lo;p<hi;++p) {
+        uvec4 k=load8(pc.K,p,g,lane), v=load8(pc.V,p,g,lane);
+        float s=0;
+        [[unroll]] for (uint j=0;j<4;++j) s+=dot(q[j],unpackHalf2x16(k[j]));
+        s=subgroupAdd(s)*0.08838834764831845;
+        float mx=max(m,s), alpha=exp(m-mx), w=exp(s-mx);
+        l=l*alpha+w; m=mx;
+        [[unroll]] for (uint j=0;j<4;++j) acc[j]=alpha*acc[j]+w*unpackHalf2x16(v[j]);
+    }
+    [[unroll]] for (uint j=0;j<4;++j) PF32x2(pc.PART).v[off/2u+2u+lane*4u+j]=acc[j];
+#endif
+    if (lane==0) {
+        PF32(pc.PART).v[off]=m;
+        PF32(pc.PART).v[off+1u]=l;
+    }
+}

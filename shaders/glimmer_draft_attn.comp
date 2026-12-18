@@ -1,0 +1,77 @@
+#version 460
+// Each group shares one KV head across four GQA heads and four positions.
+// A split covers up to 64 keys, with one online softmax update per tile of 16.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t q, kc, vc, part;
+    uint pos, cells, window, block_size;
+} pc;
+shared vec4 keys[512];
+shared vec4 values[512];
+
+vec4 halves(uvec2 h) {
+    return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.x;
+    const uint split = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint t = 4u * gl_WorkGroupID.z + (sg >> 2);
+    const uint h = group * 4u + (sg & 3u);
+    const uint row = min(t, pc.block_size - 1u) * 32u + h;
+    const vec4 q0 = PF32x4(pc.q).v[row * 32u + lane];
+    const vec4 q1 = PF32x4(pc.q).v[row * 32u + lane + 16u];
+    const uint context = min(pc.pos, pc.window - 1u);
+    const uint first = pc.pos - context;
+    const uint end = min((split + 1u) * 64u, context + pc.block_size);
+    float m = -1e30, sum = 0.0;
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+    for (uint base = split * 64u; base < end; base += 16u) {
+        const uint count = min(16u, end - base);
+        if (sg < count) {
+            const uint p = first + base + sg;
+            const uint cell = p < pc.pos ? p % pc.cells : pc.cells + (p - pc.pos);
+            const uint i = (cell * 8u + group) * 32u + lane;
+            const uint j = sg * 32u + lane;
+            keys[j] = halves(PU32x2(pc.kc).v[i]);
+            keys[j + 16u] = halves(PU32x2(pc.kc).v[i + 16u]);
+            values[j] = halves(PU32x2(pc.vc).v[i]);
+            values[j + 16u] = halves(PU32x2(pc.vc).v[i + 16u]);
+        }
+        barrier();
+        // SWA clips the left boundary separately for each query. All keys in
+        // the noise block, including those to the right, remain visible.
+        const uint lo = min(count, uint(max(0, int(pc.pos + t + 1u) - int(pc.window + first + base))));
+        float scores[16];
+        float next_m = m;
+        for (uint j = lo; j < count; ++j) {
+            const uint i = j * 32u + lane;
+            scores[j] = subgroupAdd(dot(q0, keys[i]) + dot(q1, keys[i + 16u])) * 0.08838834765;
+            next_m = max(next_m, scores[j]);
+        }
+        const float alpha = exp(m - next_m);
+        v0 *= alpha;
+        v1 *= alpha;
+        sum *= alpha;
+        m = next_m;
+        for (uint j = lo; j < count; ++j) {
+            const float p = exp(scores[j] - m);
+            const uint i = j * 32u + lane;
+            v0 += p * values[i];
+            v1 += p * values[i + 16u];
+            sum += p;
+        }
+        barrier();
+    }
+    if (t >= pc.block_size) return;
+    // dflash_attn_combine expects [token, head, split, (max, sum, weighted V)].
+    const uint off = (row * gl_NumWorkGroups.y + split) * 130u;
+    if (lane == 0u) PF32x2(pc.part).v[off / 2u] = vec2(m, sum);
+    const uint j = off / 2u + 1u + 2u * lane;
+    PF32x2(pc.part).v[j] = v0.xy;
+    PF32x2(pc.part).v[j + 1u] = v0.zw;
+    PF32x2(pc.part).v[j + 32u] = v1.xy;
+    PF32x2(pc.part).v[j + 33u] = v1.zw;
+}

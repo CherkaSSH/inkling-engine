@@ -24,12 +24,12 @@ pub(crate) fn draft_chunk_visible(chunk_end: usize, checkpoint: usize, window: u
 pub(crate) struct DraftBudget {
     max: usize,
     rounds: usize,
-    costs: [f64; DFlash::MAX_DRAFT + 1],
+    costs: [f64; 16], // Glimmer DFlash-2 verifies blocks of one anchor and up to 15 drafts.
 }
 
 impl DraftBudget {
     pub(crate) fn new(max: usize) -> Self {
-        Self { max, rounds: 0, costs: [0.0; DFlash::MAX_DRAFT + 1] }
+        Self { max, rounds: 0, costs: [0.0; 16] }
     }
 
     pub(crate) fn next(&mut self, requested: usize, accepted: usize, elapsed: f64, fallback: usize) -> usize {

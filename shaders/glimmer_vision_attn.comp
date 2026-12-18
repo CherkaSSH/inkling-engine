@@ -1,0 +1,166 @@
+#version 460
+// Bidirectional axial ViT attention. Keep patches in raster order and walk
+// only the query's clipped 32x32 window (width == 0 selects global attention).
+#ifdef XMX
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t QKV, Y;
+    uint n, width, start, rows;
+} pc;
+const float scale = 0.102062072616; // 1 / sqrt(96)
+
+struct Window { uint base, cols, count; };
+Window window_at(uint p) {
+    if (pc.width == 0u) return Window(0u, pc.n, pc.n);
+    const uint x = (p % pc.width) & ~31u, y = (p / pc.width) & ~31u;
+    const uint cols = min(pc.width - x, 32u), rows = min(pc.n / pc.width - y, 32u);
+    return Window(y * pc.width + x, cols, rows * cols);
+}
+uint key_at(Window w, uint i) {
+    return pc.width <= 32u ? w.base + i : w.base + (i / w.cols) * pc.width + i % w.cols;
+}
+
+#ifdef XMX
+// 32 queries x 32 keys x 96 features. Each subgroup reduces two query
+// rows, then computes three 8x8 tiles of the probability/value product.
+shared uint query[32 * 52], tile[32 * 96], probs[32 * 20];
+#define Acc coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+
+void main() {
+    const uint id = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint h = gl_WorkGroupID.x, head = h * pc.n, plane = pc.n * 16u;
+    const uint mr = sg / 4u * 8u, mc = sg % 4u * 8u;
+    // In a narrow image, every window spans an integral number of groups
+    // except the final one. Otherwise, each group spans one window row.
+    uint t0 = pc.start + gl_WorkGroupID.y * 32u, end = pc.start + pc.rows;
+    if (pc.width > 32u) {
+        const uint stride = (pc.width + 31u) / 32u;
+        const uint stripe = pc.start / pc.width * stride + pc.start % pc.width / 32u + gl_WorkGroupID.y;
+        const uint row = stripe / stride * pc.width;
+        t0 = row + stripe % stride * 32u;
+        end = min(end, row + pc.width);
+    }
+    const Window w = window_at(t0);
+    for (uint i = id; i < 32u * 12u; i += 128u) {
+        const uint p = min(t0 + i / 12u, end - 1u);
+        const uvec4 q = PU32x4(pc.QKV).v[(head + p) * 12u + i % 12u];
+        const uint dst = i / 12u * 52u + i % 12u * 4u;
+        [[unroll]] for (uint d = 0; d < 4; ++d) query[dst + d] = q[d];
+    }
+    vec2 peak = vec2(-1e30), sum = vec2(0.0);
+    float outv[2][12];
+    [[unroll]] for (uint j = 0; j < 2; ++j)
+        [[unroll]] for (uint i = 0; i < 12; ++i) outv[j][i] = 0.0;
+    for (uint k0 = 0; k0 < w.count; k0 += 32u) {
+        const uint count = min(w.count - k0, 32u);
+        for (uint i = id; i < 32u * 12u; i += 128u) {
+            const uint p = key_at(w, k0 + min(i / 12u, count - 1u));
+            const uvec4 k = PU32x4(pc.QKV).v[(plane + head + p) * 12u + i % 12u];
+            [[unroll]] for (uint d = 0; d < 4; ++d) tile[i * 4u + d] = k[d];
+        }
+        barrier();
+        Acc score = Acc(0.0);
+        [[dont_unroll]] for (uint d = 0; d < 48u; d += 8u) {
+            A q; B k;
+            coopMatLoad(q, query, mr * 52u + d, 52u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(k, tile, mc * 48u + d, 48u, gl_CooperativeMatrixLayoutColumnMajor);
+            score = coopMatMulAdd(q, k, score);
+        }
+        barrier();
+        coopMatStore(score, tile, mr * 32u + mc, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        vec2 factor;
+        [[unroll]] for (uint j = 0; j < 2; ++j) {
+            const uint row = sg + j * 16u;
+            vec4 s;
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const uint col = lane * 4u + i;
+                s[i] = col < count ? uintBitsToFloat(tile[row * 32u + col]) * scale : -1e30;
+            }
+            const float m = max(peak[j], subgroupMax(max(max(s.x, s.y), max(s.z, s.w))));
+            factor[j] = exp(peak[j] - m);
+            const vec4 p = exp(s - m);
+            probs[row * 20u + lane * 2u] = packHalf2x16(p.xy);
+            probs[row * 20u + lane * 2u + 1u] = packHalf2x16(p.zw);
+            sum[j] = sum[j] * factor[j] + subgroupAdd(p.x + p.y + p.z + p.w);
+            peak[j] = m;
+        }
+        barrier();
+        // Transpose V in pairs of keys so the inner dimension is fp16-packed.
+        for (uint i = id; i < 16u * 12u; i += 128u) {
+            const uint pair = i / 12u, d8 = i % 12u;
+            const uint base = 2u * plane + head;
+            const uint p0 = key_at(w, k0 + min(2u * pair, count - 1u));
+            const uint p1 = key_at(w, k0 + min(2u * pair + 1u, count - 1u));
+            const uvec4 a = PU32x4(pc.QKV).v[(base + p0) * 12u + d8];
+            const uvec4 b = PU32x4(pc.QKV).v[(base + p1) * 12u + d8];
+            [[unroll]] for (uint d = 0; d < 4; ++d) {
+                const uint dst = (8u * d8 + 2u * d) * 16u + pair;
+                tile[dst] = (a[d] & 65535u) | (b[d] << 16);
+                tile[dst + 16u] = (a[d] >> 16) | (b[d] & 0xffff0000u);
+            }
+        }
+        barrier();
+        Acc pv[3];
+        [[unroll]] for (uint j = 0; j < 3; ++j) pv[j] = Acc(0.0);
+        [[unroll]] for (uint c = 0; c < 16u; c += 8u) {
+            A p;
+            coopMatLoad(p, probs, mr * 20u + c, 20u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < 3; ++j) {
+                B v;
+                coopMatLoad(v, tile, (3u * mc + j * 8u) * 16u + c, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                pv[j] = coopMatMulAdd(p, v, pv[j]);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < 3; ++j)
+            coopMatStore(pv[j], tile, mr * 96u + 3u * mc + j * 8u, 96u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        [[unroll]] for (uint j = 0; j < 2; ++j)
+            [[unroll]] for (uint i = 0; i < 12; ++i)
+                outv[j][i] = outv[j][i] * factor[j] + uintBitsToFloat(tile[(sg + j * 16u) * 96u + i * 8u + lane]);
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        const uint t = t0 + sg + j * 16u;
+        if (t >= pc.start && t < end) {
+            const uint dst = (t - pc.start) * 1536u + h * 96u + lane;
+            [[unroll]] for (uint i = 0; i < 12; ++i) PF32(pc.Y).v[dst + i * 8u] = outv[j][i] / sum[j];
+        }
+    }
+}
+#else
+void main() {
+    const uint t = gl_WorkGroupID.y * 8u + gl_SubgroupID;
+    if (t >= pc.rows) return;
+    const uint h = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    const uint base = h * pc.n, plane = pc.n * 16u;
+    const Window w = window_at(pc.start + t);
+    vec2 q[3], acc[3];
+    [[unroll]] for (uint i = 0; i < 3; ++i) {
+        q[i] = unpackHalf2x16(PU32(pc.QKV).v[(base + pc.start + t) * 48u + i * 16u + lane]);
+        acc[i] = vec2(0.0);
+    }
+    float peak = -1e30, sum = 0.0;
+    for (uint p = 0; p < w.count; ++p) {
+        const uint src = (plane + base + key_at(w, p)) * 48u + lane;
+        float dotqk = 0.0;
+        [[unroll]] for (uint i = 0; i < 3; ++i)
+            dotqk += dot(q[i], unpackHalf2x16(PU32(pc.QKV).v[src + 16u * i]));
+        const float score = subgroupAdd(dotqk) * scale;
+        const float m = max(peak, score), factor = exp(peak - m), prob = exp(score - m);
+        [[unroll]] for (uint i = 0; i < 3; ++i)
+            acc[i] = factor * acc[i] + prob * unpackHalf2x16(PU32(pc.QKV).v[src + plane * 48u + 16u * i]);
+        sum = factor * sum + prob;
+        peak = m;
+    }
+    [[unroll]] for (uint i = 0; i < 3; ++i)
+        PF32x2(pc.Y).v[t * 768u + h * 48u + 16u * i + lane] = acc[i] / sum;
+}
+#endif

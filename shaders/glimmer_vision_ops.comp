@@ -1,0 +1,75 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t X, Y, bias, unused;
+    uint op, width, n, start;
+} pc;
+
+// A&S 7.1.26 for erf(x/sqrt(2)). The vision MLP uses the Gaussian CDF,
+// not the tanh approximation used by the Pixtral projector.
+float gelu(float x) {
+    float t = 1.0 / (1.0 + 0.23164189 * abs(x));
+    float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float tail = 0.5 * p * exp(-0.5 * x * x);
+    return x * (x < 0.0 ? tail : 1.0 - tail);
+}
+
+vec2 rotate_pair(vec2 x, vec2 cs) {
+    return x * cs.x + vec2(-x.y, x.x) * cs.y;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint p = pc.start + t;
+    if (pc.op == 0u) {
+        // im2col in the GGUF kernel's channel, row, column order.
+        if (i >= 588u) return;
+        const uint x = p % pc.width * 14u + i % 14u;
+        const uint y = p / pc.width * 14u + i / 14u % 14u;
+        const uint src = (y * pc.width * 14u + x) * 3u + i / 196u;
+        PF32(pc.Y).v[t * 588u + i] = float(PU8(pc.X).v[src]) * (2.0 / 255.0) - 1.0;
+    } else if (pc.op == 1u) {
+        // Glimmer 1.5 uses ij indexing, without the 1.0 width/height swap.
+        if (i >= 384u) return;
+        const vec2 xy = vec2(p % pc.width, p / pc.width);
+        const vec2 grid = vec2(pc.width, pc.n / pc.width);
+        const vec2 pos = clamp((xy + 0.5) * 32.0 / grid - 0.5, 0.0, 31.0);
+        const uvec2 a = uvec2(pos), b = min(a + 1u, uvec2(31u));
+        const vec2 f = fract(pos);
+        const vec4 v00 = PF32x4(pc.Y).v[(a.y * 32u + a.x) * 384u + i];
+        const vec4 v01 = PF32x4(pc.Y).v[(a.y * 32u + b.x) * 384u + i];
+        const vec4 v10 = PF32x4(pc.Y).v[(b.y * 32u + a.x) * 384u + i];
+        const vec4 v11 = PF32x4(pc.Y).v[(b.y * 32u + b.x) * 384u + i];
+        PF32x4(pc.X).v[t * 384u + i] += mix(mix(v00, v01, f.x), mix(v10, v11, f.x), f.y);
+    } else if (pc.op == 2u) {
+        // Both Q and K are interleaved pairs in GGUF. The first 24 pairs
+        // rotate on x, the other 24 on y, with one-based coordinates.
+        const uint pair = i % 48u, head = i / 48u;
+        const uint pos = pair < 24u ? p % pc.width : p / pc.width;
+        const float angle = float(pos + 1u) * pow(10000.0, -float(pair % 24u) / 24.0);
+        const vec2 cs = vec2(cos(angle), sin(angle));
+        const uint src = t * 2304u + i, dst = (head * pc.n + p) * 48u + pair;
+        const vec2 q = PF32x2(pc.X).v[src] + PF32x2(pc.bias).v[i];
+        const vec2 k = PF32x2(pc.X).v[src + 768u] + PF32x2(pc.bias).v[i + 768u];
+        const vec2 v = PF32x2(pc.X).v[src + 1536u] + PF32x2(pc.bias).v[i + 1536u];
+        PU32(pc.Y).v[dst] = packHalf2x16(rotate_pair(q, cs));
+        PU32(pc.Y).v[dst + 768u * pc.n] = packHalf2x16(rotate_pair(k, cs));
+        PU32(pc.Y).v[dst + 1536u * pc.n] = packHalf2x16(v);
+    } else if (pc.op == 3u) {
+        if (i >= 384u) return;
+        const uint j = t * 384u + i;
+        PF32x4(pc.Y).v[j] += PF32x4(pc.X).v[j] + PF32x4(pc.bias).v[i];
+    } else if (pc.op == 4u) {
+        const uint j = t * pc.width + i;
+        float x = PF32(pc.X).v[j];
+        if (pc.bias != 0ul) x += PF32(pc.bias).v[i];
+        PF32(pc.X).v[j] = gelu(x);
+    } else {
+        // 2x2 pixel shuffle, channel outermost and x varying fastest.
+        const uint left = p / (pc.width / 2u) * 2u * pc.width + p % (pc.width / 2u) * 2u;
+        const uint a = left * 1536u + i, b = a + pc.width * 1536u;
+        PF32x4(pc.Y).v[t * 1536u + i] = vec4(PF32(pc.X).v[a], PF32(pc.X).v[a + 1536u],
+                                             PF32(pc.X).v[b], PF32(pc.X).v[b + 1536u]);
+    }
+}

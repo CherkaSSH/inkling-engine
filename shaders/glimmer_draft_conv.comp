@@ -1,0 +1,38 @@
+#version 460
+// Grouped, two-tap dynamic convolution. The input side feeds the next DP4A
+// projection directly. The output side accumulates into the residual stream.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t src, delta, base, residual, dst;
+    uint last_row, pad;
+} pc;
+const uint width = 6656u;
+const uint groups = width / 16u;
+const uint cols = width / 4u;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint side = pc.residual == 0ul ? 0u : 1u;
+    const uint r = side == 0u ? min(t, pc.last_row) : t;
+    const uint b = 2u * side * cols + i;
+    // First-layer mask rows share deltas, but not the attention result.
+    const uint d = (4u * min(t, pc.last_row) + 2u * side) * groups + (i >> 2);
+    vec4 x = (PF32x4(pc.base).v[b] + PF32(pc.delta).v[d]) * PF32x4(pc.src).v[r * cols + i];
+    if (t != 0u) {
+        x += (PF32x4(pc.base).v[b + cols] + PF32(pc.delta).v[d + groups])
+           * PF32x4(pc.src).v[(t - 1u) * cols + i];
+    }
+    if (side == 1u) {
+        PF32x4(pc.dst).v[t * cols + i] = x + PF32x4(pc.residual).v[min(t, pc.last_row) * cols + i];
+        return;
+    }
+    const vec4 a = abs(x);
+    const float scale = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u) / 127.0;
+    const ivec4 q = ivec4(round(x * (scale > 0.0 ? 1.0 / scale : 0.0)));
+    const int sum = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 4u);
+    const uint64_t row = pc.dst + uint64_t(t) * (width + width / 2u);
+    PU32(row).v[i] = uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (uint(q.w & 255) << 24);
+    if ((i & 3u) == 0u) PF32x2(row + width).v[i >> 2] = vec2(scale, scale * float(sum));
+}

@@ -1,0 +1,34 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t X, W, B, Y; } pc;
+shared float sums[8];
+float average(float x) {
+    float partial = subgroupAdd(x);
+    if (subgroupElect()) sums[gl_SubgroupID] = partial;
+    barrier();
+    float s = gl_SubgroupInvocationID < 8u ? sums[gl_SubgroupInvocationID] : 0.0;
+    float result = subgroupAdd(s) / 1536.0;
+    barrier();
+    return result;
+}
+void main() {
+    const uint id = gl_LocalInvocationID.x, row = gl_WorkGroupID.y * 384u;
+    vec4 x[3];
+    vec4 total = vec4(0.0);
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        x[j] = PF32x4(pc.X).v[row + id + j * 128u];
+        total += x[j];
+    }
+    float mean = average(dot(total, vec4(1.0)));
+    float variance = 0.0;
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        x[j] -= mean;
+        variance += dot(x[j], x[j]);
+    }
+    float scale = inversesqrt(average(variance) + 1e-5);
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        const uint i = id + j * 128u;
+        PF32x4(pc.Y).v[row + i] = x[j] * scale * PF32x4(pc.W).v[i] + PF32x4(pc.B).v[i];
+    }
+}

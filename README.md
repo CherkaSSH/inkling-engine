@@ -1,6 +1,6 @@
 # inkling
 
-A from-scratch inference engine for **Inkling 2 Mini**, **Qwen4** and **Mistral 5 Nano** specialised for one machine:
+A from-scratch inference engine for **Muse Glimmer 1.5 30B**, **Inkling 2 Mini**, **Qwen** and **Mistral 5 Nano** specialised for one machine:
 Intel Core Ultra 7 255H with the Arc 140T iGPU (Xe-LPG+, Vulkan via Mesa ANV), 32 GB LPDDR5X, NixOS.
 Everything runs on the iGPU through Vulkan compute; the CPU only tokenizes, looks up embeddings and samples.
 
@@ -11,11 +11,50 @@ nix-shell                      # shader compiler and Vulkan loader
 cargo build --release
 export PATH="$PWD/target/release:$PATH"
 inkling --presets
+inkling -P glimmer --effort low -p 'Explain the Monty Hall problem.'
 inkling -P inkling -p "Explain the Monty Hall problem."
 inkling -P inkling-mixed -c 65536 -i
 inkling -P qwen-iq2s --draft-auto --draft-vocab 32768 --serve 8080
 inkling -P inkling-fast --bench --pp 512 --tg 64
 ```
+
+### Downloads
+
+`-P NAME` fetches missing files for the selected preset under `~/models` before loading. Use
+`inkling --download NAME` to fetch without starting Vulkan. Examples: `glimmer`, `glimmer-vision`,
+`qwen`, `qwen-iq2s`, `flash`, `nano` and `nano-mtp`. Shards and sidecars follow the effective
+flags, so `inkling --download glimmer --draft 0` fetches only the 15.69 GB target.
+Downloads use `curl`, resume from `.part` files and check SHA-256 before renaming.
+Set `INKLING_OFFLINE=1` to forbid network access. Direct `-m PATH` loads local files only.
+
+### Muse Glimmer 1.5 30B
+
+Use [Meta's INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+`glimmer` adds the matching 1.88 GB DFlash-2 drafter and tries prompt copies first.
+`glimmer-plain` loads only the target. `glimmer-fast` adds adaptive draft lengths,
+four-token lookup and lossy INT4 global KV. `glimmer-vision` adds the 1.66 GB projector.
+
+```sh
+inkling -P glimmer -i
+inkling -P glimmer-fast -c 65536 --serve 8080
+inkling -P glimmer-vision --image page.png -p 'Transcribe this page.'
+inkling -P glimmer-plain --bench --pp 128 --tg 32
+```
+
+- `--effort low|medium|high|xhigh` defaults to `xhigh`. Sampling defaults to temperature 1,
+  top-p 0.95 and top-k 64. Use `--temp 0` for greedy decoding. Chat supports tools and
+  separates `reasoning_content` from the reply. Images are PNG or JPEG, via `--image`
+  or base64 data URLs in chat requests. Video input is not supported.
+- `--draft 0..15` controls proposals per target pass. Zero skips the drafter and lookup.
+  `--suffix`, `--ngram` and `--draft-auto` can be used separately. Only the target samples output tokens.
+- `--kv f16` is the default. `--kv mixed` packs the 13 global layers into four bits per
+  value plus a scale and offset per 32 values. The 39 local layers retain 2048-token FP16 windows.
+  The server can rewind up to 2048 tokens on a branch without copying KV. `--cache-slots 0`
+  disables rewinds. As with other models, the context must fit available memory.
+- The Vulkan path combines Q/K/V and attention gate projections, fuses residual updates with
+  RMSNorm, and uses all 16 queries sharing a KV head in each XMX attention tile, even in decode.
+
+### Inkling 2 Mini
 
 Options: `--temp/--top-k/--top-p/--min-p/--seed`, `--effort 0..0.99` (thinking effort line of the chat
 template), `--raw` (prompt fed verbatim, special tokens parsed), `--ubatch N` (prompt tokens per pass),
@@ -112,7 +151,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `reasoning_effort` (a level
   name or 0..0.99), `tools` / `tool_calls` / `tool` messages. The reply's thinking is returned as
   `reasoning_content`; tool calls as `tool_calls` with `finish_reason: "tool_calls"`. Not supported: `n > 1`,
-  images without a Nano vision projector.
+  images without a matching Nano or Glimmer vision projector.
 - **Prompt caching.** Both engines reuse extensions of the current sequence and save prompt boundaries.
   `--cache-slots N` keeps up to N checkpoints on the current conversation branch (default 1, 0 disables snapshots).
   Regenerating a reply or omitting previous reasoning can reuse a saved prompt. Changing its prefix invalidates it.

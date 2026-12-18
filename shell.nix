@@ -2,6 +2,8 @@
 pkgs.mkShell {
   packages = with pkgs; [
     shaderc
+    curl
+    coreutils
     glslang
     vulkan-headers
     vulkan-loader

@@ -1,0 +1,10 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x=256) in;
+layout(push_constant) uniform PC { uint64_t X, Y; float scale, cap; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 202048u) return;
+    i += gl_WorkGroupID.y * 202048u;
+    PF32(pc.Y).v[i] = pc.cap * tanh_safe(PF32(pc.X).v[i]*pc.scale / pc.cap);
+}

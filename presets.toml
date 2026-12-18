@@ -150,3 +150,23 @@ args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--dflash-q4", "--requant
 desc = "Inkling-2-Mini NVFP4 + DFlash2 Q4_K + --requant-attn --kv tq4"
 model = "~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-NVFP4.gguf"
 args = ["--dflash", "~/models/Inkling-2-Mini-DFlash2", "--dflash-q4", "--requant-attn", "--kv", "tq4"]
+
+[glimmer]
+desc = "Meta Muse Glimmer 1.5 30B INT4, DFlash-2 and prompt lookup"
+model = "~/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+args = ["--dflash", "~/models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "--draft", "7", "--suffix"]
+
+[glimmer-plain]
+desc = "Muse Glimmer 1.5 30B INT4 without speculative decoding"
+model = "~/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+args = ["--draft", "0"]
+
+[glimmer-fast]
+desc = "Muse Glimmer 1.5 30B INT4, adaptive DFlash-2, suffix and n-gram lookup, 4-bit global KV (lossy)"
+model = "~/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+args = ["--dflash", "~/models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "--draft", "7", "--draft-auto", "--suffix", "--ngram", "--kv", "mixed"]
+
+[glimmer-vision]
+desc = "Muse Glimmer 1.5 30B INT4 with image projector and DFlash-2"
+model = "~/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+args = ["--mmproj", "~/models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "--dflash", "~/models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "--draft", "7", "--suffix"]

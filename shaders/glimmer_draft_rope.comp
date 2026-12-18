@@ -1,0 +1,47 @@
+#version 460
+// One 16-lane subgroup per head. Injection receives KV; denoising receives QKV
+// and writes its temporary KV after the ring so a rewind never sees mask rows.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint64_t src, q_norm, k_norm, q, kc, vc;
+    uint pos, cells, last_row;
+    float theta;
+} pc;
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y * 4u + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nq = pc.q == 0ul ? 0u : 32u;
+    const bool is_q = h < nq;
+    // In the first layer all masks after the first have identical convolved inputs.
+    const uint i = (min(t, pc.last_row) * (nq + 16u) + h) * 32u + lane;
+    vec4 lo = PF32x4(pc.src).v[i];
+    vec4 hi = PF32x4(pc.src).v[i + 16u];
+    const float ss = subgroupAdd(dot(lo, lo) + dot(hi, hi));
+    const float inv = inversesqrt(ss / 128.0 + 1e-5);
+    const uint64_t w = is_q ? pc.q_norm : pc.k_norm;
+    lo *= inv * PF32x4(w).v[lane];
+    hi *= inv * PF32x4(w).v[lane + 16u];
+
+    const uint pos = pc.pos + t;
+    const vec4 d = float(lane * 4u) + vec4(0, 1, 2, 3);
+    const vec4 angle = float(pos) * pow(vec4(pc.theta), -d / 64.0);
+    const vec4 c = cos(angle), s = sin(angle);
+    const vec4 a = lo * c - hi * s, b = hi * c + lo * s;
+    if (is_q) {
+        const uint j = (t * 32u + h) * 32u + lane;
+        PF32x4(pc.q).v[j] = a;
+        PF32x4(pc.q).v[j + 16u] = b;
+    } else {
+        const uint cell = nq == 0u ? pos % pc.cells : pc.cells + t;
+        const uint j = (cell * 8u + h - nq) * 32u + lane;
+        const vec4 vl = PF32x4(pc.src).v[i + 8u * 32u];
+        const vec4 vh = PF32x4(pc.src).v[i + 8u * 32u + 16u];
+        PU32x2(pc.kc).v[j] = uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+        PU32x2(pc.kc).v[j + 16u] = uvec2(packHalf2x16(b.xy), packHalf2x16(b.zw));
+        PU32x2(pc.vc).v[j] = uvec2(packHalf2x16(vl.xy), packHalf2x16(vl.zw));
+        PU32x2(pc.vc).v[j + 16u] = uvec2(packHalf2x16(vh.xy), packHalf2x16(vh.zw));
+    }
+}
