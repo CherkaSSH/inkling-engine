@@ -129,7 +129,24 @@ impl Sampler {
             n
         };
         self.cand.clear();
-        if n >= 4096 && k <= n / 32 && sparse_top_k(logits, k, &mut self.cand) {
+        if n >= 4096 && k == n && self.p.top_p == 1.0 && self.p.min_p > 0.0 && self.p.min_p <= 1.0 {
+            // With no top-k or nucleus truncation, min-p depends only on the
+            // peak. Avoid sorting hundreds of thousands of discarded tokens.
+            let mx = logits[argmax(logits) as usize];
+            let cutoff = self.p.temp * self.p.min_p.ln();
+            let margin = 4.0 * f32::EPSILON * cutoff.abs().max(self.p.temp);
+            for (i, &v) in logits.iter().enumerate() {
+                if v - mx >= cutoff - margin {
+                    self.cand.push((v, i as i32));
+                }
+            }
+            if self.cand.is_empty() {
+                self.cand.push((mx, argmax(logits)));
+            }
+            // Equal logits are common in the long tail. Order them by token
+            // ID rather than falling back to sorting the full vocabulary.
+            self.cand.sort_unstable_by(|a, b| descending(a, b).then_with(|| a.1.cmp(&b.1)));
+        } else if n >= 4096 && k <= n / 32 && sparse_top_k(logits, k, &mut self.cand) {
             self.cand.pop();
         } else {
             self.cand.clear();
@@ -292,6 +309,25 @@ mod tests {
         assert_eq!(sampler.verify_draft(&logits, 35, &[15, 34], None), (2, 17));
         assert_eq!(sampler.verify_draft(&logits, 35, &[15, 33], None), (1, 34));
         assert_eq!(sampler.verify_draft(&logits, 35, &[16, 34], None), (0, 15));
+    }
+
+    #[test]
+    fn unbounded_min_p_samples_the_tail_and_keeps_cutoff_ties() {
+        let params = SamplerParams { seed: 11, top_k: 0, top_p: 1.0, min_p: 0.5, ..Default::default() };
+        let mut logits = vec![-100.0; 8193];
+        let ids = [7123, 8192, 0];
+        let mut scores = [0.0, -0.5, -std::f32::consts::LN_2];
+        for tied in [false, true] {
+            if tied { scores[1] = scores[2]; }
+            for (i, &id) in ids.iter().enumerate() { logits[id] = scores[i]; }
+            let mut s = Sampler::new(params);
+            let mut seen = [false; 3];
+            for _ in 0..64 {
+                let t = s.sample(&logits) as usize;
+                seen[ids.iter().position(|&i| i == t).unwrap()] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
     }
 
     #[test]

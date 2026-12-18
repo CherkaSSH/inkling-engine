@@ -131,7 +131,7 @@ const SELECT_RECORD: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MtpSelectPush {
+pub(crate) struct MtpSelectPush {
     src: u64,
     dst: u64,
     count: u32,
@@ -141,7 +141,7 @@ struct MtpSelectPush {
 }
 
 /// Output at `scratch`: row index and (when requested) sum of exp(logit - max).
-fn mtp_select(logits: u64, scratch: u64, count: usize, confidence: bool, mut dispatch: impl FnMut(&MtpSelectPush, u32)) {
+pub(crate) fn mtp_select(logits: u64, scratch: u64, count: usize, confidence: bool, mut dispatch: impl FnMut(&MtpSelectPush, u32)) {
     let groups = count.div_ceil(1024).min(SELECT_GROUPS) as u32;
     let parts = scratch + SELECT_RECORD as u64;
     let p = MtpSelectPush {

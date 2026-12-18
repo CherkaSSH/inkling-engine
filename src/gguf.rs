@@ -31,6 +31,7 @@ pub const T_IQ1_M: u32 = 29;
 pub const T_BF16: u32 = 30;
 pub const T_TQ1_0: u32 = 34;
 pub const T_TQ2_0: u32 = 35;
+pub const T_MXFP4: u32 = 39;
 pub const T_NVFP4: u32 = 40;
 pub const T_Q2_0: u32 = 42;
 
@@ -67,6 +68,7 @@ pub fn qtype(t: u32) -> QTypeInfo {
         T_IQ1_M => QTypeInfo { block_elems: 256, block_bytes: 56, name: "iq1_m" },
         T_TQ1_0 => QTypeInfo { block_elems: 256, block_bytes: 54, name: "tq1_0" },
         T_TQ2_0 => QTypeInfo { block_elems: 256, block_bytes: 66, name: "tq2_0" },
+        T_MXFP4 => QTypeInfo { block_elems: 32, block_bytes: 17, name: "mxfp4" },
         T_NVFP4 => QTypeInfo { block_elems: 64, block_bytes: 36, name: "nvfp4" },
         T_Q2_0 => QTypeInfo { block_elems: 64, block_bytes: 18, name: "q2_0" },
         _ => die!("unsupported ggml type {t}"),

@@ -1,0 +1,49 @@
+#version 460
+// One token per workgroup. The selection bias never enters the mixture weights.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t LOGITS, BIAS, IDS, WTS; } pc;
+
+shared float prob[512];
+// Alternate banks so the next round cannot overwrite another subgroup's input.
+shared float best[2][16];
+shared uint index[2][16];
+
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const float p0 = sigmoidf(PF32(pc.LOGITS).v[t * 512u + tid]);
+    const float p1 = sigmoidf(PF32(pc.LOGITS).v[t * 512u + tid + 256u]);
+    prob[tid] = p0;
+    prob[tid + 256u] = p1;
+    float a = p0 + PF32(pc.BIAS).v[tid];
+    float b = p1 + PF32(pc.BIAS).v[tid + 256u];
+    uint id = 0u;
+    for (uint k = 0u; k < 10u; ++k) {
+        const uint bank = k & 1u;
+        const float local = max(a, b);
+        const float peak = subgroupMax(local);
+        const uint candidate = tid + (a >= b ? 0u : 256u);
+        const uint first = subgroupMin(local == peak ? candidate : 0xffffffffu);
+        if (lane == 0u) {
+            best[bank][sg] = peak;
+            index[bank][sg] = first;
+        }
+        barrier();
+        const float score = best[bank][lane];
+        const float top = subgroupMax(score);
+        const uint winner = subgroupMin(score == top ? index[bank][lane] : 0xffffffffu);
+        if (lane == k) id = winner;
+        if (tid == winner) a = -1.0 / 0.0;
+        if (tid + 256u == winner) b = -1.0 / 0.0;
+    }
+    if (sg == 0u) {
+        const float p = lane < 10u ? prob[id] : 0.0;
+        const float total = max(subgroupAdd(p), 6.103515625e-5);
+        if (lane < 10u) {
+            PU32(pc.IDS).v[t * 10u + lane] = id;
+            PF32(pc.WTS).v[t * 10u + lane] = (p / total) * 3.16;
+        }
+    }
+}

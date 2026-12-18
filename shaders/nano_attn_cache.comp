@@ -1,0 +1,87 @@
+#version 460
+// Nano uses NoPE. TurboQuant operates independently on both halves of each 256-dim head.
+#include "common.glsl"
+#define TQ_CODEBOOK_ONLY
+#define KV_TQ 4
+#include "turboquant.glsl"
+layout(local_size_x = 128) in;
+
+// turboquant.glsl's transform requires subgroup32; Nano pipelines use subgroup16.
+shared float scratch[128];
+float hadamard(float v, uint i) {
+    [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+        const float other = subgroupShuffleXor(v, h);
+        v = (i & h) != 0u ? other - v : other + v;
+    }
+    [[unroll]] for (uint h = 16u; h < 128u; h <<= 1u) {
+        scratch[i] = v;
+        barrier();
+        const float other = scratch[i ^ h];
+        barrier();
+        v = (i & h) != 0u ? other - v : other + v;
+    }
+    return v * 0.08838834764831845;
+}
+
+#ifdef MERGE
+// Split rows hold [max, denominator, pad, pad, numerator[256]]. One lane per split.
+layout(push_constant) uniform PC {
+    uint64_t PART, OUT;
+    uint pos, splits, tq4, pad;
+} pc;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, i = gl_SubgroupID * 16u + lane;
+    const uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x / 2u, d = (gl_WorkGroupID.x % 2u) * 128u + i;
+    const uint row = t * 16u + h, base = row * pc.splits * 260u;
+    const uint n = min(16u, (pc.pos + t) / 128u + 1u);
+    const float m = lane < n ? PF32(pc.PART).v[base + lane * 260u] : -3.402823e38;
+    const float mx = subgroupMax(m);
+    const float f = lane < n ? exp(m - mx) : 0.0;
+    const float den = subgroupAdd(lane < n ? f * PF32(pc.PART).v[base + lane * 260u + 1u] : 0.0);
+    float v = 0.0;
+    for (uint s = 0u; s < n; ++s) v += subgroupShuffle(f, s) * PF32(pc.PART).v[base + s * 260u + 4u + d];
+    v /= den;
+    if (pc.tq4 != 0u) v = hadamard(v, i) * rht_sign(i);
+    PF32(pc.OUT).v[row * 256u + d] = v;
+}
+#else
+layout(push_constant) uniform PC {
+    uint64_t Q, K, V, KV;
+    uint pos, tq4;
+} pc;
+
+shared vec2 sums[8];
+vec2 reduce_sum(vec2 v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sums[gl_SubgroupID] = v;
+    barrier();
+    v = subgroupAdd(gl_SubgroupInvocationID < 8u ? sums[gl_SubgroupInvocationID] : vec2(0.0));
+    barrier();
+    return v;
+}
+
+void main() {
+    const uint i = gl_SubgroupID * 16u + gl_SubgroupInvocationID;
+    const uint t = gl_WorkGroupID.y, b = gl_WorkGroupID.x;
+    if (b >= 4u) {
+        const uint idx = t * 4096u + (b - 4u) * 128u + i;
+        PF32(pc.Q).v[idx] = hadamard(PF32(pc.Q).v[idx] * rht_sign(i), i);
+        return;
+    }
+    const uint row = 2u * (pc.pos + t) + b / 2u, d = (b % 2u) * 128u + i;
+    const float x = PF32(b < 2u ? pc.K : pc.V).v[t * 256u + d];
+    if (pc.tq4 == 0u) {
+        PF16(pc.KV).v[row * 256u + d] = float16_t(x);
+        return;
+    }
+    const float u = hadamard(x * rht_sign(i), i);
+    const float rms = sqrt(reduce_sum(vec2(u * u, 0.0)).x / 128.0);
+    const uint code = tq_code(rms > 0.0 ? u / rms : 0.0);
+    const float c = TQ_CB[code];
+    const vec2 fit = reduce_sum(vec2(u * c, c * c));
+    const uint word = subgroupClusteredOr(code << ((i & 7u) * 4u), 8u);
+    if ((i & 7u) == 0u) PU32(pc.KV).v[row * 34u + d / 8u] = word;
+    if (i == 0u) PF32(pc.KV).v[row * 34u + 32u + b % 2u] = fit.x / fit.y;
+}
+#endif

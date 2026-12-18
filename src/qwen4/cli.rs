@@ -377,7 +377,7 @@ pub fn run(argv: &[String], model_path: &str) -> i32 {
     0
 }
 
-fn expand_tilde(p: &str) -> String {
+pub(crate) fn expand_tilde(p: &str) -> String {
     match p.strip_prefix('~') {
         Some(rest) => format!("{}{}", std::env::var("HOME").unwrap_or_default(), rest),
         None => p.to_string(),
@@ -389,7 +389,7 @@ fn argmax(v: &[f32]) -> i32 {
 }
 
 /// Parse memory budget size like "22.5G", "23000M", "22GiB", or plain MiB integer into bytes.
-fn parse_mem_size(s: &str) -> usize {
+pub(crate) fn parse_mem_size(s: &str) -> usize {
     let s = s.trim();
     let (num, mult) = if let Some(v) = s.strip_suffix("GiB").or_else(|| s.strip_suffix('G')).or_else(|| s.strip_suffix('g')) {
         (v, (1u64 << 30) as f64)

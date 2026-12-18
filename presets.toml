@@ -1,6 +1,21 @@
 # inkling presets — select with `-P NAME` or `--preset NAME`, list with `--presets`.
 # Trailing CLI flags override preset flags (e.g. `inkling -P qwen -i`, `inkling -P qwen --serve 8080`).
 
+[nano]
+desc = "Mistral 5 Nano Preview IQ1_S, prompt lookup and automatic expert placement"
+model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
+args = ["--suffix", "--draft", "7"]
+
+[nano-plain]
+desc = "Mistral 5 Nano Preview IQ1_S, no drafting"
+model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
+args = ["--draft", "0"]
+
+[nano-fast]
+desc = "Mistral 5 Nano Preview IQ1_S, prompt lookup, Q4_K attention and TQ4 KV (lossy)"
+model = "~/models/NemoChonk-Nano-95B-A7B-GGUF/NemoChonk-Nano-95B-A7B-Preview-IQ1_S/NemoChonk-Nano-95B-A7B-Preview-IQ1_S.gguf"
+args = ["--suffix", "--draft", "7", "--requant-attn", "--kv", "tq4"]
+
 [qwen]
 desc = "Qwen4-35B-A3B Q2_K + DFlash2 Q4_K (lossless, ~15.7 GiB resident, default)"
 model = "~/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf"

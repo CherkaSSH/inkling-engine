@@ -1,4 +1,4 @@
-// Byte-level BPE tokenizer for the GGUF "gpt2" model with the GPT-4o pre-tokenizer (inkling2).
+// Byte-level BPE tokenizer for GGUF "gpt2" vocabularies.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -21,20 +21,29 @@ struct BpeScratch {
 }
 
 impl BpeScratch {
-    fn queue(&mut self, word: &str, left: usize, ranks: &HashMap<String, i32>) {
+    fn queue(&mut self, word: &str, left: usize, tok: &Tokenizer) {
         let right = self.symbols[left].next;
         let end = self.symbols[right].next;
-        let mid = self.symbols[right].start;
-        self.key.clear();
-        self.key.push_str(&word[self.symbols[left].start..mid]);
-        self.key.push(' ');
-        self.key.push_str(&word[mid..self.symbols[end].start]);
-        if let Some(&rank) = ranks.get(self.key.as_str()) {
+        let start = self.symbols[left].start;
+        let stop = self.symbols[end].start;
+        let rank = if tok.pre == PreTokenizer::TekkenNum3 {
+            // Tekken ranks the joined bytes, not the particular split.
+            // IDs are the tiktoken ranks plus a constant special-token offset.
+            tok.ordinary_id(&word[start..stop])
+        } else {
+            let mid = self.symbols[right].start;
+            self.key.clear();
+            self.key.push_str(&word[start..mid]);
+            self.key.push(' ');
+            self.key.push_str(&word[mid..stop]);
+            tok.merge_rank.get(self.key.as_str()).copied()
+        };
+        if let Some(rank) = rank {
             self.pairs.push(Reverse((rank, left, right, end)));
         }
     }
 
-    fn merge(&mut self, word: &str, ranks: &HashMap<String, i32>) {
+    fn merge(&mut self, word: &str, tok: &Tokenizer) {
         self.symbols.clear();
         for (i, (start, _)) in word.char_indices().enumerate() {
             self.symbols.push(Symbol { start, prev: i.saturating_sub(1), next: i + 1 });
@@ -42,7 +51,7 @@ impl BpeScratch {
         let n = self.symbols.len();
         self.symbols.push(Symbol { start: word.len(), prev: n.saturating_sub(1), next: n });
         for left in 0..n.saturating_sub(1) {
-            self.queue(word, left, ranks);
+            self.queue(word, left, tok);
         }
         while let Some(Reverse((_, left, right, end))) = self.pairs.pop() {
             // A previous merge may have removed or enlarged either symbol.
@@ -53,10 +62,10 @@ impl BpeScratch {
             self.symbols[left].next = end;
             self.symbols[end].prev = left;
             if left > 0 {
-                self.queue(word, self.symbols[left].prev, ranks);
+                self.queue(word, self.symbols[left].prev, tok);
             }
             if end < n {
-                self.queue(word, left, ranks);
+                self.queue(word, left, tok);
             }
         }
     }
@@ -69,7 +78,7 @@ pub struct Tokenizer {
     merge_rank: HashMap<String, i32>,
     specials: Vec<i32>, // sorted by length descending
     pre: PreTokenizer,
-    /// inkling2: a pre-token that is itself a vocabulary entry skips the merges (llama.cpp ignore_merges)
+    /// A pre-token that is itself a vocabulary entry skips the merges (llama.cpp ignore_merges).
     ignore_merges: bool,
     pub eos: i32,
 }
@@ -89,10 +98,19 @@ impl Tokenizer {
         for (i, t) in tokens.iter().enumerate() {
             tok2id.insert(t.clone(), i as i32);
         }
-        let merges = f.get_str_arr("tokenizer.ggml.merges");
-        let mut merge_rank = HashMap::with_capacity(merges.len());
-        for (i, m) in merges.iter().enumerate() {
-            merge_rank.insert(m.clone(), i as i32);
+        let (pre, ignore_merges) = match f.get_str("tokenizer.ggml.pre") {
+            "qwen35" => (PreTokenizer::Qwen35, false),
+            "qwen4" => (PreTokenizer::Qwen35, true),
+            "tekken-num3" => (PreTokenizer::TekkenNum3, true),
+            _ => (PreTokenizer::Gpt4o, true),
+        };
+        let mut merge_rank = HashMap::new();
+        if pre != PreTokenizer::TekkenNum3 {
+            let merges = f.get_str_arr("tokenizer.ggml.merges");
+            merge_rank.reserve(merges.len());
+            for (i, m) in merges.iter().enumerate() {
+                merge_rank.insert(m.clone(), i as i32);
+            }
         }
         let eos = f.get_int_or("tokenizer.ggml.eos_token_id", -1) as i32;
         let mut specials: Vec<i32> = (0..tokens.len())
@@ -104,11 +122,6 @@ impl Tokenizer {
             .collect();
         specials.sort_by(|&a, &b| tokens[b as usize].len().cmp(&tokens[a as usize].len()));
 
-        let (pre, ignore_merges) = match f.get_str("tokenizer.ggml.pre") {
-            "qwen35" => (PreTokenizer::Qwen35, false),
-            "qwen4" => (PreTokenizer::Qwen35, true),
-            _ => (PreTokenizer::Gpt4o, true),
-        };
         Self {
             tokens,
             types,
@@ -139,15 +152,18 @@ impl Tokenizer {
         self.tok2id.get(piece).copied().unwrap_or(-1)
     }
 
+    fn ordinary_id(&self, piece: &str) -> Option<i32> {
+        self.tok2id.get(piece).copied().filter(|&id| {
+            self.pre != PreTokenizer::TekkenNum3 || !self.is_special(id)
+        })
+    }
+
     fn bpe(&self, word: &str, out: &mut Vec<i32>, scratch: &mut BpeScratch) {
-        if self.ignore_merges {
-            let id = self.find(word);
-            if id >= 0 {
-                out.push(id);
-                return;
-            }
+        if self.ignore_merges && let Some(id) = self.ordinary_id(word) {
+            out.push(id);
+            return;
         }
-        scratch.merge(word, &self.merge_rank);
+        scratch.merge(word, self);
         let mut i = 0;
         while i + 1 < scratch.symbols.len() {
             let start = scratch.symbols[i].start;
@@ -193,11 +209,24 @@ impl Tokenizer {
             return out;
         }
         let bytes = text.as_bytes();
+        let max_special = self.specials.first().map_or(0, |&id| self.tokens[id as usize].len());
         let mut pos = 0usize;
         let mut start = 0usize;
         while pos < bytes.len() {
             let mut hit = -1i32;
-            if bytes[pos] == b'<' {
+            if self.pre == PreTokenizer::TekkenNum3 {
+                // All v15 controls use [NAME] or <NAME>. Avoid a scan of 1,000
+                // special tokens at every bracket in source code or JSON.
+                if matches!(bytes[pos], b'[' | b'<') {
+                    let close = if bytes[pos] == b'[' { b']' } else { b'>' };
+                    if let Some(n) = bytes[pos..].iter().take(max_special).position(|&b| b == close) {
+                        let id = self.find(&text[pos..=pos + n]);
+                        if self.is_special(id) {
+                            hit = id;
+                        }
+                    }
+                }
+            } else if bytes[pos] == b'<' {
                 let tail = &text[pos..];
                 for &id in &self.specials {
                     let t = &self.tokens[id as usize];
@@ -235,22 +264,44 @@ impl Tokenizer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn tekken_vocab() -> Self {
+        let mut tok = Self::byte_vocab();
+        tok.pre = PreTokenizer::TekkenNum3;
+        tok.ignore_merges = true;
+        tok.types.resize(tok.tokens.len(), 1);
+        for marker in ["[MODEL_SETTINGS]", "[TOOL_CALLS]", "[/THINK]", "[THINK]", "[INST]", "[ARGS]", "</s>", "<s>"] {
+            let id = tok.tokens.len() as i32;
+            tok.tokens.push(marker.into());
+            tok.tok2id.insert(marker.into(), id);
+            tok.specials.push(id);
+            tok.types.push(3);
+        }
+        tok.eos = tok.find("</s>");
+        tok
+    }
+
     /// Raw bytes of one token (special tokens returned as their UTF-8 text).
     pub fn decode_bytes(&self, id: i32) -> Vec<u8> {
-        if id < 0 || (id as usize) >= self.tokens.len() {
-            return Vec::new();
-        }
-        let t = &self.tokens[id as usize];
+        let mut out = Vec::new();
+        self.decode_into(id, &mut out);
+        out
+    }
+
+    pub(crate) fn decode_into(&self, id: i32, out: &mut Vec<u8>) {
+        let Some(t) = self.tokens.get(id as usize) else {
+            return;
+        };
         if self.is_special(id) {
-            return t.as_bytes().to_vec();
+            out.extend_from_slice(t.as_bytes());
+            return;
         }
-        let mut out = Vec::with_capacity(t.len());
+        out.reserve(t.len());
         for ch in t.chars() {
             if let Some(b) = unicode::cpt_to_byte(ch as u32) {
                 out.push(b);
             }
         }
-        out
     }
 
     /// Lossy UTF-8 string of one token (for display / non-byte-streaming uses).
@@ -262,6 +313,23 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tekken_ranks_joined_bytes_and_distinguishes_control_tokens() {
+        let mut tok = Tokenizer::tekken_vocab();
+        for s in ["bc", "ab", "abc", "234", "123", "567"] {
+            let id = tok.tokens.len() as i32;
+            tok.tokens.push(s.into());
+            tok.tok2id.insert(s.into(), id);
+            tok.types.push(1);
+        }
+        let text = "<s>[INST]abcd1234567</s>";
+        assert_eq!(tok.encode(text, true), [
+            tok.find("<s>"), tok.find("[INST]"), tok.find("abc"), tok.find("d"),
+            tok.find("1"), tok.find("234"), tok.find("567"), tok.eos,
+        ]);
+        assert!(tok.encode(text, false).iter().all(|&id| !tok.is_special(id)));
+    }
 
     #[test]
     fn overlapping_merges_keep_leftmost_rank_and_refresh_both_neighbors() {

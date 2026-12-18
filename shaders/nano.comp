@@ -1,0 +1,54 @@
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t A, B, C, D, E; } pc;
+
+#if OP == 0
+// Each thread holds 12 entries of the stream read through the RMS reduction.
+shared float sums[16];
+void main() {
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    uint base = t * 9216u + i;
+    vec3 r = vec3(PF32(pc.B).v[0], PF32(pc.B).v[1], PF32(pc.B).v[2]);
+    float x[12], ss = 0.0;
+    [[unroll]] for (uint j = 0; j < 12; ++j) {
+        uint p = base + j * 256u;
+        x[j] = dot(r, vec3(PF32(pc.A).v[p], PF32(pc.A).v[p+3072], PF32(pc.A).v[p+6144]));
+        ss += x[j]*x[j];
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = ss;
+    barrier();
+    float inv = inversesqrt(subgroupAdd(sums[gl_SubgroupInvocationID]) / 3072.0 + 1e-5);
+    [[unroll]] for (uint j = 0; j < 12; ++j) {
+        uint k = i + j * 256u;
+        PF32(pc.D).v[t*3072u+k] = x[j] * inv * PF32(pc.C).v[k];
+    }
+}
+#elif OP == 1
+// Three in-place streams. Rows of the GGUF 3x3 matrix are output streams.
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    uint p = t * 9216u + i;
+    vec3 x = vec3(PF32(pc.A).v[p], PF32(pc.A).v[p+3072], PF32(pc.A).v[p+6144]);
+    float u = PF32(pc.D).v[t*3072u+i];
+    if (pc.E != 0ul) u += PF32(pc.E).v[t*3072u+i];
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        vec3 r = vec3(PF32(pc.B).v[3*j], PF32(pc.B).v[3*j+1], PF32(pc.B).v[3*j+2]);
+        PF32(pc.A).v[p+j*3072u] = dot(r,x) + PF32(pc.C).v[j]*u;
+    }
+}
+#elif OP == 2
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float a = 16.0 * tanh_safe(max(PF32(pc.A).v[i], 0.0) / 16.0);
+    PF32(pc.A).v[i] = a*a;
+}
+#elif OP == 3
+// MTP residual addition (C may alias A or B).
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    PF32(pc.C).v[i] = PF32(pc.A).v[i] + PF32(pc.B).v[i];
+}
+#endif

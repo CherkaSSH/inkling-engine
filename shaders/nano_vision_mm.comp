@@ -1,0 +1,51 @@
+#version 460
+// F32 patch convolution and patch merger, also used without cooperative matrices.
+// A workgroup covers 32 tokens x 32 outputs. K is a multiple of 4, not
+// necessarily 32 (a 14x14 RGB patch has 588 values).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t W, X, Y;
+    uint k, m, n, ty, stride, offset;
+} pc;
+
+vec4 weights(uint index) {
+    if (pc.ty == 0u) return PF32x4(pc.W).v[index];
+    const uvec2 w = PU32x2(pc.W).v[index];
+    if (pc.ty == 1u) return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+    return uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+}
+
+shared vec4 sx[32 * 9], sw[32 * 9];
+void main() {
+    const uint id = gl_LocalInvocationID.x;
+    const uint t0 = gl_WorkGroupID.x * 32u, r0 = gl_WorkGroupID.y * 32u;
+    const uint t = id / 16u, r = id % 16u;
+    const uint k4 = pc.k / 4u;
+    vec2 acc[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j) acc[j] = vec2(0.0);
+    for (uint k0 = 0; k0 < k4; k0 += 8u) {
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const uint row = id / 8u + i * 16u, col = id % 8u, k = k0 + col;
+            const uint dst = row * 9u + col;
+            sx[dst] = k < k4 && t0 + row < pc.n ? PF32x4(pc.X).v[(t0 + row) * k4 + k] : vec4(0.0);
+            sw[dst] = k < k4 && r0 + row < pc.m ? weights((r0 + row) * k4 + k) : vec4(0.0);
+        }
+        barrier();
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const vec4 a = sw[r * 9u + i], b = sw[(r + 16u) * 9u + i];
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                const vec4 x = sx[(t + j * 8u) * 9u + i];
+                acc[j] += vec2(dot(a, x), dot(b, x));
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint tok = t0 + t + j * 8u;
+        if (tok >= pc.n) break;
+        const uint dst = tok * pc.stride + pc.offset + r0 + r;
+        if (r0 + r < pc.m) PF32(pc.Y).v[dst] = acc[j].x;
+        if (r0 + r + 16u < pc.m) PF32(pc.Y).v[dst + 16u] = acc[j].y;
+    }
+}

@@ -1,0 +1,73 @@
+#version 460
+// Grid (head, 128-position split, query). Each subgroup owns one softmax over a
+// strided slice of that split, with 16 dimensions per lane. No dense sparse mask.
+#include "common.glsl"
+#ifdef KV_TQ
+#define TQ_CODEBOOK_ONLY
+#include "turboquant.glsl"
+#endif
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t Q, KV, IDS, PART;
+    uint pos, splits;
+} pc;
+
+void load_kv(uint row, uint lane, out vec4 v[4]) {
+#ifdef KV_TQ
+    const uvec2 words = PU32x2(pc.KV).v[row * 17u + lane];
+    const float scale = PF32(pc.KV).v[row * 34u + 32u + lane / 8u];
+    const float level = TQ_CB[lane];
+    [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+        const uint code = (words[j / 8u] >> ((j % 8u) * 4u)) & 15u;
+        v[j / 4u][j % 4u] = subgroupShuffle(level, code) * scale;
+    }
+#else
+    [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        const uvec4 words = PU32x4(pc.KV).v[row * 32u + lane * 2u + r];
+        v[2u * r] = vec4(unpackHalf2x16(words.x), unpackHalf2x16(words.y));
+        v[2u * r + 1u] = vec4(unpackHalf2x16(words.z), unpackHalf2x16(words.w));
+    }
+#endif
+}
+
+shared vec2 stats[8];
+shared vec4 numerators[8][64];
+
+void main() {
+    const uint h = gl_WorkGroupID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint begin = s * 128u, end = min(begin + 128u, pc.pos + t + 1u);
+    if (begin >= end) return;
+    vec4 query[4], acc[4];
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        query[d] = PF32x4(pc.Q).v[(t * 16u + h) * 64u + lane * 4u + d];
+        acc[d] = vec4(0.0);
+    }
+    float m = -3.402823e38, l = 0.0;
+    for (uint j = begin + sg; j < end; j += 8u) {
+        const uint p = pc.pos + t < 2048u ? j : PU32(pc.IDS).v[t * 2048u + j];
+        vec4 kv[4];
+        load_kv(p * 2u, lane, kv);
+        float dot_qk = 0.0;
+        [[unroll]] for (uint d = 0u; d < 4u; ++d) dot_qk += dot(query[d], kv[d]);
+        const float score = subgroupAdd(dot_qk) * (1.0 / 16.0);
+        const float mx = max(m, score), f = exp(m - mx), e = exp(score - mx);
+        l = l * f + e;
+        m = mx;
+        load_kv(p * 2u + 1u, lane, kv);
+        [[unroll]] for (uint d = 0u; d < 4u; ++d) acc[d] = acc[d] * f + kv[d] * e;
+    }
+    if (lane == 0u) stats[sg] = vec2(m, l);
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) numerators[sg][lane * 4u + d] = acc[d];
+    barrier();
+    const vec2 ml = lane < 8u ? stats[lane] : vec2(-3.402823e38, 0.0);
+    const float mx = subgroupMax(ml.x), f = exp(ml.x - mx), den = subgroupAdd(f * ml.y);
+    const uint base = ((t * 16u + h) * pc.splits + s) * 65u;
+    if (lane == 0u && sg == 0u) PF32x2(pc.PART).v[base * 2u] = vec2(mx, den);
+    if (sg < 4u) {
+        const uint d = sg * 16u + lane;
+        vec4 v = vec4(0.0);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) v += subgroupShuffle(f, i) * numerators[i][d];
+        PF32x4(pc.PART).v[base + 1u + d] = v;
+    }
+}

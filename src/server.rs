@@ -148,16 +148,16 @@ struct GenParams {
     stop: Vec<String>,
 }
 
-struct GenStats {
-    prompt_tokens: usize,
-    cached_tokens: usize,
-    completion_tokens: usize,
-    draft_proposed: usize,
-    draft_accepted: usize,
-    spec_steps: usize,
-    finish: String,
-    t_prompt: f64,
-    t_gen: f64,
+pub(crate) struct GenStats {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub draft_proposed: usize,
+    pub draft_accepted: usize,
+    pub spec_steps: usize,
+    pub finish: String,
+    pub t_prompt: f64,
+    pub t_gen: f64,
 }
 
 impl Default for GenStats {
@@ -177,25 +177,25 @@ impl Default for GenStats {
 }
 
 #[derive(Default)]
-struct Checkpoint {
-    len: usize, // zero marks a reusable GPU slot
-    logits: Vec<f32>,
+pub(crate) struct Checkpoint {
+    pub len: usize, // zero marks a reusable GPU slot
+    pub logits: Vec<f32>,
 }
 
 // Full-attention KV is not copied. Every live slot must be a prefix of
 // the current committed tokens. Discard descendants before branching, even
 // if a later request happens to put the same token IDs back in those cells.
-struct PromptCache {
+pub(crate) struct PromptCache {
     slots: Vec<Checkpoint>,
     limit: usize,
 }
 
 impl PromptCache {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self { slots: Vec::new(), limit }
     }
 
-    fn branch(&mut self, shared: usize) -> Option<(usize, &Checkpoint)> {
+    pub(crate) fn branch(&mut self, shared: usize) -> Option<(usize, &Checkpoint)> {
         for c in &mut self.slots {
             if c.len > shared {
                 c.len = 0;
@@ -205,7 +205,7 @@ impl PromptCache {
     }
 
     // Along one branch the shallowest boundary is also the oldest.
-    fn save(&mut self, len: usize, logits: &[f32]) -> Option<usize> {
+    pub(crate) fn save(&mut self, len: usize, logits: &[f32]) -> Option<usize> {
         if self.limit == 0 {
             return None;
         }
@@ -690,6 +690,7 @@ impl Q4Session {
 enum Session {
     Inkling(Box<InklingSession>),
     Qwen4(Box<Q4Session>),
+    Nano(Box<crate::nano::Session>),
 }
 
 impl Session {
@@ -709,6 +710,7 @@ impl Session {
         match self {
             Session::Inkling(s) => s.generate(ids, g, on_token),
             Session::Qwen4(s) => s.generate(ids, g, on_token),
+            Session::Nano(s) => s.generate(ids, &[], g.sp, g.max_tokens, on_token),
         }
     }
 }
@@ -974,6 +976,7 @@ struct Ctx {
     n_vocab: usize,
     arch: Arch,
     compact_think: bool,
+    vision: bool,
 }
 
 fn render_qwen4_chat(messages: &Value, think: bool, compact_think: bool) -> ReqResult<String> {
@@ -1011,23 +1014,31 @@ fn render_qwen4_chat(messages: &Value, think: bool, compact_think: bool) -> ReqR
 }
 
 // chat request -> (prompt text, opened_think_block)
-fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<(String, bool)> {
+fn chat_prompt(ctx: &Ctx, b: &Value) -> ReqResult<(String, bool, Vec<crate::nano::image::Image>)> {
     let mut effort = ctx.opt.effort;
     let ce = |e: crate::chat::ChatError| ReqError::Bad(e.0);
-    if let Some(v) = b.get("reasoning_effort") {
-        effort = parse_effort(v).map_err(ce)?;
-    } else if let Some(r) = b.get("reasoning").filter(|r| r.is_object())
-        && let Some(v) = r.get("effort")
-    {
+    if let Some(v) = b.get("reasoning_effort").or_else(|| b.get("reasoning")?.get("effort")) {
+        if ctx.arch == Arch::NemoChonk && v.is_string() && !matches!(v.as_str(), Some("low" | "high" | "max")) {
+            return bad("Nano reasoning_effort must be low, high or max");
+        }
         effort = parse_effort(v).map_err(ce)?;
     }
-    let messages = b.get("messages").cloned().unwrap_or(Value::Null);
+    let messages = &b["messages"];
+    if ctx.arch == Arch::NemoChonk {
+        let prompt = crate::nano::chat::render_with_format(
+            messages, field(b, "tools"), crate::nano::effort_name(effort), &b["response_format"],
+        ).map_err(ReqError::Bad)?;
+        let images = crate::nano::image::parse(messages).map_err(ReqError::Bad)?;
+        if images.is_empty() { return Ok((prompt, false, images)); }
+        if !ctx.vision { return bad("image input requires --mmproj"); }
+        let prompt = crate::nano::image::expand(&prompt, &images).map_err(ReqError::Bad)?;
+        return Ok((prompt, false, images));
+    }
     if ctx.arch == Arch::Qwen4Exp {
         let think = effort > 0.0;
-        return Ok((render_qwen4_chat(&messages, think, ctx.compact_think)?, think));
+        return Ok((render_qwen4_chat(messages, think, ctx.compact_think)?, think, vec![]));
     }
-    let tools = b.get("tools").cloned().unwrap_or(Value::Null);
-    Ok((render_chat(&messages, &tools, effort).map_err(ce)?, false))
+    Ok((render_chat(messages, &b["tools"], effort).map_err(ce)?, false, vec![]))
 }
 
 struct ChatAcc {
@@ -1145,8 +1156,8 @@ struct ChatJob {
     want_lp: bool,
     top_lp: usize,
     n_vocab: usize,
-    arch: Arch,
     think: bool,
+    images: Vec<crate::nano::image::Image>,
 }
 
 impl ChatJob {
@@ -1164,29 +1175,30 @@ impl ChatJob {
             calls: Vec::new(),
             lp_all: Vec::new(),
         };
-        let mut st = if self.arch == Arch::Qwen4Exp {
-            let mut parser = Q4OutputParser::new(&self.tok, self.think);
-            let st = s.generate(&self.ids, &self.g, |t, lg| {
-                let d = parser.push(t);
-                let lp = (self.want_lp && d.content_token && !acc.stop_hit)
-                    .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
-                acc.handle(d, false, lp, emit);
-                acc.alive && !acc.stop_hit
-            });
-            acc.handle(parser.flush(), true, None, emit);
-            st
-        } else {
-            let mut parser = OutputParser::new(&self.tok);
-            let st = s.generate(&self.ids, &self.g, |t, lg| {
-                let d = parser.push(t);
-                let lp = (self.want_lp && d.content_token && !acc.stop_hit)
-                    .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
-                acc.handle(d, false, lp, emit);
-                acc.alive && !acc.stop_hit
-            });
-            acc.handle(parser.flush(), true, None, emit);
-            st
+        let mut handle = |t, lg: &[f32], d: OutputDelta| {
+            let lp = (self.want_lp && d.content_token && !acc.stop_hit)
+                .then(|| chat_logprob_entry(&self.tok, lg, self.n_vocab, t, self.top_lp));
+            acc.handle(d, false, lp, emit);
+            acc.alive && !acc.stop_hit
         };
+        let (mut st, tail) = match &mut *s {
+            Session::Nano(nano) => {
+                let mut parser = crate::nano::chat::OutputParser::new(&self.tok);
+                let st = nano.generate(&self.ids, &self.images, self.g.sp, self.g.max_tokens, |t, lg| handle(t, lg, parser.push(t)));
+                (st, parser.flush())
+            }
+            Session::Qwen4(q) => {
+                let mut parser = Q4OutputParser::new(&self.tok, self.think);
+                let st = q.generate(&self.ids, &self.g, |t, lg| handle(t, lg, parser.push(t)));
+                (st, parser.flush())
+            }
+            Session::Inkling(i) => {
+                let mut parser = OutputParser::new(&self.tok);
+                let st = i.generate(&self.ids, &self.g, |t, lg| handle(t, lg, parser.push(t)));
+                (st, parser.flush())
+            }
+        };
+        acc.handle(tail, true, None, emit);
         if !acc.calls.is_empty() {
             st.finish = "tool_calls".to_string();
         }
@@ -1196,8 +1208,11 @@ impl ChatJob {
 
 fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
     let b = parse_body(body)?;
-    let (prompt, think) = chat_prompt(ctx, &b)?;
+    let (prompt, think, images) = chat_prompt(ctx, &b)?;
     let ids = ctx.tok.encode(&prompt, true);
+    if !images.is_empty() && ids.iter().filter(|&&id| matches!(id, 10 | 12)).count() != images.iter().map(|i| i.tokens()).sum::<usize>() {
+        return bad("image token count does not match the supplied images");
+    }
     if ids.len() >= ctx.n_ctx {
         return bad(format!("prompt is {} tokens; context is {}", ids.len(), ctx.n_ctx));
     }
@@ -1229,8 +1244,8 @@ fn handle_chat(ctx: &Ctx, body: &str) -> ReqResult<Reply> {
         want_lp,
         top_lp: top_lp as usize,
         n_vocab: ctx.n_vocab,
-        arch: ctx.arch,
         think,
+        images,
     };
 
     if !stream {
@@ -1468,7 +1483,7 @@ fn route(ctx: &Ctx, method: &Method, path: &str, body: &str) -> ReqResult<Reply>
         // llama.cpp's helper endpoint: the rendered prompt of a chat request
         (Method::Post, "/apply-template") => {
             let b = parse_body(body)?;
-            let (prompt, _) = chat_prompt(ctx, &b)?;
+            let (prompt, _, _) = chat_prompt(ctx, &b)?;
             Ok(Reply::Json(200, dump(&json!({"prompt": prompt}))))
         }
         (Method::Post, "/v1/chat/completions") => handle_chat(ctx, body),
@@ -1547,7 +1562,8 @@ fn serve_loop(
         })
     });
 
-    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch, compact_think });
+    let vision = matches!(&*lock_session(&session), Session::Nano(s) if s.has_vision());
+    let ctx = Arc::new(Ctx { session, tok, opt, n_ctx, n_vocab, arch, compact_think, vision });
     for req in server.incoming_requests() {
         let ctx = ctx.clone();
         thread::spawn(move || handle_request(&ctx, req));
@@ -1600,6 +1616,12 @@ pub fn run_server(
     }
     let idle_s = if opt.idle_unload_s >= 0 { opt.idle_unload_s } else if has_streamed { 300 } else { 0 };
     serve_loop(session, tok, opt, n_ctx, n_vocab, Arch::Inkling2Loop, false, idle_s)
+}
+
+pub(crate) fn run_server_nano(s: crate::nano::Session, tok: Tokenizer, opt: ServerOptions) -> i32 {
+    let (ctx, vocab) = (s.context(), tok.size());
+    let session = Arc::new(Mutex::new(Session::Nano(Box::new(s))));
+    serve_loop(session, Arc::new(tok), opt, ctx, vocab, Arch::NemoChonk, false, 0)
 }
 
 pub fn run_server_qwen4(

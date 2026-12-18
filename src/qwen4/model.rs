@@ -20,6 +20,7 @@ use crate::vk::VkContext;
 pub enum Arch {
     Inkling2Loop,
     Qwen4Exp,
+    NemoChonk,
 }
 
 impl Arch {
@@ -27,6 +28,7 @@ impl Arch {
         match file.get_str("general.architecture") {
             "inkling2_loop" | "inkling2" => Self::Inkling2Loop,
             "qwen4exp" => Self::Qwen4Exp,
+            "nemochonk" => Self::NemoChonk,
             a => die!("unsupported architecture {a}"),
         }
     }
@@ -556,9 +558,15 @@ fn open_shards(path: &str, ple: Option<&str>) -> Vec<GgufFile> {
         }
         return vec![first, shard];
     }
+    model_shards(first)
+}
+
+pub(crate) fn model_shards(first: GgufFile) -> Vec<GgufFile> {
+    let n = first.get_int_or("split.count", 1) as usize;
     if n <= 1 {
         return vec![first];
     }
+    let path = first.path.clone();
     let tag = format!("-00001-of-{n:05}.gguf");
     let Some(stem) = path.strip_suffix(&tag) else { die!("{path}: split GGUF, but the name does not end in {tag}") };
     let mut files = vec![first];

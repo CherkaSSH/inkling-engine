@@ -2,10 +2,12 @@
 name = "inkling"
 version = "0.1.0"
 edition = "2024"
-description = "Vulkan compute inference engine for Inkling 2 Mini (inkling2_loop)"
+description = "Vulkan compute inference engine for Inkling, Qwen and Mistral 5 Nano"
 
 [dependencies]
 ash = "0.38"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 fancy-regex = "0.14"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }

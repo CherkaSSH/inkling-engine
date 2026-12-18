@@ -1,0 +1,62 @@
+#version 460
+// One workgroup per 128 channels, then one invocation per (token, head)
+// for decay and beta. Q, K and V are step-major within each projection.
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t QKV, AB, HIST, CONV, A, DT;
+    uint64_t QV, KG, RAW;
+    uint n;
+} pc;
+
+const uint CHANNELS = 16896u;
+const uint Q = 3072u, K = 9216u, V = 4608u;
+const uint HEADS = 24u, KG = K + 4u * HEADS;
+shared float sums[2][8];
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= CHANNELS) {
+        const uint t = (c - CHANNELS) / HEADS, h = (c - CHANNELS) % HEADS;
+        if (t >= pc.n) return;
+        const uint i = t * 96u + h;
+        const float x = PF32(pc.AB).v[i] + PF32(pc.DT).v[h];
+        const float sp = x < -10.0 ? exp(x) : (x > 20.0 ? x : log(1.0 + exp(x)));
+        const float decay = exp(PF32(pc.A).v[h] * sp);
+        const vec3 b = vec3(PF32(pc.AB).v[i + 24u], PF32(pc.AB).v[i + 48u], PF32(pc.AB).v[i + 72u]);
+        PF32x4(pc.KG).v[(t * KG + K) / 4u + h] = vec4(decay, 1.0 / (1.0 + exp(-b)));
+        return;
+    }
+
+    const vec4 w = PF32x4(pc.CONV).v[c];
+    vec3 hist = vec3(PF32(pc.HIST).v[c], PF32(pc.HIST).v[CHANNELS + c], PF32(pc.HIST).v[2u * CHANNELS + c]);
+    const bool key = c >= Q && c < Q + K;
+    const uint dst = c < Q ? c : (key ? c - Q : c - K);
+    const uint stride = key ? KG : Q + V;
+    const uint64_t base = key ? pc.KG : pc.QV;
+    for (uint t = 0u; t < pc.n; ++t) {
+        const float x = PF32(pc.QKV).v[t * CHANNELS + c];
+        if (pc.RAW != 0ul) PF32(pc.RAW).v[t * CHANNELS + c] = x;
+        const float z = dot(w, vec4(hist, x));
+        hist = vec3(hist.yz, x);
+        float y = z * sigmoidf(z);
+        if (c < Q + K) {
+            // Ping-pong the partial sums so the next token cannot overwrite a
+            // value before a slower subgroup finishes this token's reduction.
+            const uint row = t & 1u;
+            const float ss = subgroupAdd(y * y);
+            if (gl_SubgroupInvocationID == 0u) sums[row][gl_SubgroupID] = ss;
+            barrier();
+            float total = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) total += sums[row][j];
+            y *= inversesqrt(total + 1e-6);
+        }
+        PF32(base).v[t * stride + dst] = y;
+    }
+    if (pc.RAW == 0ul) {
+        PF32(pc.HIST).v[c] = hist.x;
+        PF32(pc.HIST).v[CHANNELS + c] = hist.y;
+        PF32(pc.HIST).v[2u * CHANNELS + c] = hist.z;
+    }
+}

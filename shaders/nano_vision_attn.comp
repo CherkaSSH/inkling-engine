@@ -1,0 +1,142 @@
+#version 460
+// Full, bidirectional attention over all patches. Input planes are head-major
+// f16, output is token-major f32 for the current batch of queries.
+#ifdef XMX
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t QKV, Y;
+    uint n, start, rows, pad;
+} pc;
+const float scale = 0.08838834765; // 1 / sqrt(128)
+
+#ifdef XMX
+// 32 queries x 64 keys, one subgroup8 per query in the reduction phases.
+// Reuse SLM for K, QK^T, V^T, then PV. The running output stays in f32.
+shared uint query[32 * 68], tile[64 * 64], probs[32 * 36];
+#define Acc coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+
+void main() {
+    const uint id = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint h = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * 32u;
+    const uint head = h * pc.n, plane = pc.n * 16u;
+    const uint mr = (sg / 8u) * 8u, mc = (sg % 8u) * 8u;
+    for (uint i = id; i < 32u * 16u; i += 256u) {
+        const uint p = pc.start + min(t0 + i / 16u, pc.rows - 1u);
+        const uvec4 q = PU32x4(pc.QKV).v[(head + p) * 16u + i % 16u];
+        const uint dst = (i / 16u) * 68u + (i % 16u) * 4u;
+        [[unroll]] for (uint d = 0; d < 4; ++d) query[dst + d] = q[d];
+    }
+    float peak = -1e30, sum = 0.0;
+    float outv[16];
+    [[unroll]] for (uint i = 0; i < 16; ++i) outv[i] = 0.0;
+    for (uint k0 = 0; k0 < pc.n; k0 += 64u) {
+        const uint count = min(pc.n - k0, 64u);
+        for (uint i = id; i < 64u * 16u; i += 256u) {
+            const uint p = k0 + min(i / 16u, count - 1u);
+            const uvec4 k = PU32x4(pc.QKV).v[(plane + head + p) * 16u + i % 16u];
+            [[unroll]] for (uint d = 0; d < 4; ++d) tile[i * 4u + d] = k[d];
+        }
+        barrier();
+        Acc score = Acc(0.0);
+        [[dont_unroll]] for (uint d = 0; d < 64u; d += 8u) {
+            A q; B k;
+            coopMatLoad(q, query, mr * 68u + d, 68u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(k, tile, mc * 64u + d, 64u, gl_CooperativeMatrixLayoutColumnMajor);
+            score = coopMatMulAdd(q, k, score);
+        }
+        barrier();
+        coopMatStore(score, tile, mr * 64u + mc, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        vec2 scores[4];
+        float m = peak;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint col = 16u * i + 2u * lane, base = sg * 64u + col;
+            scores[i].x = col < count ? uintBitsToFloat(tile[base]) * scale : -1e30;
+            scores[i].y = col + 1u < count ? uintBitsToFloat(tile[base + 1u]) * scale : -1e30;
+            m = max(m, max(scores[i].x, scores[i].y));
+        }
+        m = subgroupMax(m);
+        const float factor = exp(peak - m);
+        float block = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const vec2 p = exp(scores[i] - m);
+            probs[sg * 36u + 8u * i + lane] = packHalf2x16(p);
+            block += p.x + p.y;
+        }
+        sum = sum * factor + subgroupAdd(block);
+        peak = m;
+        barrier();
+
+        for (uint i = id; i < 32u * 16u; i += 256u) {
+            const uint pair = i / 16u, d8 = i % 16u;
+            const uint base = 2u * plane + head + k0;
+            const uint p0 = base + min(2u * pair, count - 1u);
+            const uint p1 = base + min(2u * pair + 1u, count - 1u);
+            const uvec4 a = PU32x4(pc.QKV).v[p0 * 16u + d8];
+            const uvec4 b = PU32x4(pc.QKV).v[p1 * 16u + d8];
+            [[unroll]] for (uint d = 0; d < 4; ++d) {
+                const uint dst = (8u * d8 + 2u * d) * 32u + pair;
+                tile[dst] = (a[d] & 65535u) | (b[d] << 16);
+                tile[dst + 32u] = (a[d] >> 16) | (b[d] & 0xffff0000u);
+            }
+        }
+        barrier();
+        Acc pv[2];
+        pv[0] = Acc(0.0);
+        pv[1] = Acc(0.0);
+        [[dont_unroll]] for (uint c = 0; c < 32u; c += 8u) {
+            A p;
+            coopMatLoad(p, probs, mr * 36u + c, 36u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < 2; ++j) {
+                B v;
+                coopMatLoad(v, tile, (2u * mc + j * 8u) * 32u + c, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+                pv[j] = coopMatMulAdd(p, v, pv[j]);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < 2; ++j)
+            coopMatStore(pv[j], tile, mr * 128u + 2u * mc + j * 8u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        [[unroll]] for (uint i = 0; i < 16; ++i)
+            outv[i] = outv[i] * factor + uintBitsToFloat(tile[sg * 128u + i * 8u + lane]);
+        barrier();
+    }
+    if (t0 + sg < pc.rows) {
+        const uint dst = (t0 + sg) * 2048u + h * 128u + lane;
+        [[unroll]] for (uint i = 0; i < 16; ++i) PF32(pc.Y).v[dst + i * 8u] = outv[i] / sum;
+    }
+}
+#else
+// One subgroup16 per query, eight head dimensions per lane.
+vec4 unpack(uint a, uint b) { return vec4(unpackHalf2x16(a), unpackHalf2x16(b)); }
+void main() {
+    const uint t = gl_WorkGroupID.y * 16u + gl_SubgroupID;
+    if (t >= pc.rows) return;
+    const uint h = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    const uint base = h * pc.n, plane = pc.n * 16u;
+    const uvec4 q = PU32x4(pc.QKV).v[(base + pc.start + t) * 16u + lane];
+    const vec4 qa = unpack(q.x, q.y), qb = unpack(q.z, q.w);
+    vec4 a = vec4(0), b = vec4(0);
+    float peak = -1e30, sum = 0.0;
+    for (uint p = 0; p < pc.n; ++p) {
+        const uint src = (plane + base + p) * 16u + lane;
+        const uvec4 k = PU32x4(pc.QKV).v[src], v = PU32x4(pc.QKV).v[src + plane * 16u];
+        const float score = subgroupAdd(dot(qa, unpack(k.x, k.y)) + dot(qb, unpack(k.z, k.w))) * scale;
+        const float m = max(peak, score), factor = exp(peak - m), w = exp(score - m);
+        a = factor * a + w * unpack(v.x, v.y);
+        b = factor * b + w * unpack(v.z, v.w);
+        sum = factor * sum + w;
+        peak = m;
+    }
+    const uint dst = t * 512u + h * 32u + 2u * lane;
+    PF32x4(pc.Y).v[dst] = a / sum;
+    PF32x4(pc.Y).v[dst + 1u] = b / sum;
+}
+#endif

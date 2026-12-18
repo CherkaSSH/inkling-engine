@@ -1,0 +1,233 @@
+use super::storage::Cache;
+use crate::die;
+use crate::engine::{MvPush, ToF16Push, XmxPush, blob, lpr_for, mvq_name, tname};
+use crate::iq_grids::pack_iq_grids;
+use crate::model::GpuMat;
+use crate::shaders::find_shader;
+use crate::vk::{VkBuffer, VkContext, VkPipeline};
+use ash::vk;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// q4x.comp push block. Always clear the optional guard and snapshot fields.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct Op {
+    addr: [u64; 4],
+    shape: [u32; 4],
+    eps: f32,
+    pad: u32,
+    extra: [u64; 5],
+}
+
+pub(super) struct Graph {
+    pub vk: Arc<VkContext>,
+    cb: vk::CommandBuffer,
+    pipes: HashMap<(u32, u32), HashMap<String, VkPipeline>>,
+    names: HashMap<(u32, usize, u32, u32), Arc<str>>,
+    pub grids: u64,
+    _lut: VkBuffer,
+    packed: VkBuffer,
+    pub cache: Option<Cache>,
+    pub profile: bool,
+    timings: HashMap<String, f64>,
+    tags: Vec<String>,
+}
+
+impl Graph {
+    pub fn new(vk: &Arc<VkContext>, max_t: usize) -> Self {
+        let lut = pack_iq_grids();
+        let mut buf = vk.alloc(lut.len(), "Nano IQ tables", false);
+        buf.as_mut_slice()[..lut.len()].copy_from_slice(&lut);
+        Self {
+            vk: vk.clone(),
+            cb: vk.begin(true),
+            pipes: HashMap::new(),
+            names: HashMap::new(),
+            grids: buf.addr,
+            _lut: buf,
+            packed: vk.alloc(max_t * 12288 * 2, "Nano activation staging", false),
+            cache: None,
+            profile: false,
+            timings: HashMap::new(),
+            tags: vec![],
+        }
+    }
+
+    pub fn dispatch<P: Copy>(&mut self, name: &str, p: &P, grid: [u32; 3]) {
+        self.launch(name, 0, 16, p, grid);
+    }
+
+    pub(super) fn launch<P: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &P, grid: [u32; 3]) {
+        assert!(size_of::<P>() <= 192);
+        let pipes = self.pipes.entry((wg, sg)).or_default();
+        if !pipes.contains_key(name) {
+            let code = find_shader(name).unwrap_or_else(|| die!("missing shader {name}"));
+            let spec = if wg == 0 { &[][..] } else { std::slice::from_ref(&wg) };
+            pipes.insert(name.to_owned(), self.vk.pipeline(name, code, 192, spec, sg));
+        }
+        if self.profile && self.tags.is_empty() {
+            self.vk.timestamp(self.cb, 0, 4096);
+        }
+        self.vk.dispatch(self.cb, &pipes[name], p, grid[0], grid[1], grid[2]);
+        self.vk.barrier(self.cb);
+        if self.profile && self.tags.len() < 4095 {
+            self.tags.push(name.to_string());
+            self.vk.timestamp(self.cb, self.tags.len() as u32, 0);
+        }
+    }
+
+    pub fn sync(&mut self) {
+        self.vk.end(self.cb);
+        self.vk.submit_wait(self.cb);
+        self.vk.free_cmd(self.cb);
+        self.cb = self.vk.begin(true);
+        if !self.tags.is_empty() {
+            let ts = self.vk.read_timestamps((self.tags.len() + 1) as u32);
+            for (name, t) in self.tags.drain(..).zip(ts.windows(2)) {
+                *self.timings.entry(name).or_default() += t[1] - t[0];
+            }
+        }
+    }
+
+    pub fn report(&self) {
+        let mut times: Vec<_> = self.timings.iter().collect();
+        times.sort_by(|a, b| b.1.total_cmp(a.1));
+        for (name, ms) in times {
+            eprintln!("{name:36} {ms:9.3} ms");
+        }
+        if let Some(c) = &self.cache {
+            eprintln!("expert hits {} misses {}", c.hits, c.misses);
+        }
+    }
+
+    pub fn stream(&mut self, slots: u64, ids: &VkBuffer, n: usize) {
+        self.sync();
+        self.cache.as_mut().unwrap().load(slots, ids.as_u32_slice(n * 10));
+    }
+
+    pub fn copy(&mut self, src: &VkBuffer, off: usize, dst: &VkBuffer, to: usize, bytes: usize) {
+        assert!(off + bytes <= src.size && to + bytes <= dst.size);
+        let region = vk::BufferCopy::default().src_offset(off as u64).dst_offset(to as u64).size(bytes as u64);
+        self.vk.barrier_full(self.cb);
+        // SAFETY: both ranges are live and disjoint, and the barriers order compute and transfer.
+        unsafe {
+            self.vk.device().cmd_copy_buffer(self.cb, src.buf, dst.buf, &[region]);
+        }
+        self.vk.barrier_full(self.cb);
+    }
+
+    pub fn op(&mut self, name: &str, addr: [u64; 4], shape: [u32; 4], grid: [u32; 3]) {
+        self.dispatch(name, &Op { addr, shape, eps: 1e-5, ..Default::default() }, grid);
+    }
+
+    pub fn rms(&mut self, x: u64, w: u64, y: u64, k: u32, n: usize) {
+        self.op("q4x_rms", [x, w, y, 0], [k; 4], [1, n as u32, 1]);
+    }
+
+    pub fn quant(&mut self, x: u64, k: usize, n: usize) -> u64 {
+        let q = self.packed.addr;
+        let k = k as u32;
+        self.op("q4x_quant", [x, q, 0, 0], [k, k, blob(k), 0], [k.div_ceil(8192), n as u32, 1]);
+        q
+    }
+
+    pub fn project(&mut self, w: GpuMat, x: u64, y: u64, n: usize) {
+        self.stack(std::slice::from_ref(&w), x, y, n);
+    }
+
+    pub fn stack(&mut self, parts: &[GpuMat], x: u64, y: u64, n: usize) {
+        self.projections(&[(parts, y)], x, n);
+    }
+
+    /// Convert one activation once for all projections consuming it.
+    pub fn projections(&mut self, groups: &[(&[GpuMat], u64)], x: u64, n: usize) {
+        let k = groups[0].0[0].k;
+        let xmx = n > 64 && self.vk.has_coopmat;
+        let q = if xmx {
+            let p = ToF16Push { x, y: self.packed.addr, n8: n as u32 * k / 8, pad: 0 };
+            self.dispatch("to_f16", &p, [p.n8.div_ceil(256), 1, 1]);
+            p.y
+        } else {
+            self.quant(x, k as usize, n)
+        };
+        for &(parts, y) in groups {
+            let stride = parts.iter().map(|w| w.m).sum();
+            let mut off = 0;
+            for &w in parts {
+                debug_assert_eq!(k, w.k);
+                let nt = match n {
+                    1 => 1,
+                    2..=4 => 4,
+                    5 => 5,
+                    _ if xmx => 0,
+                    _ => 8,
+                };
+                let lpr = if w.m <= 512 && k.is_multiple_of(512) { 16 } else { lpr_for(w.ty, k) };
+                let r = if n == 1 && w.m > 512 { 2 } else { 1 };
+                let name = self
+                    .names
+                    .entry((w.ty, nt, lpr, r))
+                    .or_insert_with(|| {
+                        if xmx { format!("mm_dense_{}", tname(w.ty)) } else { mvq_name(w.ty, nt, 0, lpr, r) }.into()
+                    })
+                    .clone();
+                if xmx {
+                    let p = XmxPush {
+                        wq: w.q,
+                        ws: w.s,
+                        wh: w.h,
+                        wg: self.grids,
+                        x: q,
+                        y,
+                        k,
+                        m: w.m,
+                        blk_row: w.blk_row,
+                        ntok: n as u32,
+                        xstride: k,
+                        ystride: stride,
+                        yoff: off,
+                        r_begin: 0,
+                    };
+                    self.launch(&name, 0, 8, &p, [(n as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+                } else {
+                    let p = MvPush {
+                        wq: w.q,
+                        ws: w.s,
+                        wh: w.h,
+                        wg: self.grids,
+                        x0: q,
+                        x1: q,
+                        x2: q,
+                        y,
+                        k,
+                        m: w.m,
+                        b1: w.m,
+                        b2: w.m,
+                        xstride: blob(k),
+                        ystride: stride,
+                        blk_row: w.blk_row,
+                        yoff: off,
+                        ntok: n as u32,
+                        ..Default::default()
+                    };
+                    let wg = if w.m <= 512 {
+                        32
+                    } else if n == 1 {
+                        256
+                    } else {
+                        64
+                    };
+                    self.launch(&name, wg, 16, &p, [w.m.div_ceil(wg / lpr * r), 1, 1]);
+                }
+                off += w.m;
+            }
+        }
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        self.vk.free_cmd(self.cb);
+    }
+}

@@ -32,7 +32,7 @@ fn usage() {
         "usage: inkling [options]\n\
   -P, --preset N       apply named preset from presets.toml (--presets to list)\n\
   --preset-file FILE   load presets from FILE instead of presets.toml\n\
-  -m PATH              model GGUF (auto-detects Inkling-2-Mini or Qwen3.8-Flash-Next; default {K_DEFAULT_MODEL})\n\
+  -m PATH              model GGUF (Inkling, Qwen or Mistral 5 Nano; default {K_DEFAULT_MODEL})\n\
   -p TEXT              prompt (chat-formatted unless --raw)\n\
   -f FILE              read prompt from file\n\
   -i              interactive chat\n\
@@ -40,7 +40,9 @@ fn usage() {
   -c N            context size (default 16384)\n\
   --temp T        temperature (default 1.0, 0 = greedy)\n\
   --top-k K / --top-p P / --min-p P / --seed S\n\
-  --effort E      thinking effort 0..0.99 (default 0.9)\n\
+  --effort E      thinking effort 0..0.99 (default 0.9); Nano: low, high (default) or max\n\
+  --mmproj FILE   Nano Pixtral vision projector; --image FILE adds a PNG or JPEG\n\
+  --mtp FILE      Nano or Qwen MTP sidecar; --draft 0 skips the draft head\n\
   --raw           feed the prompt as-is (special tokens parsed)\n\
   --bench         benchmark: --pp N prompt tokens, --tg N generated tokens\n\
   --logits FILE   write last-token logits of the prompt (f32) and exit\n\
@@ -274,10 +276,16 @@ fn real_main() -> i32 {
         && let Some(p) = argv.get(i + 1)
     {
         let path = expand(p);
-        if std::path::Path::new(&path).exists()
-            && Arch::of(&inkling::gguf::GgufFile::open(&path)) == Arch::Qwen4Exp
-        {
-            return inkling::qwen4::cli::run(&argv, &path);
+        if std::path::Path::new(&path).exists() {
+            let file = GgufFile::open(&path);
+            match Arch::of(&file) {
+                Arch::NemoChonk => return inkling::nano::run(&argv, file),
+                Arch::Qwen4Exp => {
+                    drop(file);
+                    return inkling::qwen4::cli::run(&argv, &path);
+                }
+                Arch::Inkling2Loop => {}
+            }
         }
     }
     let argc = argv.len();

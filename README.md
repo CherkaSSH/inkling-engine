@@ -1,6 +1,6 @@
 # inkling
 
-A from-scratch inference engine for **Inkling 2 Mini** (GGUF arch `inkling2_loop`) specialised for one machine:
+A from-scratch inference engine for **Inkling 2 Mini**, **Qwen4** and **Mistral 5 Nano** specialised for one machine:
 Intel Core Ultra 7 255H with the Arc 140T iGPU (Xe-LPG+, Vulkan via Mesa ANV), 32 GB LPDDR5X, NixOS.
 Everything runs on the iGPU through Vulkan compute; the CPU only tokenizes, looks up embeddings and samples.
 
@@ -31,6 +31,27 @@ and 18.3 tok/s (IQ3_S) against 16.3 for `inkling-mixed`, with 9.8 and 11.2 GiB p
 Other supported types include Q4_K, Q6_K, Q8_0, Q5_0, Q2_0 and IQ1_S. Tested files:
 `lmstudio-community/Inkling-2-Mini-Q4_K_M.gguf` (16.0 GiB on GPU) and `AtomicChat/Inkling-2-Mini-AD-IQ1_S.gguf`
 (6.2 GiB on GPU).
+
+### Mistral 5 Nano Preview
+
+Use a `nemochonk` GGUF. The `nano` presets expect the 23.9 GB
+[AtomicChat IQ1_S](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
+under `~/models/NemoChonk-Nano-95B-A7B-GGUF/`, preserving the download's subdirectory.
+The [model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) covers licensing and sampling.
+
+```sh
+hf download AtomicChat/NemoChonk-Nano-95B-A7B-GGUF --include '*IQ1_S/*.gguf' --local-dir ~/models/NemoChonk-Nano-95B-A7B-GGUF
+inkling -P nano --effort low -p 'Explain why the sky is blue.' -n 256
+inkling -P nano-plain --bench --pp 128 --tg 32
+inkling -P nano --serve 8080 --mem 20G
+inkling -m model.gguf --mmproj mmproj-BF16.gguf --image page.png -p 'Transcribe this page.'
+```
+
+- `nano` tries prompt lookup. `nano-plain` disables drafting. `nano-fast` also requantizes Q8_0/Q6_K attention projections to Q4_K and uses TQ4 KV. Both changes are lossy.
+- The [ggml-org builds](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) include an MTP layer. For a target without it, pass a matching [sidecar](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) with `--mtp FILE`. `--draft 0` skips it. Otherwise `--draft N` allows up to seven proposals, three by default. `--draft-conf`, `--draft-vocab`, `--draft-auto` and `--suffix` can reduce drafting work. The target samples every emitted token.
+- The loader keeps expert layers resident when they fit and streams the rest through an SSD cache. `--stream MiB` explicitly streams all routed experts. The cache must fit one complete expert layer. `--no-stream` fails if the model won't fit. SSD misses can dominate generation on 32 GB machines.
+- `--effort low|high|max` defaults to `high`. The server accepts `reasoning_effort`, tool calls and `response_format` in the prompt. A requested schema guides the model, it does not constrain decoding. `--raw` and raw completions never insert a BOS. Use `--tokens` to inspect the exact input.
+- With a matching Pixtral `--mmproj`, chat requests accept PNG/JPEG `image_url` parts as base64 data URLs. The server does not fetch remote URLs or read client-supplied paths. Image requests only reuse cached text preceding the first image.
 
 ### Drafting and long prompts
 
@@ -74,7 +95,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `reasoning_effort` (a level
   name or 0..0.99), `tools` / `tool_calls` / `tool` messages. The reply's thinking is returned as
   `reasoning_content`; tool calls as `tool_calls` with `finish_reason: "tool_calls"`. Not supported: `n > 1`,
-  logprobs, images.
+  images without a Nano vision projector.
 - **Prompt caching.** Both engines reuse extensions of the current sequence and save prompt boundaries.
   `--cache-slots N` keeps up to N checkpoints on the current conversation branch (default 1, 0 disables snapshots).
   Regenerating a reply or omitting previous reasoning can reuse a saved prompt. Changing its prefix invalidates it.

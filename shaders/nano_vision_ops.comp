@@ -1,0 +1,34 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t X, Y, unused0, unused1;
+    uint op, width, start, pad;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (pc.op == 0u) {
+        // RGB pixels -> conv2d im2col, contiguous (channel, y, x) per patch.
+        if (i >= 588u) return;
+        const uint p = pc.start + t;
+        const uint y = (p / pc.width) * 14u + (i / 14u) % 14u;
+        const uint x = (p % pc.width) * 14u + i % 14u;
+        PF32(pc.Y).v[t * 588u + i] = PF32(pc.X).v[(y * pc.width * 14u + x) * 3u + i / 196u];
+    } else if (pc.op == 1u) {
+        const uint j = t * 512u + i;
+        PF32x4(pc.Y).v[j] += PF32x4(pc.X).v[j];
+    } else if (pc.op == 2u) {
+        // Torch unfold: each channel's four neighbors are adjacent, x fastest.
+        const uint p = pc.start + t;
+        const uint left = (p / (pc.width / 2u)) * 2u * pc.width + (p % (pc.width / 2u)) * 2u;
+        const uint a = left * 2048u + i, b = a + pc.width * 2048u;
+        PF32x4(pc.Y).v[t * 2048u + i] = vec4(PF32(pc.X).v[a], PF32(pc.X).v[a + 2048u],
+                                             PF32(pc.X).v[b], PF32(pc.X).v[b + 2048u]);
+    } else {
+        // ggml_gelu in the multimodal projector uses the tanh approximation.
+        const uint j = t * 3072u + i;
+        const float v = PF32(pc.X).v[j];
+        PF32(pc.Y).v[j] = 0.5 * v * (1.0 + tanh_safe(0.7978845608 * v * (1.0 + 0.044715 * v * v)));
+    }
+}

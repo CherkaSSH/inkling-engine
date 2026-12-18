@@ -1,0 +1,44 @@
+#version 460
+// Grid (ceil(stride/32), ceil(n/4)). Reuse each F16 key for up to four query tokens.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t Q, K, W, SCORES;
+    uint pos, stride, n, pad;
+} pc;
+
+shared vec4 queries[4][4][32];
+shared vec4 weights[4];
+
+// Signed float -> monotonically ordered unsigned key for radix selection. Treat both zeros alike.
+uint ordered(float x) {
+    uint bits = floatBitsToUint(x);
+    if ((bits << 1) == 0u) bits = 0u;
+    return bits ^ ((bits >> 31) != 0u ? 0xffffffffu : 0x80000000u);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+    const uint t0 = gl_WorkGroupID.y * 4u, nq = min(pc.n - t0, 4u);
+    for (uint i = tid; i < nq * 128u; i += 256u)
+        queries[i / 128u][(i / 32u) % 4u][i % 32u] = PF32x4(pc.Q).v[t0 * 128u + i];
+    if (tid < nq) weights[tid] = PF32x4(pc.W).v[t0 + tid] * inversesqrt(512.0);
+    barrier();
+
+    for (uint j = 0u; j < 32u; j += 16u) {
+        const uint p = gl_WorkGroupID.x * 32u + gl_SubgroupID + j;
+        if (p >= pc.pos + t0 + nq) break;
+        const uvec4 data = PU32x4(pc.K).v[p * 16u + lane];
+        const vec4 k0 = vec4(unpackHalf2x16(data.x), unpackHalf2x16(data.y));
+        const vec4 k1 = vec4(unpackHalf2x16(data.z), unpackHalf2x16(data.w));
+        for (uint u = 0u; u < nq; ++u) {
+            if (p > pc.pos + t0 + u) continue;
+            vec4 dots;
+            [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                dots[h] = dot(k0, queries[u][h][2u * lane]) + dot(k1, queries[u][h][2u * lane + 1u]);
+            }
+            const vec4 positive = max(subgroupAdd(dots), vec4(0.0));
+            if (lane == 0u) PU32(pc.SCORES).v[(t0 + u) * pc.stride + p] = ordered(dot(positive, weights[u]));
+        }
+    }
+}

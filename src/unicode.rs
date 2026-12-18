@@ -1,4 +1,4 @@
-// Pure-Rust GPT-2 byte-level BPE mapping and GPT-4o pre-tokenizer regex splitter.
+// GPT-2 byte mapping and GGUF BPE pre-tokenizers.
 use std::sync::LazyLock;
 
 use fancy_regex::Regex;
@@ -14,11 +14,19 @@ const QWEN35_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL
 static QWEN35_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(QWEN35_PATTERN).expect("invalid Qwen3.5 pre-tokenizer regex"));
 
+// NemoChonk tekken.json, v15. Match an entire number here and group it from
+// the right below: the original lookahead rescans the suffix for every triple.
+const TEKKEN_NUM3_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+static TEKKEN_NUM3_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(TEKKEN_NUM3_PATTERN).expect("invalid Tekken pre-tokenizer regex"));
+
 /// Pre-tokenizer regex, from the GGUF `tokenizer.ggml.pre`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreTokenizer {
     Gpt4o,
     Qwen35,
+    TekkenNum3,
 }
 
 struct ByteMaps {
@@ -99,6 +107,7 @@ pub(crate) fn for_each_piece<'a>(text: &'a str, pre: PreTokenizer, mut emit: imp
     let re: &Regex = match pre {
         PreTokenizer::Gpt4o => &GPT4O_RE,
         PreTokenizer::Qwen35 => &QWEN35_RE,
+        PreTokenizer::TekkenNum3 => &TEKKEN_NUM3_RE,
     };
     let mut pos = 0;
     while pos < text.len() {
@@ -110,12 +119,35 @@ pub(crate) fn for_each_piece<'a>(text: &'a str, pre: PreTokenizer, mut emit: imp
             emit(&text[pos..m.start()]);
         }
         if m.end() > m.start() {
-            emit(m.as_str());
+            let piece = m.as_str();
+            let mut start = 0;
+            if pre == PreTokenizer::TekkenNum3 && piece.starts_with(char::is_numeric) {
+                let digits = piece.chars().count();
+                for (i, (byte, _)) in piece.char_indices().enumerate().skip(1) {
+                    if (digits - i) % 3 == 0 {
+                        emit(&piece[start..byte]);
+                        start = byte;
+                    }
+                }
+            }
+            emit(&piece[start..]);
             pos = m.end();
         } else {
             let next = pos + text[pos..].chars().next().unwrap().len_utf8();
             emit(&text[pos..next]);
             pos = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tekken_groups_numbers_from_the_right_and_splits_contractions() {
+        let mut pieces = Vec::new();
+        for_each_piece("I'm ÉlÈve1234567.٠١٢٣Ⅳ!", PreTokenizer::TekkenNum3, |p| pieces.push(p));
+        assert_eq!(pieces, ["I", "'m", " Él", "Ève", "1", "234", "567", ".", "٠١", "٢٣Ⅳ", "!"]);
     }
 }

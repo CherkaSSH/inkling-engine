@@ -1,0 +1,125 @@
+#version 460
+// Select 2048 highest scores, breaking ties in favor of earlier positions. Emit cache
+// indices in position order. Each query owns only the prefix through its own position.
+// Short rows use one workgroup (phase 0); long rows distribute each histogram and the
+// final compaction across chunks, with one cross-chunk reduction per radix byte.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t SCORES, IDS, TMP;
+    uint pos, stride, chunks, phase, shift, pad;
+} pc;
+
+shared uint bins[256];
+shared uvec2 totals[16];
+shared uvec2 next;
+
+// A workgroup exclusive scan, in subgroup/lane order.
+uvec2 scan(uvec2 c) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uvec2 pre = subgroupExclusiveAdd(c);
+    if (lane == 15u) totals[gl_SubgroupID] = pre + c;
+    barrier();
+    const uvec2 offsets = subgroupExclusiveAdd(totals[lane]);
+    const uvec2 result = pre + subgroupShuffle(offsets, gl_SubgroupID);
+    barrier();
+    return result;
+}
+
+void main() {
+    const uint tid = gl_SubgroupID * 16u + gl_SubgroupInvocationID;
+    const uint t = gl_WorkGroupID.y, chunk = gl_WorkGroupID.x;
+    const uint start = chunk * 4096u, visible = pc.pos + t + 1u;
+    const uint end = pc.chunks == 1u ? visible : min(visible, start + 4096u);
+    const uint tmp = t * (2u + pc.chunks * 259u);
+    const uint hist = tmp + 2u + 257u * chunk;
+    const uint off = tmp + 2u + 257u * pc.chunks;
+    PU32 scores = PU32(pc.SCORES + uint64_t(t * pc.stride) * 4ul);
+    PU32 aux = PU32(pc.TMP);
+    uint prefix = 0u, need = 2048u;
+    if (pc.phase != 0u && pc.shift != 24u) {
+        if (tid == 0u) next = uvec2(aux.v[tmp], aux.v[tmp + 1u]);
+        barrier();
+        prefix = next.x;
+        need = next.y;
+    }
+    if (pc.phase != 3u) {
+        for (uint shift = pc.shift; ; shift -= 8u) {
+            uint count;
+            if (pc.phase == 2u) {
+                count = 0u;
+                for (uint i = 0u; i < pc.chunks; ++i) count += aux.v[hist + 257u * i + (255u - tid)];
+            } else {
+                bins[tid] = 0u;
+                barrier();
+                const uint mask = ~(0xffffffffu >> (24u - shift));
+                uint greater = 0u;
+                for (uint j = start + tid; j < end; j += 256u) {
+                    const uint key = scores.v[j];
+                    if ((key & mask) == prefix) atomicAdd(bins[(key >> shift) & 255u], 1u);
+                    if (shift == 0u && (key & mask) > prefix) ++greater;
+                }
+                barrier();
+                if (pc.phase == 1u) {
+                    aux.v[hist + tid] = bins[tid];
+                    if (shift == 0u) {
+                        const uint n = scan(uvec2(greater, 0u)).x + greater;
+                        if (tid == 255u) aux.v[hist + 256u] = n;
+                    }
+                    return;
+                }
+                count = bins[255u - tid];
+            }
+            const uint above = scan(uvec2(count, 0u)).x;
+            if (above < need && above + count >= need)
+                next = uvec2(prefix | ((255u - tid) << shift), need - above);
+            barrier();
+            prefix = next.x;
+            need = next.y;
+            if (pc.phase == 2u) {
+                if (tid == 0u) {
+                    aux.v[tmp] = prefix;
+                    aux.v[tmp + 1u] = need;
+                }
+                if (shift == 0u) {
+                    // Count each chunk's scores above and equal to the exact cutoff.
+                    uvec2 c = uvec2(0u);
+                    if (tid < pc.chunks) {
+                        const uint base = hist + 257u * tid, cutoff = prefix & 255u;
+                        c.y = aux.v[base + cutoff];
+                        for (uint b = cutoff + 1u; b <= 256u; ++b) c.x += aux.v[base + b];
+                    }
+                    const uvec2 pre = scan(c);
+                    if (tid < pc.chunks) {
+                        aux.v[off + 2u * tid] = pre.x;
+                        aux.v[off + 2u * tid + 1u] = pre.y;
+                    }
+                }
+                return;
+            }
+            if (shift == 0u) break;
+        }
+    }
+
+    uvec2 base = uvec2(0u);
+    if (pc.phase == 3u) base = uvec2(aux.v[off + 2u * chunk], aux.v[off + 2u * chunk + 1u]);
+    for (uint tile = start; tile < end; tile += 1024u) {
+        const uint j = tile + 4u * tid;
+        uvec2 count = uvec2(0u);
+        uvec4 keys;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            keys[i] = j + i < end ? scores.v[j + i] : 0u;
+            count += uvec2(keys[i] > prefix, keys[i] == prefix);
+        }
+        uvec2 pre = base + scan(count);
+        if (tid == 255u) next = pre + count;
+        barrier();
+        base = next;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            if (keys[i] > prefix || (keys[i] == prefix && pre.y < need)) {
+                PU32(pc.IDS).v[t * 2048u + pre.x + min(pre.y, need)] = j + i;
+                pre += uvec2(keys[i] > prefix, keys[i] == prefix);
+            }
+        }
+    }
+}

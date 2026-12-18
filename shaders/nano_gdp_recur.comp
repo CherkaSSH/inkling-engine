@@ -1,0 +1,64 @@
+#version 460
+// One subgroup per column of the 128 x 64 state. Keep its eight elements
+// per lane in registers across the three updates and across all tokens.
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t HIST, STATE, QV, KG, OUT, RAW, DELTA;
+    uint n, mode;  // 0 forward, 1 verify without writing state, 2 commit prefix
+} pc;
+
+const uint CHANNELS = 16896u;
+const uint Q = 3072u, K = 9216u, V = 4608u;
+const uint KG = K + 96u;
+
+void main() {
+    const bool commit = pc.mode == 2u;
+    const uint c = gl_GlobalInvocationID.x;
+    if (commit && c < CHANNELS) {
+        // Slide each history column independently. For n < 3, keep the
+        // remaining old rows in order before appending the accepted inputs.
+        for (uint i = 0u; i < 3u; ++i) {
+            const uint s = pc.n + i;
+            const float x = s < 3u ? PF32(pc.HIST).v[s * CHANNELS + c] : PF32(pc.RAW).v[(s - 3u) * CHANNELS + c];
+            PF32(pc.HIST).v[i * CHANNELS + c] = x;
+        }
+    }
+
+    const uint col = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint h = col / 64u, lane = gl_SubgroupInvocationID;
+    const uint s = col * 32u + lane;
+    vec4 lo = PF32x4(pc.STATE).v[s];
+    vec4 hi = PF32x4(pc.STATE).v[s + 16u];
+    for (uint t = 0u; t < pc.n; ++t) {
+        const vec4 gates = PF32x4(pc.KG).v[(t * KG + K) / 4u + h];
+        lo *= gates.x;
+        hi *= gates.x;
+        [[unroll]] for (uint r = 0u; r < 3u; ++r) {
+            const uint k = (t * KG + r * Q) / 4u + h * 32u + lane;
+            const vec4 k0 = PF32x4(pc.KG).v[k], k1 = PF32x4(pc.KG).v[k + 16u];
+            const uint j = r * 1536u + col;
+            float delta;
+            if (commit) {
+                delta = PF32(pc.DELTA).v[t * V + j];
+            } else {
+                const float v = PF32(pc.QV).v[t * (Q + V) + Q + j];
+                delta = (v - subgroupAdd(dot(lo, k0) + dot(hi, k1))) * gates[r + 1u];
+                if (pc.mode == 1u && lane == 0u) PF32(pc.DELTA).v[t * V + j] = delta;
+            }
+            lo = fma(k0, vec4(delta), lo);
+            hi = fma(k1, vec4(delta), hi);
+        }
+        if (!commit) {
+            const uint q = t * ((Q + V) / 4u) + h * 32u + lane;
+            const vec4 q0 = PF32x4(pc.QV).v[q], q1 = PF32x4(pc.QV).v[q + 16u];
+            const float y = subgroupAdd(dot(lo, q0) + dot(hi, q1)) * inversesqrt(128.0);
+            if (lane == 0u) PF32(pc.OUT).v[t * 1536u + col] = y;
+        }
+    }
+    if (pc.mode != 1u) {
+        PF32x4(pc.STATE).v[s] = lo;
+        PF32x4(pc.STATE).v[s + 16u] = hi;
+    }
+}

@@ -112,6 +112,8 @@ fn collect_variants() -> Vec<Variant> {
             );
         }
         add(format!("mm_dense_{t}"), "mm_xmx.comp", vec![format!("-DTYPE_{t}")]);
+        add(format!("nano_moe_up_{t}"), "nano_moe.comp", vec![format!("-DTYPE_{t}"), "-DUP".into()]);
+        add(format!("nano_moe_down_{t}"), "nano_moe.comp", vec![format!("-DTYPE_{t}")]);
         add(format!("moe_gu_xmx_{t}"), "moe_gu_xmx.comp", vec![format!("-DTYPE_{t}")]);
         add(format!("moe_gu_xmx_silu_{t}"), "moe_gu_xmx.comp", vec![format!("-DTYPE_{t}"), "-DACT_SILU".into()]);
         add(format!("moe_down_xmx_{t}"), "moe_down_xmx.comp", vec![format!("-DTYPE_{t}")]);
@@ -205,6 +207,28 @@ fn collect_variants() -> Vec<Variant> {
     for p in 0..4 {
         add(format!("dspark_markov_p{p}"), "dspark_markov_sample.comp", vec![format!("-DPHASE={p}")]);
     }
+
+    for (i, op) in ["read", "write", "relu2", "pair"].iter().enumerate() {
+        add(format!("nano_{op}"), "nano.comp", vec![format!("-DOP={i}")]);
+    }
+    add("nano_moe_topk".into(), "nano_moe_topk.comp", vec![]);
+    add("nano_moe_up_MXFP4".into(), "nano_moe.comp", vec!["-DTYPE_MXFP4".into(), "-DUP".into()]);
+    add("nano_moe_down_MXFP4".into(), "nano_moe.comp", vec!["-DTYPE_MXFP4".into()]);
+    add("nano_gdp_conv".into(), "nano_gdp_conv.comp", vec![]);
+    add("nano_gdp_recur".into(), "nano_gdp_recur.comp", vec![]);
+    add("nano_gdp_norm".into(), "nano_gdp_norm.comp", vec![]);
+    add("nano_attn_norm".into(), "nano_attn_norm.comp", vec![]);
+    add("nano_attn_score".into(), "nano_attn_score.comp", vec![]);
+    add("nano_attn_topk".into(), "nano_attn_topk.comp", vec![]);
+    add("nano_attn_cache".into(), "nano_attn_cache.comp", vec![]);
+    add("nano_attn_merge".into(), "nano_attn_cache.comp", vec!["-DMERGE".into()]);
+    add("nano_attn_f16".into(), "nano_attn.comp", vec![]);
+    add("nano_attn_tq4".into(), "nano_attn.comp", vec!["-DKV_TQ=4".into()]);
+    add("nano_vision_mm".into(), "nano_vision_mm.comp", vec![]);
+    add("nano_vision_ops".into(), "nano_vision_ops.comp", vec![]);
+    add("nano_vision_rope".into(), "nano_vision_rope.comp", vec![]);
+    add("nano_vision_attn".into(), "nano_vision_attn.comp", vec![]);
+    add("nano_vision_attn_xmx".into(), "nano_vision_attn.comp", vec!["-DXMX".into()]);
 
     // qwen4exp element-wise kernels
     let q4x_ops = [

@@ -1,0 +1,17 @@
+#version 460
+// Mamba2 gate precedes RMSNorm. One 16-lane subgroup per 64-value head.
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t OUT, GATE, NORM;
+} pc;
+
+void main() {
+    const uint j = gl_WorkGroupID.x * 128u + gl_SubgroupID * 16u + gl_SubgroupInvocationID;
+    const uint i = gl_WorkGroupID.y * (1536u / 4u) + j;
+    const vec4 gate = PF32x4(pc.GATE).v[i];
+    const vec4 y = PF32x4(pc.OUT).v[i] * (gate / (1.0 + exp(-gate)));
+    const float inv = inversesqrt(subgroupAdd(dot(y, y)) / 64.0 + 1e-5);
+    PF32x4(pc.OUT).v[i] = (y * inv) * PF32x4(pc.NORM).v[j];
+}

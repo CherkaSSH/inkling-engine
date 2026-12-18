@@ -9,7 +9,7 @@ use ash::vk as avk;
 use crate::die;
 use crate::gguf::{
     T_BF16, T_F16, T_IQ1_M, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_S, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS,
-    T_NVFP4, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
+    T_MXFP4, T_NVFP4, T_Q2_0, T_Q2_K, T_Q4_K, T_Q5_0, T_Q5_K, T_Q6_K, T_Q8_0,
 };
 use crate::model::{GpuMat, HParams, Model};
 use crate::shaders::find_shader;
@@ -283,6 +283,7 @@ pub(crate) fn tname(t: u32) -> &'static str {
         T_IQ3_S => "IQ3_S",
         T_IQ4_NL => "IQ4_NL",
         T_IQ4_XS => "IQ4_XS",
+        T_MXFP4 => "MXFP4",
         T_NVFP4 => "NVFP4",
         T_BF16 => "BF16",
         T_F16 => "F16",
@@ -300,7 +301,7 @@ pub(crate) fn moe_tname(w: &GpuMat) -> &'static str {
 /// elements per integer-dot unit (shaders/quantq.glsl)
 pub(crate) fn unit_of(t: u32) -> u32 {
     match t {
-        T_Q4_K | T_Q5_K | T_IQ4_NL | T_IQ4_XS | T_Q2_K | T_Q8_0 | T_Q5_0 | T_IQ2_XXS | T_IQ3_XXS | T_IQ3_S => 32,
+        T_Q4_K | T_Q5_K | T_IQ4_NL | T_IQ4_XS | T_Q2_K | T_Q8_0 | T_Q5_0 | T_IQ2_XXS | T_IQ3_XXS | T_IQ3_S | T_MXFP4 => 32,
         T_Q6_K | T_Q2_0 | T_IQ1_S | T_IQ1_M | T_IQ2_XS | T_IQ2_S | T_NVFP4 | T_BF16 | T_F16 => 16,
         _ => die!("no integer-dot kernel for type {t}"),
     }

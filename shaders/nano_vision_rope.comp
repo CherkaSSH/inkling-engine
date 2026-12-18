@@ -1,0 +1,27 @@
+#version 460
+// Rotate adjacent Q/K pairs. The first 64 dimensions use the row and even
+// frequency indices, the other 64 use the column and odd indices.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t X, QKV;
+    uint n, width, start, pad;
+} pc;
+
+vec2 rotate(vec2 v, vec2 cs) {
+    return v * cs.x + vec2(-v.y, v.x) * cs.y;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, p = t + pc.start;
+    const uint pair = i % 64u, h = i / 64u;
+    const uint pos = pair < 32u ? p / pc.width : p % pc.width;
+    const uint freq = 2u * (pair % 32u) + pair / 32u;
+    const float angle = float(pos) * pow(10000.0, -float(freq) / 64.0);
+    const vec2 cs = vec2(cos(angle), sin(angle));
+    const uint src = t * 3072u + i;
+    const uint dst = (h * pc.n + p) * 64u + pair, plane = pc.n * 1024u;
+    PU32(pc.QKV).v[dst] = packHalf2x16(rotate(PF32x2(pc.X).v[src], cs));
+    PU32(pc.QKV).v[dst + plane] = packHalf2x16(rotate(PF32x2(pc.X).v[src + 1024u], cs));
+    PU32(pc.QKV).v[dst + 2u * plane] = packHalf2x16(PF32x2(pc.X).v[src + 2048u]);
+}

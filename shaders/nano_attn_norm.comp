@@ -1,0 +1,37 @@
+#version 460
+// Indexer LayerNorm: projected K -> F16 cache, or normalized residual -> Q projection input.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t X, W, B, Y;
+    uint dim, pos;
+} pc;
+
+shared float sums[8];
+float reduce_sum(float x) {
+    float s = subgroupAdd(x);
+    if (gl_SubgroupInvocationID == 0u) sums[gl_SubgroupID] = s;
+    barrier();
+    s = subgroupAdd(gl_SubgroupInvocationID < 8u ? sums[gl_SubgroupInvocationID] : 0.0);
+    barrier();
+    return s;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint base = t * pc.dim;
+    float sum = 0.0;
+    for (uint j = tid; j < pc.dim; j += 128u) sum += PF32(pc.X).v[base + j];
+    const float mean = reduce_sum(sum) / float(pc.dim);
+    float ss = 0.0;
+    for (uint j = tid; j < pc.dim; j += 128u) {
+        const float v = PF32(pc.X).v[base + j] - mean;
+        ss += v * v;
+    }
+    const float inv = inversesqrt(reduce_sum(ss) / float(pc.dim) + 1e-6);
+    for (uint j = tid; j < pc.dim; j += 128u) {
+        const float v = (PF32(pc.X).v[base + j] - mean) * inv * PF32(pc.W).v[j] + PF32(pc.B).v[j];
+        if (pc.dim == 128u) PF16(pc.Y).v[(pc.pos + t) * 128u + j] = float16_t(v);
+        else PF32(pc.Y).v[base + j] = v;
+    }
+}

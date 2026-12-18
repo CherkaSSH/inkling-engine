@@ -2166,7 +2166,7 @@ pub(crate) struct RequantQ4k {
 impl RequantQ4k {
     const VERSION: &'static str = "q4k_attn_v1";
 
-    fn new(file: &GgufFile) -> Self {
+    pub(crate) fn new(file: &GgufFile) -> Self {
         let root = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));

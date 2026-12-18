@@ -7,6 +7,7 @@ pub mod gguf;
 pub mod iq1s_grid;
 pub mod iq_grids;
 pub mod model;
+pub mod nano;
 pub mod presets;
 pub mod qwen4;
 #[cfg(test)]
