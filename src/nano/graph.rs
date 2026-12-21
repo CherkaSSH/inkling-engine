@@ -146,6 +146,11 @@ impl Graph {
         self.op("q4x_rms", [x, w, y, 0], [k; 4], [1, n as u32, 1]);
     }
 
+    pub(crate) fn activation_scratch(&self, bytes: usize) -> u64 {
+        assert!(bytes <= self.packed.size);
+        self.packed.addr
+    }
+
     pub fn quant(&mut self, x: u64, k: usize, n: usize) -> u64 {
         let q = self.packed.addr;
         let k = k as u32;

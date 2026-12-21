@@ -1,0 +1,35 @@
+#version 460
+// The INT4 checkpoint has one affine transform per 256 weights. Sharing
+// one activation scale over that group lets DPAS accumulate 8 steps in i32.
+#include "common.glsl"
+layout(local_size_x = 16) in;
+layout(push_constant) uniform PC {
+    uint64_t x, q;
+    uint k, rows, swiglu;
+} pc;
+void main() {
+    const uint t = gl_WorkGroupID.y, b = gl_WorkGroupID.x, l = gl_SubgroupInvocationID;
+    const uint row = t * (pc.k / 256u) + b;
+    const uint source = min(t, pc.rows - 1u);
+    const uint start = (source * (1u + pc.swiglu) * pc.k + b * 256u) / 4u + l;
+    float a = 0;
+    vec4 v[4];
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        uint i = start + j * 16u;
+        vec4 x = PF32x4(pc.x).v[i];
+        if (pc.swiglu != 0u) x = x / (1.0 + exp(-x)) * PF32x4(pc.x).v[i + pc.k / 4u];
+        v[j] = x;
+        vec4 f = abs(x);
+        a = max(a, max(max(f.x, f.y), max(f.z, f.w)));
+    }
+    const float d = subgroupMax(a) / 127.0, inv = d > 0 ? 1.0 / d : 0.0;
+    int sum = 0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        ivec4 f = ivec4(round(v[j] * inv));
+        sum += f.x + f.y + f.z + f.w;
+        uvec4 u = uvec4(f) & 255u;
+        PU32(pc.q).v[row * 64u + j * 16u + l] = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+    }
+    int total = subgroupAdd(sum);
+    if (l == 0u) PF32x2(pc.q + uint64_t(gl_NumWorkGroups.y * pc.k)).v[row] = vec2(d, d * float(total));
+}

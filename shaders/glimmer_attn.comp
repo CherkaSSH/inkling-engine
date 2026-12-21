@@ -8,11 +8,14 @@
 #include "common.glsl"
 layout(push_constant) uniform PC {
     uint64_t X, K, V, PART, Y;
-    uint pos, cells, window, n, splits;
+    uint pos, cells, window, n, splits, fork_row, split_row;
 } pc;
 
 // Read eight adjacent coordinates. Scale metadata is shared by four lanes.
 uvec4 load8(uint64_t buf, uint p, uint g, uint d) {
+    // A sibling sees the common prefix and its own continuation only.
+    if (gl_WorkGroupID.y >= pc.split_row && p >= pc.pos + pc.fork_row)
+        p += pc.split_row - pc.fork_row;
     uint row = (p%pc.cells)*2u+g;
 #ifdef KV_Q4
     uint bits = PU32(buf).v[row*20u+d];
@@ -41,7 +44,8 @@ layout(local_size_x=16) in;
 
 void main() {
     uint t=gl_WorkGroupID.y, part=gl_WorkGroupID.z, lane=gl_SubgroupInvocationID;
-    uint end=pc.pos+t+1u, start=pc.window==0u ? 0u : end-min(end,pc.window);
+    uint depth = t >= pc.split_row ? t - (pc.split_row - pc.fork_row) : t;
+    uint end=pc.pos+depth+1u, start=pc.window==0u ? 0u : end-min(end,pc.window);
     uint count=end-start;
     uint lo=start+count*part/pc.splits, hi=start+count*(part+1u)/pc.splits;
     float m=-1e30, l=0;

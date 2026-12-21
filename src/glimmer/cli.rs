@@ -35,6 +35,29 @@ fn user_turn(tok: &Tokenizer, messages: &mut Value, images: &[vision::Image], pr
     ids
 }
 
+/// Keep interactive reasoning separate from stdout and from the next turn's history.
+#[derive(Default)]
+struct Thinking {
+    open: bool,
+}
+
+impl Thinking {
+    fn write(&mut self, out: &mut impl Write, text: &str, end: bool) -> std::io::Result<()> {
+        if !text.is_empty() {
+            if !self.open {
+                writeln!(out, "<think>")?;
+                self.open = true;
+            }
+            out.write_all(text.as_bytes())?;
+        }
+        if end && self.open {
+            writeln!(out, "\n</think>")?;
+            self.open = false;
+        }
+        Ok(())
+    }
+}
+
 pub fn run(argv: &[String], file: GgufFile) -> i32 {
     let mut opt = Options {
         ctx: 16384,
@@ -100,6 +123,9 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
             "--suffix" => opt.suffix = true,
             "--ngram" => opt.ngram = true,
             "--draft-auto" => opt.auto = true,
+            "--int8" => opt.int8 = true,
+            "--draft-conf" => opt.confidence = number(a, next()),
+            "--draft-tree" => opt.tree = true,
             "--dflash" => opt.dflash = Some(expand_tilde(next())),
             "--mmproj" => opt.mmproj = Some(expand_tilde(next())),
             "--image" => paths.push(expand_tilde(next())),
@@ -120,6 +146,12 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
     }
     if !(2..=1048576).contains(&opt.ctx) || !(1..=1024).contains(&opt.batch) || opt.draft > 15 {
         die!("Glimmer requires -c 2..1048576, --ubatch 1..1024 and --draft 0..15");
+    }
+    if opt.tree && opt.confidence != 0.0 {
+        die!("choose either --draft-tree or --draft-conf");
+    }
+    if !(0.0..=1.0).contains(&opt.confidence) {
+        die!("Glimmer --draft-conf requires 0..1");
     }
     if !paths.is_empty() && (raw || ids_in.is_some() || bench || serve.is_some() || (opt.mmproj.is_none() && !tokens)) {
         die!("--image requires a chat prompt and --mmproj for inference");
@@ -198,7 +230,9 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
         return 0;
     }
     if server.warmup && (serve.is_some() || chat_file.is_some() || bench) {
-        session.e.forward(&[1], 0, 1, &mut &[][..]);
+        session
+            .e
+            .forward(&[1], 0, 1, &mut &[][..], false, super::Branch::default());
     }
     session.e.g.profile = profile;
     if serve.is_some() {
@@ -250,6 +284,8 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
             server.max_tokens
         };
         let mut parser = chat::OutputParser::new(&tok, &Value::Null);
+        let mut thinking = Thinking::default();
+        let interactive = chat_file.as_deref() == Some("-");
         let mut reply = String::new();
         let mut stdout = std::io::stdout().lock();
         let st = session.generate(&ids, &images, server.sp, max, |id, _| {
@@ -260,6 +296,13 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
                 stdout.write_all(&tok.decode_bytes(id))
             } else {
                 let delta = parser.push(id);
+                if interactive
+                    && thinking
+                        .write(&mut std::io::stderr(), &delta.reasoning, tok.is_special(id))
+                        .is_err()
+                {
+                    return false;
+                }
                 if input.is_some() {
                     reply.push_str(&delta.content);
                 }
@@ -276,9 +319,12 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
                 st.completion_tokens.saturating_sub(1) as f64 / st.t_gen.max(1e-9)
             );
         } else {
-            let tail = parser.flush().content;
-            let _ = writeln!(stdout, "{tail}");
-            reply.push_str(&tail);
+            let tail = parser.flush();
+            if interactive {
+                let _ = thinking.write(&mut std::io::stderr(), &tail.reasoning, true);
+            }
+            let _ = writeln!(stdout, "{}", tail.content);
+            reply.push_str(&tail.content);
         }
         if profile {
             session.e.g.report();
@@ -293,4 +339,33 @@ pub fn run(argv: &[String], file: GgufFile) -> i32 {
         ids.clear();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_thinking_streams_until_message_end_or_token_limit() {
+        let tok = Tokenizer::glimmer_vocab();
+        for (suffix, answer) in [("<|eom|><|start|>assistant to=user<|message|>42", "42"), ("", "")] {
+            let mut parser = chat::OutputParser::new(&tok, &Value::Null);
+            let mut thinking = Thinking::default();
+            let mut trace = Vec::new();
+            let mut reply = String::new();
+            for id in tok.encode(&format!(" to=self<|message|>café{suffix}"), true) {
+                let delta = parser.push(id);
+                thinking
+                    .write(&mut trace, &delta.reasoning, tok.is_special(id))
+                    .unwrap();
+                if !delta.content.is_empty() {
+                    assert!(trace.ends_with(b"</think>\n"));
+                }
+                reply.push_str(&delta.content);
+            }
+            thinking.write(&mut trace, &parser.flush().reasoning, true).unwrap();
+            assert_eq!(String::from_utf8(trace).unwrap(), "<think>\ncafé\n</think>\n");
+            assert_eq!(reply, answer);
+        }
+    }
 }

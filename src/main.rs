@@ -37,6 +37,8 @@ fn usage() {
   -m PATH              GGUF (Glimmer, Inkling, Qwen or Mistral 5 Nano; default {K_DEFAULT_MODEL})\n\
   -P glimmer           Muse Glimmer 1.5 30B, --effort low|medium|high|xhigh, --draft 0..15\n\
                        --dflash FILE for its GGUF drafter; --kv mixed for 4-bit global KV\n\
+  -P glimmer-arc       --int8 group-256 activations (lossy, Intel Arc) and --draft-tree\n\
+                       --draft-conf P (0..1) truncates linear Glimmer drafts instead of branching\n\
   -p TEXT              prompt (chat-formatted unless --raw)\n\
   -f FILE              read prompt from file\n\
   -i              interactive chat\n\

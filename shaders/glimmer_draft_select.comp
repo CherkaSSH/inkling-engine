@@ -1,13 +1,15 @@
 #version 460
-// Greedy DFlash2 selector. Each subgroup scores one top-16 candidate against
-// the previous winner. Only the chosen token IDs cross back to the CPU.
+// Top-16 conditional walk. A second path can spend the last few slots of
+// the same verification batch on a competing continuation at a close tie.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint64_t pred, succ, gate, logits, ids, dst;
     uint anchor, count;
+    float threshold;
+    uint tree;
 } pc;
-shared uint previous;
+shared uint previous, keep, fork_row, split_row, alternative;
 shared float scores[16];
 
 vec4 bf16x4(uint64_t table, uint i) {
@@ -17,11 +19,26 @@ vec4 bf16x4(uint64_t table, uint i) {
 
 void main() {
     const uint c = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    if (gl_LocalInvocationID.x == 0u) previous = pc.anchor;
+    if (gl_LocalInvocationID.x == 0u) {
+        previous = pc.anchor;
+        keep = pc.count;
+        fork_row = split_row = 0u;
+    }
     barrier();
-    for (uint t = 0u; t < pc.count; ++t) {
-        const uint i = t * 16u + c;
-        const uint id = PU32(pc.ids).v[i];
+    for (uint row = 1u; row <= pc.count; ++row) {
+        // Physical row zero is the anchor. The second path starts at the
+        // same logical depth as the first path's competing token.
+        if (row == split_row) {
+            if (gl_LocalInvocationID.x == 0u) {
+                previous = alternative;
+                PU32(pc.dst).v[row-1u] = alternative;
+            }
+            barrier();
+            continue;
+        }
+        uint t = row - 1u - (row > split_row ? split_row - fork_row : 0u);
+        uint i = t * 16u + c;
+        uint id = PU32(pc.ids).v[i];
         float correction = 0.0;
         [[unroll]] for (uint j = 0u; j < 64u; j += 16u) {
             const uint k = j + lane;
@@ -35,11 +52,28 @@ void main() {
         if (c == 0u) {
             const float best = subgroupMax(scores[lane]);
             const uint winner = subgroupMin(scores[lane] == best ? lane : 16u);
+            float mass = subgroupAdd(exp(scores[lane] - best));
+            if (pc.tree != 0u && row < pc.count && split_row == 0u) {
+                float second = subgroupMax(lane == winner ? -1e30 : scores[lane]);
+                uint runner = subgroupMin(lane != winner && scores[lane] == second ? lane : 16u);
+                if (lane == runner && exp(second - best) >= 0.15 * mass) {
+                    fork_row = row;
+                    split_row = pc.count + 1u - min(3u, (pc.count + 1u - row) / 2u);
+                    alternative = PU32(pc.ids).v[t * 16u + lane];
+                }
+            }
             if (lane == winner) {
                 previous = PU32(pc.ids).v[t * 16u + lane];
-                PU32(pc.dst).v[t] = previous;
+                PU32(pc.dst).v[row-1u] = previous;
             }
+            if (lane == 0u && pc.threshold * mass > 1.0 && row > 1u && pc.tree == 0u) keep = row - 1u;
         }
         barrier();
+        if (keep < row) break;
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        PU32(pc.dst).v[15] = keep;
+        PU32(pc.dst).v[16] = fork_row;
+        PU32(pc.dst).v[17] = split_row;
     }
 }

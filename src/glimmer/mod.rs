@@ -3,6 +3,7 @@ pub(crate) mod chat;
 mod cli;
 mod draft;
 mod engine;
+mod int8;
 pub(crate) mod vision;
 
 use crate::generate::DraftBudget;
@@ -22,12 +23,46 @@ struct Options {
     batch: usize,
     rewind: usize,
     mixed: bool,
+    int8: bool,
+    confidence: f32,
+    tree: bool,
     draft: usize,
     auto: bool,
     suffix: bool,
     ngram: bool,
     dflash: Option<String>,
     mmproj: Option<String>,
+}
+
+/// Verification rows: [shared prefix | primary continuation | alternate].
+/// The alternate starts at `split` physically and `fork` logically.
+#[derive(Clone, Copy, Default)]
+struct Branch {
+    fork: usize,
+    split: usize,
+}
+
+impl Branch {
+    fn next(self, batch: &[i32], row: usize, token: i32) -> Option<usize> {
+        if row + 1 == self.fork && batch[self.split] == token {
+            Some(self.split)
+        } else if row + 1 != self.split && batch.get(row + 1) == Some(&token) {
+            Some(row + 1)
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn verification_does_not_continue_from_one_sibling_into_another() {
+    let tree = Branch { fork: 2, split: 5 };
+    let ids = [10, 11, 12, 13, 14, 15, 16, 17];
+    assert_eq!(tree.next(&ids, 1, 12), Some(2));
+    assert_eq!(tree.next(&ids, 1, 15), Some(5));
+    assert_eq!(tree.next(&ids, 4, 15), None);
+    assert_eq!(tree.next(&ids, 5, 16), Some(6));
+    assert_eq!(tree.next(&ids, 7, 18), None);
 }
 
 pub(crate) struct Session {
@@ -97,8 +132,16 @@ impl Session {
         for chunk in ids[start..].chunks(self.e.opt.batch) {
             let pos = self.tokens.len();
             let end = pos + chunk.len();
-            self.e.forward(chunk, pos, usize::from(end == ids.len()), &mut rows);
-            self.commit(chunk, end > ids.len().saturating_sub(2048 + self.e.opt.rewind));
+            let inject = end > ids.len().saturating_sub(2048 + self.e.opt.rewind);
+            self.e.forward(
+                chunk,
+                pos,
+                usize::from(end == ids.len()),
+                &mut rows,
+                inject,
+                Branch::default(),
+            );
+            self.commit(chunk, inject);
         }
         assert!(rows.is_empty());
         self.last.clear();
@@ -167,20 +210,22 @@ impl Session {
             }
             let drafted = proposals.is_empty() && neural;
             let t = now_s();
-            if drafted {
-                self.e.propose(anchor, pos, cap.min(room), &mut proposals);
-            }
+            let branch = if drafted {
+                self.e.propose(anchor, pos, cap.min(room), &mut proposals)
+            } else {
+                Branch::default()
+            };
             let n = 1 + proposals.len();
             batch[0] = anchor;
             batch[1..n].copy_from_slice(&proposals);
-            self.e.forward(&batch[..n], pos, n, &mut &[][..]);
-            let mut keep = 0;
-            let mut done = false;
+            self.e.forward(&batch[..n], pos, n, &mut &[][..], true, branch);
+            let mut row = 0;
+            let mut done;
             let mut accepted = 0;
             // Exactly one target draw per token. A mismatch becomes the next
             // anchor, not part of the committed cache, even on cancellation.
-            for (i, lg) in self.e.logits(n).chunks_exact(VOCAB).enumerate() {
-                keep = i + 1;
+            loop {
+                let lg = &self.e.logits(n)[row * VOCAB..(row + 1) * VOCAB];
                 anchor = sampler.sample(lg);
                 done = stop(anchor);
                 if !done {
@@ -193,12 +238,23 @@ impl Session {
                     }
                     done = !emit(anchor, lg) || st.completion_tokens == max;
                 }
-                let matched = proposals.get(i) == Some(&anchor);
-                accepted += usize::from(matched && !stop(anchor));
-                if done || !matched {
+                let Some(next) = branch.next(&batch[..n], row, anchor) else {
+                    break;
+                };
+                accepted += usize::from(!stop(anchor));
+                if done {
                     break;
                 }
+                row = next;
             }
+            let keep = if branch.split != 0 && row >= branch.split {
+                let count = row + 1 - branch.split;
+                self.e.move_branch(pos, branch, count);
+                batch.copy_within(branch.split..=row, branch.fork);
+                branch.fork + count
+            } else {
+                row + 1
+            };
             self.commit(&batch[..keep], true);
             if copied {
                 suffix.as_mut().unwrap().record(n - 1, accepted);
@@ -210,7 +266,8 @@ impl Session {
             st.draft_proposed += n - 1;
             st.draft_accepted += accepted;
             if done {
-                self.last.copy_from_slice(&self.e.logits(keep)[(keep - 1) * VOCAB..]);
+                self.last
+                    .copy_from_slice(&self.e.logits(n)[row * VOCAB..(row + 1) * VOCAB]);
                 break;
             }
         }
@@ -219,7 +276,7 @@ impl Session {
         }
         st.t_gen = now_s() - t0;
         eprintln!(
-            "[request] prompt {} tok ({} cached), {:.1} tok/s | gen {} tok, {:.2} tok/s ({} / {} drafts accepted) | {}",
+            "[request] prompt {} tok ({} cached), {:.1} tok/s | gen {} tok, {:.2} tok/s ({} / {} drafts accepted) | {:.2} tok/step | {}",
             ids.len(),
             cached,
             (ids.len() - cached) as f64 / st.t_prompt.max(1e-9),
@@ -227,6 +284,7 @@ impl Session {
             (st.completion_tokens - 1) as f64 / st.t_gen.max(1e-9),
             st.draft_accepted,
             st.draft_proposed,
+            (st.completion_tokens - 1) as f64 / st.spec_steps.max(1) as f64,
             st.finish
         );
         st

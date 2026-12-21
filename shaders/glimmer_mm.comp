@@ -1,0 +1,66 @@
+#version 460
+// Arc 140T (Mesa ANV SIMD8). A subgroup computes 32 output rows for 8
+// tokens. ANV maps accumulator column to lane, row to component. Keep the
+// complete 256-term dot in i32 before applying the affine transform.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(push_constant) uniform PC {
+    uint64_t w, x, meta, y;
+    uint blocks, n, stride, offset;
+} pc;
+layout(local_size_x = 256) in;
+#define A coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA>
+#define B coopmat<int8_t, gl_ScopeSubgroup, 32, 8, gl_MatrixUseB>
+#define C coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+// A four-word pad keeps consecutive rows on different shared-memory banks.
+shared uint weights[64 * 68];
+shared vec2 scales[64];
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
+    uint m0 = gl_WorkGroupID.y * 64u, n0 = gl_WorkGroupID.x * 128u;
+    uint sm = sg / 16u * 32u, sn = n0 + (sg % 16u) * 8u;
+    uint t = sn + gl_SubgroupInvocationID;
+    float res[32];
+    [[unroll]] for (uint i = 0; i < 32; ++i) res[i] = 0;
+    for (uint b = 0; b < pc.blocks; ++b) {
+        [[unroll]] for (uint e = 0; e < 2; ++e) {
+            uint idx = e * 256u + tid, r = idx / 8u, sub = idx % 8u;
+            uint off = ((m0 + r) * pc.blocks + b) * 9u;
+            uvec4 h = PU32x4(pc.w).v[off];
+            vec2 dm = unpackHalf2x16(h.x);
+            if (sub == 0u) scales[r] = vec2(dm.x, dm.y * float(h.z & 63u));
+            uvec4 q = PU32x4(pc.w).v[off + 1u + sub];
+            uint base = r * 68u + (sub / 2u) * 16u + 4u * (sub & 1u);
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                weights[base + i] = q[i] & 0x0f0f0f0fu;
+                weights[base + 8u + i] = (q[i] >> 4) & 0x0f0f0f0fu;
+            }
+        }
+        barrier();
+        if (sn < pc.n) {
+            C acc[4];
+            [[unroll]] for (uint i = 0; i < 4; ++i) acc[i] = C(0);
+            [[dont_unroll]] for (uint k = 0; k < 64; k += 8) {
+                A a[4];
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    coopMatLoad(a[i], weights, (sm + 8u*i)*68u + k, 68u, gl_CooperativeMatrixLayoutRowMajor);
+                B x;
+                coopMatLoad(x, PU32(pc.x).v, (sn*pc.blocks + b)*64u + k, pc.blocks*64u, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0; i < 4; ++i) acc[i] = coopMatMulAdd(a[i], x, acc[i]);
+            }
+            vec2 activation = PF32x2(pc.meta).v[t*pc.blocks + b];
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                [[unroll]] for (uint z = 0; z < 8; ++z) {
+                    vec2 w = scales[sm + 8u*i + z];
+                    res[8u*i+z] += float(acc[i][z]) * (activation.x*w.x) - activation.y*w.y;
+                }
+            }
+        }
+        barrier();
+    }
+    if (t < pc.n) {
+        [[unroll]] for (uint i = 0; i < 32; ++i)
+            PF32(pc.y).v[t*pc.stride + pc.offset + m0 + sm + i] = res[i];
+    }
+}

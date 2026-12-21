@@ -128,6 +128,8 @@ pub(super) struct Draft {
     pred: u64,
     succ: u64,
     theta: f32,
+    confidence: f32,
+    tree: bool,
     cells: usize,
     cache: VkBuffer,
     embeddings: VkBuffer,
@@ -140,7 +142,7 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub(super) fn new(g: &mut Graph, path: &str, batch: usize) -> Self {
+    pub(super) fn new(g: &mut Graph, path: &str, batch: usize, opt: &super::Options) -> Self {
         let f = GgufFile::open(path);
         if f.get_str("general.architecture") != "dflash"
             || f.get_int("dflash.block_count") != LAYERS as i64
@@ -192,6 +194,8 @@ impl Draft {
             pred,
             succ,
             theta,
+            confidence: opt.confidence,
+            tree: opt.tree,
             cells,
             cache,
             embeddings: scratch(2 * H),
@@ -200,7 +204,7 @@ impl Draft {
             delta: scratch(BLOCK * DELTA),
             packed,
             work,
-            tokens: g.vk.alloc((BLOCK - 1) * 4, "Glimmer draft tokens", true),
+            tokens: g.vk.alloc((BLOCK + 2) * 4, "Glimmer draft tokens", true),
         }
     }
 
@@ -330,14 +334,27 @@ impl Draft {
         };
         g.dispatch("dflash_topk16_p0", &p0, [TILES as u32, n as u32, 1]);
         g.dispatch("dflash_topk16_p1", &p1, [1, n as u32, 1]);
-        let p = Push {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Select {
+            addr: [u64; 6],
+            anchor: u32,
+            count: u32,
+            confidence: f32,
+            tree: u32,
+        }
+        let p = Select {
             addr: [self.pred, self.succ, gate, best, tokens, self.tokens.addr],
-            dims: [anchor as u32, n as u32],
+            anchor: anchor as u32,
+            count: n as u32,
+            confidence: self.confidence,
+            tree: self.tree as u32,
         };
         g.dispatch("glimmer_draft_select", &p, [1, 1, 1]);
     }
 
     /// Draft at most 15 tokens after the uncommitted anchor at `pos`.
+    /// Append a sibling path within that budget when the selector finds a close second.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn propose(
         &mut self,
@@ -349,19 +366,24 @@ impl Draft {
         pos: usize,
         limit: usize,
         out: &mut Vec<i32>,
-    ) {
+    ) -> super::Branch {
         let n = limit.min(BLOCK - 1);
         out.clear();
-        if n != 0 {
-            // SAFETY: this mapped 2*H float buffer is read only by proposals,
-            // which finish synchronously. Pending injection never accesses it.
-            let input = unsafe { std::slice::from_raw_parts_mut(self.embeddings.host.cast::<f32>(), 2 * H) };
-            input[..H].copy_from_slice(anchor_embedding);
-            input[H..].copy_from_slice(mask_embedding);
-            self.denoise(g, pos, n + 1);
-            self.select(g, head, anchor, n);
-        }
+        debug_assert!(n > 0);
+        // SAFETY: this mapped 2*H float buffer is read only by proposals,
+        // which finish synchronously. Pending injection never accesses it.
+        let input = unsafe { std::slice::from_raw_parts_mut(self.embeddings.host.cast::<f32>(), 2 * H) };
+        input[..H].copy_from_slice(anchor_embedding);
+        input[H..].copy_from_slice(mask_embedding);
+        self.denoise(g, pos, n + 1);
+        self.select(g, head, anchor, n);
         g.sync();
-        out.extend(self.tokens.as_u32_slice(n).iter().map(|&id| id as i32));
+        let ids = self.tokens.as_u32_slice(BLOCK + 2);
+        let keep = n.min(ids[BLOCK - 1] as usize);
+        out.extend(ids[..keep].iter().map(|&id| id as i32));
+        super::Branch {
+            fork: ids[BLOCK] as usize,
+            split: ids[BLOCK + 1] as usize,
+        }
     }
 }

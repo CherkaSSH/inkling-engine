@@ -1,7 +1,8 @@
 //! Meta's INT4 GGUF: local RoPE on three layers, then one global NoPE layer.
 use super::{
-    Options,
+    Branch, Options,
     draft::Draft,
+    int8,
     vision::{Image, Vision},
 };
 use crate::die;
@@ -107,7 +108,7 @@ fn embed(file: &GgufFile, emb: &GgufTensor, id: i32, out: &mut [f32]) {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Prep([u64; 5], [u32; 4]);
+struct Prep([u64; 5], [u32; 6]);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -126,6 +127,8 @@ struct Attention {
     window: u32,
     n: u32,
     splits: u32,
+    fork: u32,
+    split: u32,
     pad: u32,
 }
 
@@ -156,6 +159,9 @@ impl Engine {
                 need as f64 / 1073741824.,
                 cap as f64 / 1073741824.
             );
+        }
+        if opt.int8 && (!vk.has_coopmat || !vk.device_name.contains("Intel")) {
+            die!("Glimmer --int8 requires Intel XMX with Mesa ANV");
         }
         let mut g = Graph::with_width(&vk, n.max(16), if opt.dflash.is_some() { 5 * H } else { FF });
         let mut pool = Vec::new();
@@ -191,7 +197,14 @@ impl Engine {
                 + attn_out.nbytes
                 + down.nbytes
                 + (4 * H + 256) * 4;
-            let mut mat = |p: &[&GgufTensor]| upload_mat(&file, p, false, None, &mut al);
+            let mut mat = |p: &[&GgufTensor]| {
+                if opt.int8 {
+                    for t in p {
+                        int8::validate(&file, &t.name);
+                    }
+                }
+                upload_mat(&file, p, false, None, &mut al)
+            };
             let qkvg = mat(&qkvg);
             let out = mat(&[attn_out]);
             let gu = mat(&gu);
@@ -214,6 +227,9 @@ impl Engine {
                 packed,
             });
         }
+        if opt.int8 {
+            int8::validate(&file, "output.weight");
+        }
         let head = upload_mat(
             &file,
             &[tensor(&file, "output.weight", H, VOCAB, T_Q4_K)],
@@ -222,7 +238,7 @@ impl Engine {
             &mut al,
         );
         file.drop_page_cache(Some((embedding.file_offset, embedding.nbytes)));
-        let draft = opt.dflash.as_ref().map(|p| Draft::new(&mut g, p, n));
+        let draft = opt.dflash.as_ref().map(|p| Draft::new(&mut g, p, n, &opt));
         let taps = draft
             .as_ref()
             .map(|_| vk.alloc(n * 5 * H * 4, "Glimmer draft features", false));
@@ -276,11 +292,30 @@ impl Engine {
             .encode(&mut self.g, images)
     }
 
-    pub fn propose(&mut self, id: i32, pos: usize, limit: usize, out: &mut Vec<i32>) {
-        if let Some(d) = &mut self.draft {
-            embed(&self.file, &self.embedding, id, &mut self.anchor);
-            d.propose(&mut self.g, self.head, id, &self.anchor, &self.mask, pos, limit, out);
+    pub fn propose(&mut self, id: i32, pos: usize, limit: usize, out: &mut Vec<i32>) -> Branch {
+        let d = self.draft.as_mut().expect("neural draft enabled");
+        embed(&self.file, &self.embedding, id, &mut self.anchor);
+        d.propose(&mut self.g, self.head, id, &self.anchor, &self.mask, pos, limit, out)
+    }
+
+    /// The second branch is never longer than the first, so the source and
+    /// destination are disjoint, including across a local ring boundary.
+    pub fn move_branch(&mut self, pos: usize, branch: Branch, count: usize) {
+        assert!(branch.fork + count <= branch.split);
+        for l in &self.layers {
+            let row = if l.packed { 160 } else { 512 };
+            for i in 0..count {
+                let src = (pos + branch.split + i) % l.cells;
+                let dst = (pos + branch.fork + i) % l.cells;
+                for base in [0, l.cells] {
+                    self.g.copy(&l.kv, (base + src) * row, &l.kv, (base + dst) * row, row);
+                }
+            }
         }
+        let taps = self.taps.as_ref().expect("DFlash features");
+        let row = H * 5 * 4;
+        self.g
+            .copy(taps, branch.split * row, taps, branch.fork * row, count * row);
     }
 
     // Only committed target rows enter the drafter. Queue the work with its
@@ -297,7 +332,7 @@ impl Engine {
 
     /// `rows` is zero for intermediate prefill, one for the prompt boundary,
     /// or the entire verify batch. Only those rows need the final FFN and head.
-    pub fn forward(&mut self, ids: &[i32], pos: usize, rows: usize, images: &mut &[f32]) {
+    pub fn forward(&mut self, ids: &[i32], pos: usize, rows: usize, images: &mut &[f32], inject: bool, branch: Branch) {
         let n = ids.len();
         assert!(n > 0 && n <= self.opt.batch && pos + n <= self.opt.ctx && rows <= n && rows <= self.opt.draft + 1);
         let bytes = &mut self.residual.as_mut_slice()[..n * H * 4];
@@ -313,14 +348,31 @@ impl Engine {
         }
         let g = &mut self.g;
         let (r, x, buf, y) = (self.residual.addr, self.input.addr, self.scratch.addr, self.proj.addr);
+        let project = |g: &mut Graph, w, src, dst, count| {
+            if self.opt.int8 {
+                int8::project(g, w, src, dst, count, false);
+            } else {
+                g.project(w, src, dst, count);
+            }
+        };
         g.dispatch("glimmer_norm", &[r, r, 0, self.layers[0].attn, x, 0], [n as u32, 1, 1]);
         for (i, l) in self.layers.iter().enumerate() {
             let last = i + 1 == self.layers.len();
             let window = if l.local { WINDOW as u32 } else { 0 };
             let k = l.kv.addr;
             let v = k + (l.cells * 2 * if l.packed { 80 } else { 256 }) as u64;
-            g.project(l.qkvg, x, buf, n);
-            let prep = Prep([buf, k, v, l.qn, l.kn], [pos as u32, l.cells as u32, window, 0]);
+            project(g, l.qkvg, x, buf, n);
+            let prep = Prep(
+                [buf, k, v, l.qn, l.kn],
+                [
+                    pos as u32,
+                    l.cells as u32,
+                    window,
+                    branch.fork as u32,
+                    branch.split as u32,
+                    0,
+                ],
+            );
             g.dispatch(
                 if l.packed {
                     "glimmer_prep_q4"
@@ -352,6 +404,8 @@ impl Engine {
                 window,
                 n: count as u32,
                 splits: splits as u32,
+                fork: branch.fork as u32,
+                split: branch.split as u32,
                 pad: 0,
             };
             let name = match (l.packed, xmx) {
@@ -368,13 +422,18 @@ impl Engine {
                 [if xmx { 2 } else { 32 }, pc.n, pc.splits],
             );
             g.dispatch("glimmer_merge", &pc, [32, pc.n, 1]);
-            g.project(l.out, x, y, count);
+            project(g, l.out, x, y, count);
             g.dispatch("glimmer_norm", &[y, res, l.post_attn, l.ffn, x, 0], [pc.n, 1, 1]);
-            g.project(l.gu, x, buf, count);
-            g.swiglu_down(l.down, buf, x, y, count);
+            project(g, l.gu, x, buf, count);
+            if self.opt.int8 {
+                int8::project(g, l.down, buf, y, count, true);
+            } else {
+                g.swiglu_down(l.down, buf, x, y, count);
+            }
             let tap = self
                 .taps
                 .as_ref()
+                .filter(|_| inject)
                 .and_then(|b| {
                     TAPS.iter()
                         .position(|&layer| layer == i + 1)
@@ -385,7 +444,7 @@ impl Engine {
             g.dispatch("glimmer_norm", &[y, res, l.post_ffn, next, x, tap], [pc.n, 1, 1]);
         }
         if rows > 0 {
-            g.project(self.head, x, buf, rows);
+            project(g, self.head, x, buf, rows);
             g.dispatch(
                 "glimmer_logits",
                 &Logits(buf, self.logits.addr, 0.19611613, 20.),
@@ -399,6 +458,62 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan device with subgroup16"]
+    fn sibling_rows_reuse_depth_without_reading_each_other() {
+        let vk = VkContext::init(false);
+        let mut g = Graph::new(&vk, 1);
+        // Physical: anchor, A, B, A', B'. The paths have identical data;
+        // failing to rewind RoPE or mask the other path changes the result.
+        let mut x = vk.alloc(5 * QKV * 4, "branches", false);
+        let kv = vk.alloc(5 * 1024, "ring", false);
+        let temp = vk.alloc(5 * 32 * 132 * 4, "splits", false);
+        let y = vk.alloc(5 * 4096 * 4, "attention", true);
+        let mut norm = vk.alloc(128 * 4, "norm", false);
+        for b in norm.as_mut_slice().chunks_exact_mut(4) {
+            b.copy_from_slice(&0.25f32.to_ne_bytes());
+        }
+        for (r, depth) in [0, 1, 2, 1, 2].into_iter().enumerate() {
+            for (i, b) in x.as_mut_slice()[r * QKV * 4..(r + 1) * QKV * 4]
+                .chunks_exact_mut(4)
+                .enumerate()
+            {
+                let v = match i {
+                    0..4352 if i % 128 == 0 => 1.0,
+                    4352..4608 => (1 + depth * depth) as f32,
+                    _ => 0.0,
+                };
+                b.copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        let prep = Prep(
+            [x.addr, kv.addr, kv.addr + 2560, norm.addr, norm.addr],
+            [0, 5, 5, 1, 3, 0],
+        );
+        g.dispatch("glimmer_prep_f16", &prep, [34, 5, 1]);
+        let pc = Attention {
+            x: x.addr,
+            k: kv.addr,
+            v: kv.addr + 2560,
+            partials: temp.addr,
+            y: y.addr,
+            pos: 0,
+            cells: 5,
+            window: 5,
+            n: 5,
+            splits: 1,
+            fork: 1,
+            split: 3,
+            pad: 0,
+        };
+        g.dispatch("glimmer_attn_f16", &pc, [32, 5, 1]);
+        g.dispatch("glimmer_merge", &pc, [32, 5, 1]);
+        g.sync();
+        let out = y.as_f32_slice(5 * 4096);
+        assert!(out[4096] > out[0] && out[8192] > out[4096]);
+        assert_eq!(&out[4096..12288], &out[12288..]);
+    }
 
     #[test]
     #[ignore = "requires a Vulkan device with subgroup16"]
@@ -440,7 +555,7 @@ mod tests {
             }
             let prep = Prep(
                 [input.addr, k, v, norm.addr, norm.addr],
-                [pos as u32, N as u32, window, 0],
+                [pos as u32, N as u32, window, 0, 0, 0],
             );
             g.dispatch(&format!("glimmer_prep_{tag}"), &prep, [34, N as u32, 1]);
             for xmx in [false, true] {
@@ -461,6 +576,8 @@ mod tests {
                     window,
                     n: 1,
                     splits: if window == 0 { 2 } else { 3 },
+                    fork: 0,
+                    split: 0,
                     pad: 0,
                 };
                 let suffix = if xmx { "_xmx" } else { "" };

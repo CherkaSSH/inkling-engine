@@ -4,7 +4,7 @@
 layout(local_size_x=16) in;
 layout(push_constant) uniform PC {
     uint64_t X, K, V, QN, KN;
-    uint pos, cells, window;
+    uint pos, cells, window, fork_row, split_row;
 } pc;
 void store_kv(uint64_t dst, uint row, uint lane, vec4 a, vec4 b) {
 #ifdef KV_Q4
@@ -35,6 +35,7 @@ void main() {
     a *= inv*PF32x4(norm).v[lane*2u];
     b *= inv*PF32x4(norm).v[lane*2u+1u];
     if (pc.window != 0u) {
+        if (t >= pc.split_row) pos -= pc.split_row - pc.fork_row;
         a.xy = rope(a.xy,pos,lane*4u);
         a.zw = rope(a.zw,pos,lane*4u+1u);
         b.xy = rope(b.xy,pos,lane*4u+2u);
@@ -44,7 +45,7 @@ void main() {
         PF32x4(pc.X).v[i] = a;
         PF32x4(pc.X).v[i+1] = b;
     } else {
-        uint row = (pos%pc.cells)*2u + h-32u;
+        uint row = ((pc.pos+t)%pc.cells)*2u + h-32u;
         store_kv(pc.K,row,lane,a,b);
         store_kv(pc.V,row,lane,PF32x4(pc.X).v[i+64u],PF32x4(pc.X).v[i+65u]);
     }

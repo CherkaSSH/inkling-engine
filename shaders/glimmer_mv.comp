@@ -1,0 +1,36 @@
+#version 460
+// Eight lanes share a 256-weight block. Keep all verify rows in registers
+// so the second half of a 16-token block never rereads the weights.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t w, x, meta, y;
+    uint blocks, n, stride, offset;
+} pc;
+void main() {
+    uint lane = gl_LocalInvocationID.x % 8u;
+    uint r = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.x / 8u;
+    uint t0 = gl_WorkGroupID.x * NT;
+    float acc[NT];
+    [[unroll]] for (uint t = 0; t < NT; ++t) acc[t] = 0.0;
+    for (uint b = 0; b < pc.blocks; ++b) {
+        uint off = (r * pc.blocks + b) * 9u;
+        uvec4 q = PU32x4(pc.w).v[off + lane + 1u], h = PU32x4(pc.w).v[off];
+        uvec4 a = q & 0x0f0f0f0fu, c = (q >> 4) & 0x0f0f0f0fu;
+        vec2 dm = unpackHalf2x16(h.x);
+        dm.y *= float(h.z & 63u);
+        [[unroll]] for (uint t = 0; t < NT; ++t) {
+            uint row = min(t + t0, pc.n - 1u) * pc.blocks + b;
+            uint i = row * 16u + (lane & 1u) + (lane / 2u) * 4u;
+            uvec4 x = PU32x4(pc.x).v[i], y = PU32x4(pc.x).v[i + 2u];
+            vec2 meta = PF32x2(pc.meta).v[row];
+            int s = sdot4(a.x,x.x) + sdot4(a.y,x.y) + sdot4(a.z,x.z) + sdot4(a.w,x.w)
+                  + sdot4(c.x,y.x) + sdot4(c.y,y.y) + sdot4(c.z,y.z) + sdot4(c.w,y.w);
+            acc[t] += dm.x * meta.x * float(s) - dm.y * meta.y * 0.125;
+        }
+    }
+    [[unroll]] for (uint t = 0; t < NT; ++t) {
+        float v = subgroupClusteredAdd(acc[t], 8u);
+        if (lane == 0 && t + t0 < pc.n) PF32(pc.y).v[(t + t0) * pc.stride + pc.offset + r] = v;
+    }
+}

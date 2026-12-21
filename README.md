@@ -31,11 +31,13 @@ Set `INKLING_OFFLINE=1` to forbid network access. Direct `-m PATH` loads local f
 
 Use [Meta's INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
 `glimmer` adds the matching 1.88 GB DFlash-2 drafter and tries prompt copies first.
+`glimmer-arc` uses the same weights with `--int8 --draft-tree` on the Arc 140T.
 `glimmer-plain` loads only the target. `glimmer-fast` adds adaptive draft lengths,
 four-token lookup and lossy INT4 global KV. `glimmer-vision` adds the 1.66 GB projector.
 
 ```sh
 inkling -P glimmer -i
+inkling -P glimmer-arc --temp 0 -i
 inkling -P glimmer-fast -c 65536 --serve 8080
 inkling -P glimmer-vision --image page.png -p 'Transcribe this page.'
 inkling -P glimmer-plain --bench --pp 128 --tg 32
@@ -45,8 +47,17 @@ inkling -P glimmer-plain --bench --pp 128 --tg 32
   top-p 0.95 and top-k 64. Use `--temp 0` for greedy decoding. Chat supports tools and
   separates `reasoning_content` from the reply. Images are PNG or JPEG, via `--image`
   or base64 data URLs in chat requests. Video input is not supported.
+- Interactive chat (`-i` or `--chat -`) streams Glimmer's reasoning to stderr between
+  `<think>` tags. Only the answer goes to stdout and into the next turn's history.
 - `--draft 0..15` controls proposals per target pass. Zero skips the drafter and lookup.
   `--suffix`, `--ngram` and `--draft-auto` can be used separately. Only the target samples output tokens.
+- `--int8` uses Meta's group-256 INT4 weights with group-256 INT8 activations on Intel
+  Arc and Mesa ANV. This is lossy: the default uses FP16 activations for large prompt
+  batches and smaller INT8 groups for decoding. Use `-P glimmer` for the original precision.
+- `--draft-tree` lets DFlash-2 try a second continuation when two predictions are close.
+  Both paths share the same `--draft` budget. The target still chooses every output token.
+  To try a linear draft with a confidence cutoff instead, use `-P glimmer --draft-conf 0.45`.
+  The cutoff applies to the top 16 candidates after the first proposal.
 - `--kv f16` is the default. `--kv mixed` packs the 13 global layers into four bits per
   value plus a scale and offset per 32 values. The 39 local layers retain 2048-token FP16 windows.
   The server can rewind up to 2048 tokens on a branch without copying KV. `--cache-slots 0`

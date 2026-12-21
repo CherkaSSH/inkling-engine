@@ -196,6 +196,11 @@ fn collect_variants() -> Vec<Variant> {
     }
 
     add("glimmer_norm".into(), "glimmer_norm.comp", vec![]);
+    add("glimmer_quant".into(), "glimmer_quant.comp", vec![]);
+    add("glimmer_mm".into(), "glimmer_mm.comp", vec![]);
+    for nt in [1, 4, 8, 12, 16] {
+        add(format!("glimmer_mv{nt}"), "glimmer_mv.comp", vec![format!("-DNT={nt}u")]);
+    }
     add("glimmer_logits".into(), "glimmer_logits.comp", vec![]);
     add("glimmer_merge".into(), "glimmer_merge.comp", vec![]);
     for (kv, def) in [("f16", vec![]), ("q4", vec!["-DKV_Q4".to_owned()])] {
