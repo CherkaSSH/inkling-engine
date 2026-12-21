@@ -4,7 +4,7 @@
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
-    uint64_t w, x, meta, y;
+    uint64_t w, s, x, meta, y;
     uint blocks, n, stride, offset;
 } pc;
 void main() {
@@ -15,14 +15,9 @@ void main() {
     float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; ++t) acc[t] = 0.0;
     for (uint b = 0; b < pc.blocks; ++b) {
-        uint off = (r * pc.blocks + b) * 9u;
-        uvec4 q = PU32x4(pc.w).v[off + lane + 1u];
-        vec2 dm = vec2(0.0);
-        if (lane == 0u) {
-            uvec4 h = PU32x4(pc.w).v[off];
-            dm = unpackHalf2x16(h.x);
-            dm.y *= float(h.z & 63u);
-        }
+        uint idx = r * pc.blocks + b;
+        uvec4 q = PU32x4(pc.w).v[idx * 8u + lane];
+        vec2 dm = lane == 0u ? PF32x2(pc.s).v[idx] : vec2(0.0);
         float dx = subgroupShuffle(dm.x, base_lane);
         uvec4 a = q & 0x0f0f0f0fu, c = (q >> 4) & 0x0f0f0f0fu;
         [[unroll]] for (uint t = 0; t < NT; ++t) {

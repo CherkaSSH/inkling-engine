@@ -6,7 +6,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
 layout(push_constant) uniform PC {
-    uint64_t w, x, meta, y;
+    uint64_t w, s, x, meta, y;
     uint blocks, n, stride, offset;
 } pc;
 layout(local_size_x = 256) in;
@@ -26,13 +26,9 @@ void main() {
     for (uint b = 0; b < pc.blocks; ++b) {
         [[unroll]] for (uint e = 0; e < 2; ++e) {
             uint idx = e * 256u + tid, r = idx / 8u, sub = idx % 8u;
-            uint off = ((m0 + r) * pc.blocks + b) * 9u;
-            if (sub == 0u) {
-                uvec4 h = PU32x4(pc.w).v[off];
-                vec2 dm = unpackHalf2x16(h.x);
-                scales[r] = vec2(dm.x, dm.y * float(h.z & 63u));
-            }
-            uvec4 q = PU32x4(pc.w).v[off + 1u + sub];
+            uint blk = (m0 + r) * pc.blocks + b;
+            if (sub == 0u) scales[r] = PF32x2(pc.s).v[blk];
+            uvec4 q = PU32x4(pc.w).v[blk * 8u + sub];
             uint base = r * 68u + (sub / 2u) * 16u + 4u * (sub & 1u);
             [[unroll]] for (uint i = 0; i < 4; ++i) {
                 weights[base + i] = q[i] & 0x0f0f0f0fu;

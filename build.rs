@@ -196,6 +196,7 @@ fn collect_variants() -> Vec<Variant> {
     }
 
     add("glimmer_norm".into(), "glimmer_norm.comp", vec![]);
+    add("glimmer_norm_q".into(), "glimmer_norm.comp", vec!["-DQUANT".into()]);
     add("glimmer_quant".into(), "glimmer_quant.comp", vec![]);
     add("glimmer_mm".into(), "glimmer_mm.comp", vec![]);
     for nt in [1, 4, 6, 8, 12, 16] {

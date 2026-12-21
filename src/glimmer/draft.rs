@@ -47,7 +47,7 @@ fn tensor<'a>(f: &'a GgufFile, name: &str, ty: u32, shape: &[usize]) -> &'a Gguf
 }
 
 impl Layer {
-    fn load(f: &GgufFile, a: &mut Allocator<'_>, i: usize) -> Self {
+    fn load(f: &GgufFile, a: &mut Allocator<'_>, i: usize, int8: bool) -> Self {
         let get = |key: &str, ty, dims: &[usize]| tensor(f, &format!("blk.{i}.{key}"), ty, dims);
         let mat = |key: &str, k, m| get(key, T_Q4_K, &[k, m]);
         let conv = |a: &mut Allocator<'_>, name: &str| {
@@ -91,7 +91,11 @@ impl Layer {
                 None,
                 a,
             ),
-            down: upload_mat(f, &[mat("ffn_down.weight", FF, H)], false, None, a),
+            down: if int8 {
+                super::int8::upload(f, &[mat("ffn_down.weight", FF, H)], a)
+            } else {
+                upload_mat(f, &[mat("ffn_down.weight", FF, H)], false, None, a)
+            },
         }
     }
 }
@@ -170,15 +174,13 @@ impl Draft {
         let selector = matrix("selector_hidden.weight", T_BF16, H, RANK);
         let pred = matrix("selector_predecessor.weight", T_BF16, RANK, VOCAB).q;
         let succ = matrix("selector_successor.weight", T_BF16, RANK, VOCAB).q;
-        if opt.int8 {
-            super::int8::validate(&f, "fc.weight");
-            for i in 0..LAYERS {
-                super::int8::validate(&f, &format!("blk.{i}.ffn_down.weight"));
-            }
-        }
-        let fc = matrix("fc.weight", T_Q4_K, 5 * H, H);
+        let fc = if opt.int8 {
+            super::int8::upload(&f, &[tensor(&f, "fc.weight", T_Q4_K, &[5 * H, H])], &mut a)
+        } else {
+            matrix("fc.weight", T_Q4_K, 5 * H, H)
+        };
         let enc_norm = a.upload_f32(&f, tensor(&f, "enc.output_norm.weight", T_F32, &[H]));
-        let layers = std::array::from_fn(|i| Layer::load(&f, &mut a, i));
+        let layers = std::array::from_fn(|i| Layer::load(&f, &mut a, i, opt.int8));
         let output_norm = a.upload_f32(&f, tensor(&f, "output_norm.weight", T_F32, &[H]));
         let theta = f.get_float("dflash.rope.freq_base") as f32;
         f.drop_page_cache(None);

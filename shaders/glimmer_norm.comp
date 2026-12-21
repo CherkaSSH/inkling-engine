@@ -5,8 +5,15 @@
 layout(local_size_x=256) in;
 layout(push_constant) uniform PC {
     uint64_t X, R, POST, PRE, Y, TAP;
+#ifdef QUANT
+    uint64_t META;
+    uint rows, pad;
+#endif
 } pc;
 shared float sums[16];
+#ifdef QUANT
+shared int isums[16];
+#endif
 float inv_rms(float ss, float eps) {
     float a = subgroupAdd(ss);
     if (gl_SubgroupInvocationID == 0) sums[gl_SubgroupID] = a;
@@ -16,7 +23,14 @@ float inv_rms(float ss, float eps) {
     return inversesqrt(total / 6656.0 + eps);
 }
 void main() {
-    uint t = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, off = t*6656u;
+    uint t = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+#ifdef QUANT
+    uint src = min(t, pc.rows - 1u);
+    uint off = src * 6656u;
+    bool live = t < pc.rows;
+#else
+    uint off = t * 6656u;
+#endif
     float v[26], ss = 0;
     [[unroll]] for (uint j=0; j<26; ++j) {
         v[j] = PF32(pc.X).v[off+d+j*256u];
@@ -28,14 +42,47 @@ void main() {
         uint i = d+j*256u;
         float x = v[j]*scale;
         if (pc.POST != 0ul) x = x*PF32(pc.POST).v[i]+PF32(pc.R).v[off+i];
+#ifdef QUANT
+        if (live) {
+            PF32(pc.R).v[off+i] = x;
+            if (pc.TAP != 0ul) PF32(pc.TAP).v[t*33280u+i] = x;
+        }
+#else
         PF32(pc.R).v[off+i] = x;
         if (pc.TAP != 0ul) PF32(pc.TAP).v[t*33280u+i] = x;
+#endif
         v[j] = x;
         ss += x*x;
     }
     scale = inv_rms(ss, 1e-5);
+#ifdef QUANT
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint lane4 = lane & 3u;
+    for (uint j=0; j<26u; ++j) {
+        uint i = d + j*256u;
+        float y = v[j]*scale*PF32(pc.PRE).v[i];
+        float am = subgroupMax(abs(y));
+        if (lane == 0u) sums[sg] = am;
+        barrier();
+        float sc = subgroupMax(sums[lane]) / 127.0;
+        int q = int(round(y * (sc > 0.0 ? 1.0 / sc : 0.0)));
+        int s16 = subgroupAdd(q);
+        uint q0 = uint(q & 255);
+        uint q1 = uint(subgroupShuffle(q, lane | 1u) & 255);
+        uint q2 = uint(subgroupShuffle(q, lane | 2u) & 255);
+        uint q3 = uint(subgroupShuffle(q, lane | 3u) & 255);
+        uint row = t * 26u + j;
+        if (lane4 == 0u) PU32(pc.Y).v[row * 64u + (d >> 2)] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        if (lane == 0u) isums[sg] = s16;
+        barrier();
+        int total = subgroupAdd(isums[lane]);
+        if (d == 0u) PF32x2(pc.META).v[row] = vec2(sc, sc * float(total));
+        barrier();
+    }
+#else
     [[unroll]] for (uint j=0; j<26; ++j) {
         uint i = d+j*256u;
         PF32(pc.Y).v[off+i] = v[j]*scale*PF32(pc.PRE).v[i];
     }
+#endif
 }

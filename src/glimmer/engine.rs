@@ -137,7 +137,9 @@ impl Engine {
         let n = opt.batch;
         let bytes =
             13 * opt.ctx * if opt.mixed { 320 } else { 1024 } + 39 * opt.ctx.min(WINDOW + n + opt.rewind) * 1024;
-        let need = file.map_size - file.tensor("token_embd.weight").nbytes
+        let wbytes = file.map_size - file.tensor("token_embd.weight").nbytes;
+        let wbytes = if opt.int8 { wbytes * 136 / 144 } else { wbytes };
+        let need = wbytes
             + bytes
             + (128 << 20)
             + n * (H + FF + 2 * FF + H) * 4
@@ -193,17 +195,20 @@ impl Engine {
                 parts("attn_gate", 4096),
             ];
             let gu = [parts("ffn_gate", FF), parts("ffn_up", FF)];
-            al.min_chunk = qkvg.iter().chain(&gu).map(|t| t.nbytes).sum::<usize>()
+            let mat_bytes = qkvg.iter().chain(&gu).map(|t| t.nbytes).sum::<usize>()
                 + attn_out.nbytes
-                + down.nbytes
-                + (4 * H + 256) * 4;
+                + down.nbytes;
+            al.min_chunk = if opt.int8 {
+                mat_bytes * 136 / 144 + 4096
+            } else {
+                mat_bytes
+            } + (4 * H + 256) * 4;
             let mut mat = |p: &[&GgufTensor]| {
                 if opt.int8 {
-                    for t in p {
-                        int8::validate(&file, &t.name);
-                    }
+                    int8::upload(&file, p, &mut al)
+                } else {
+                    upload_mat(&file, p, false, None, &mut al)
                 }
-                upload_mat(&file, p, false, None, &mut al)
             };
             let qkvg = mat(&qkvg);
             let out = mat(&[attn_out]);
@@ -227,16 +232,12 @@ impl Engine {
                 packed,
             });
         }
-        if opt.int8 {
-            int8::validate(&file, "output.weight");
-        }
-        let head = upload_mat(
-            &file,
-            &[tensor(&file, "output.weight", H, VOCAB, T_Q4_K)],
-            false,
-            None,
-            &mut al,
-        );
+        let head_t = tensor(&file, "output.weight", H, VOCAB, T_Q4_K);
+        let head = if opt.int8 {
+            int8::upload(&file, &[head_t], &mut al)
+        } else {
+            upload_mat(&file, &[head_t], false, None, &mut al)
+        };
         file.drop_page_cache(Some((embedding.file_offset, embedding.nbytes)));
         let draft = opt.dflash.as_ref().map(|p| Draft::new(&mut g, p, n, &opt));
         let taps = draft
@@ -371,13 +372,22 @@ impl Engine {
                 g.project(w, src, dst, count);
             }
         };
-        g.dispatch("glimmer_norm", &[r, r, 0, self.layers[0].attn, x, 0], [n as u32, 1, 1]);
+        let mut cur_q = if self.opt.int8 {
+            int8::norm_quant(g, r, r, 0, self.layers[0].attn, 0, n)
+        } else {
+            g.dispatch("glimmer_norm", &[r, r, 0, self.layers[0].attn, x, 0], [n as u32, 1, 1]);
+            (0, 0)
+        };
         for (i, l) in self.layers.iter().enumerate() {
             let last = i + 1 == self.layers.len();
             let window = if l.local { WINDOW as u32 } else { 0 };
             let k = l.kv.addr;
             let v = k + (l.cells * 2 * if l.packed { 80 } else { 256 }) as u64;
-            project(g, l.qkvg, x, buf, n);
+            if self.opt.int8 {
+                int8::project_packed(g, l.qkvg, cur_q.0, cur_q.1, buf, n);
+            } else {
+                project(g, l.qkvg, x, buf, n);
+            }
             let prep = Prep(
                 [buf, k, v, l.qn, l.kn],
                 [
@@ -439,11 +449,13 @@ impl Engine {
             );
             g.dispatch("glimmer_merge", &pc, [32, pc.n, 1]);
             project(g, l.out, x, y, count);
-            g.dispatch("glimmer_norm", &[y, res, l.post_attn, l.ffn, x, 0], [pc.n, 1, 1]);
-            project(g, l.gu, x, buf, count);
             if self.opt.int8 {
+                let (q, qrows) = int8::norm_quant(g, y, res, l.post_attn, l.ffn, 0, count);
+                int8::project_packed(g, l.gu, q, qrows, buf, count);
                 int8::project(g, l.down, buf, y, count, true);
             } else {
+                g.dispatch("glimmer_norm", &[y, res, l.post_attn, l.ffn, x, 0], [pc.n, 1, 1]);
+                project(g, l.gu, x, buf, count);
                 g.swiglu_down(l.down, buf, x, y, count);
             }
             let tap = self
@@ -457,10 +469,18 @@ impl Engine {
                 })
                 .unwrap_or(0);
             let next = if last { self.norm } else { self.layers[i + 1].attn };
-            g.dispatch("glimmer_norm", &[y, res, l.post_ffn, next, x, tap], [pc.n, 1, 1]);
+            if self.opt.int8 {
+                cur_q = int8::norm_quant(g, y, res, l.post_ffn, next, tap, count);
+            } else {
+                g.dispatch("glimmer_norm", &[y, res, l.post_ffn, next, x, tap], [pc.n, 1, 1]);
+            }
         }
         if rows > 0 {
-            project(g, self.head, x, buf, rows);
+            if self.opt.int8 {
+                int8::project_packed(g, self.head, cur_q.0, cur_q.1, buf, rows);
+            } else {
+                project(g, self.head, x, buf, rows);
+            }
             g.dispatch(
                 "glimmer_logits",
                 &Logits(buf, self.logits.addr, 0.19611613, 20.),

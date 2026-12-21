@@ -2,9 +2,10 @@
 //! can have eight independent scales and minima and need the generic path.
 use super::engine::H;
 use crate::die;
-use crate::gguf::GgufFile;
-use crate::model::GpuMat;
+use crate::gguf::{GgufFile, GgufTensor, T_Q4_K};
+use crate::model::{Allocator, GpuMat};
 use crate::nano::graph::Graph;
+use crate::util::fp16_to_f32;
 
 fn uniform(block: &[u8]) -> bool {
     // Each sub-block's scale is one. The low six bits of min are
@@ -13,12 +14,49 @@ fn uniform(block: &[u8]) -> bool {
     block[4..8] == [1; 4] && block[8..12] == [m | ((m >> 4) << 6); 4] && block[12..16] == [(m << 4) | 1; 4]
 }
 
-pub(super) fn validate(file: &GgufFile, name: &str) {
-    let t = file.tensor(name);
-    if !file.tensor_data(t).chunks_exact(144).all(uniform) {
-        die!(
-            "{name}: --int8 requires Meta's uniform group-256 INT4 weights; use the default kernels for other Q4_K files"
-        );
+/// Upload validated uniform group-256 Q4_K tensors in compact 136-byte planar form:
+/// 128-byte aligned nibbles in `q` + 8-byte exact FP32 `(d, dmin * m)` in `s`.
+pub(super) fn upload(file: &GgufFile, parts: &[&GgufTensor], al: &mut Allocator<'_>) -> GpuMat {
+    let k = parts[0].ne[0] as usize;
+    let m: usize = parts.iter().map(|t| t.ne[1] as usize).sum();
+    debug_assert_eq!(k % 256, 0);
+    let blk_row = k / 256;
+    let total_blocks = m * blk_row;
+    let (q_addr, q_dst) = al.alloc(total_blocks * 128);
+    let (s_addr, s_dst) = al.alloc(total_blocks * 8);
+    let mut b_idx = 0usize;
+    for t in parts {
+        assert_eq!(t.ne[0] as usize, k);
+        assert_eq!(t.ty, T_Q4_K);
+        let data = file.tensor_data(t);
+        for blk in data.chunks_exact(144) {
+            if !uniform(blk) {
+                die!(
+                    "{}: --int8 requires Meta's uniform group-256 INT4 weights; use the default kernels for other Q4_K files",
+                    t.name
+                );
+            }
+            let d = fp16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let dmin = fp16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+            let min = (blk[8] & 63) as f32;
+            let sm = [d, dmin * min];
+            // SAFETY: freshly allocated disjoint mapped buffers sized for `total_blocks`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(blk.as_ptr().add(16), q_dst.add(b_idx * 128), 128);
+                std::ptr::copy_nonoverlapping(sm.as_ptr().cast::<u8>(), s_dst.add(b_idx * 8), 8);
+            }
+            b_idx += 1;
+        }
+    }
+    debug_assert_eq!(b_idx, total_blocks);
+    GpuMat {
+        ty: T_Q4_K,
+        k: k as u32,
+        m: m as u32,
+        q: q_addr,
+        s: s_addr,
+        blk_row: blk_row as u32,
+        ..Default::default()
     }
 }
 
@@ -36,6 +74,7 @@ struct Quant {
 #[derive(Clone, Copy)]
 struct Project {
     w: u64,
+    s: u64,
     x: u64,
     meta: u64,
     y: u64,
@@ -45,28 +84,54 @@ struct Project {
     offset: u32,
 }
 
-/// Glimmer's dense projections concatenate all output rows at upload.
-/// Only the target FFN down projection consumes a [gate, up] pair.
-pub(super) fn project(g: &mut Graph, w: GpuMat, x: u64, y: u64, n: usize, swiglu: bool) {
-    debug_assert_eq!(w.blk_row * 256, w.k);
-    debug_assert!(w.m.is_multiple_of(64));
-    debug_assert!(!swiglu || w.k as usize == 3 * H);
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NormQuant {
+    x: u64,
+    r: u64,
+    post: u64,
+    pre: u64,
+    q: u64,
+    tap: u64,
+    meta: u64,
+    rows: u32,
+    pad: u32,
+}
+
+#[inline]
+pub(super) fn padded_rows(n: usize) -> u32 {
     let n = n as u32;
-    // Pad the last cooperative matrix to eight columns, not the entire
-    // 128-column workgroup. Unused columns cannot affect the other lanes.
-    let rows = if n > 16 { n.next_multiple_of(8) } else { n };
-    let q = g.activation_scratch(rows as usize * w.blk_row as usize * 264);
-    let quant = Quant {
+    if n > 16 { n.next_multiple_of(8) } else { n }
+}
+
+/// Fused RMSNorm + residual + optional tap + group-256 INT8 quantization for `H = 6656`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn norm_quant(g: &mut Graph, x: u64, r: u64, post: u64, pre: u64, tap: u64, n: usize) -> (u64, u32) {
+    let rows = padded_rows(n);
+    let q = g.activation_scratch(rows as usize * (H / 256) * 264);
+    let pc = NormQuant {
         x,
+        r,
+        post,
+        pre,
         q,
-        k: w.k,
-        rows: n,
-        swiglu: swiglu as u32,
+        tap,
+        meta: q + u64::from(rows * H as u32),
+        rows: n as u32,
         pad: 0,
     };
-    g.dispatch("glimmer_quant", &quant, [w.blk_row, rows, 1]);
+    g.dispatch("glimmer_norm_q", &pc, [rows, 1, 1]);
+    (q, rows)
+}
+
+pub(super) fn project_packed(g: &mut Graph, w: GpuMat, q: u64, rows: u32, y: u64, n: usize) {
+    debug_assert_eq!(w.blk_row * 256, w.k);
+    debug_assert!(w.m.is_multiple_of(64));
+    debug_assert_ne!(w.s, 0);
+    let n = n as u32;
     let pc = Project {
         w: w.q,
+        s: w.s,
         x: q,
         meta: q + u64::from(rows * w.k),
         y,
@@ -90,11 +155,30 @@ pub(super) fn project(g: &mut Graph, w: GpuMat, x: u64, y: u64, n: usize, swiglu
     }
 }
 
+/// Glimmer's dense projections concatenate all output rows at upload.
+/// Only the target FFN down projection consumes a [gate, up] pair.
+pub(super) fn project(g: &mut Graph, w: GpuMat, x: u64, y: u64, n: usize, swiglu: bool) {
+    debug_assert_eq!(w.blk_row * 256, w.k);
+    debug_assert!(w.m.is_multiple_of(64));
+    debug_assert!(!swiglu || w.k as usize == 3 * H);
+    let rows = padded_rows(n);
+    let q = g.activation_scratch(rows as usize * w.blk_row as usize * 264);
+    let quant = Quant {
+        x,
+        q,
+        k: w.k,
+        rows: n as u32,
+        swiglu: swiglu as u32,
+        pad: 0,
+    };
+    g.dispatch("glimmer_quant", &quant, [w.blk_row, rows, 1]);
+    project_packed(g, w, q, rows, y, n);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf::T_Q4_K;
-    use crate::util::f32_to_fp16;
     use crate::vk::VkContext;
 
     #[test]
@@ -115,19 +199,17 @@ mod tests {
         let mut g = Graph::with_width(&vk, 136, 3 * H);
         for (k, swiglu) in [(512, false), (3 * H, true)] {
             let m = 64;
-            let mut weights = vk.alloc(k * m / 256 * 144, "INT4 test", false);
-            for (i, b) in weights.as_mut_slice()[..k * m / 256 * 144]
-                .chunks_exact_mut(144)
-                .enumerate()
-            {
-                let scale = 1.0 / 128.0;
-                let min = (i % 64) as u8;
-                b[..2].copy_from_slice(&f32_to_fp16(scale).to_le_bytes());
-                b[2..4].copy_from_slice(&f32_to_fp16(scale / 4.).to_le_bytes());
-                b[4..8].fill(1);
-                b[8..12].fill(min | ((min >> 4) << 6));
-                b[12..16].fill((min << 4) | 1);
-                for (j, v) in b[16..].iter_mut().enumerate() {
+            let nblks = k * m / 256;
+            let mut weights = vk.alloc(nblks * 128, "INT4 test q", false);
+            let mut scales = vk.alloc(nblks * 8, "INT4 test s", false);
+            for i in 0..nblks {
+                let scale = 1.0f32 / 128.0;
+                let min = (i % 64) as f32;
+                let sm = [scale, (scale / 4.0) * min];
+                scales.as_mut_slice()[i * 8..(i + 1) * 8]
+                    .copy_from_slice(unsafe { std::slice::from_raw_parts(sm.as_ptr().cast::<u8>(), 8) });
+                let b = &mut weights.as_mut_slice()[i * 128..(i + 1) * 128];
+                for (j, v) in b.iter_mut().enumerate() {
                     *v = (i * 23 + j * 11) as u8;
                 }
             }
@@ -136,6 +218,7 @@ mod tests {
                 k: k as u32,
                 m: m as u32,
                 q: weights.addr,
+                s: scales.addr,
                 blk_row: (k / 256) as u32,
                 ..Default::default()
             };

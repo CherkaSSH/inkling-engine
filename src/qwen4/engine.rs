@@ -1080,11 +1080,21 @@ impl Q4Engine {
 
     /// blob[t] = int8(X[t][0..k]) for the current tokens; XMX batches also get the f16 copy at `x16_of(q, k)`
     fn quant(&mut self, x: u64, xstride: usize, k: usize, q: u64) {
+        self.quant_inner(x, xstride, k, q, false);
+    }
+
+    fn quant_for(&mut self, x: u64, xstride: usize, k: usize, q: u64, w: &GpuMat) {
+        self.quant_inner(x, xstride, k, q, self.use_xmx(w));
+    }
+
+    fn quant_inner(&mut self, x: u64, xstride: usize, k: usize, q: u64, xmx_only: bool) {
         if !k.is_multiple_of(32) {
             die!("quant: K={k} is not a multiple of 32");
         }
-        let n = [k as u32, xstride as u32, blob(k) as u32, 0];
-        self.op("quant", [x, q, 0, 0], n, [0.0; 2], [k.div_ceil(256) as u32, self.ntok as u32, 1]);
+        if !xmx_only {
+            let n = [k as u32, xstride as u32, blob(k) as u32, 0];
+            self.op("quant", [x, q, 0, 0], n, [0.0; 2], [k.div_ceil(256) as u32, self.ntok as u32, 1]);
+        }
         if self.ntok > XMX_MIN {
             if xstride != k {
                 die!("quant: XMX batches need contiguous rows (K={k}, stride {xstride})");
@@ -2072,7 +2082,7 @@ impl Q4Engine {
         let p = qp([sel, 0, aout, 0, q, qgate, c.0, c.1], [nh as u32, nkv as u32, d as u32, p0, tq, kp as u32, sel_stride, if need_sparse { topn } else { 0 }], [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0]);
         self.dispatch(attn, 0, 16, &p, [(nh / hg) as u32, n, 1]);
         self.dump(&format!("attn_gated-{il}"), self.lay.aout, nh * d);
-        self.quant(aout, nh * d, nh * d, aoutq);
+        self.quant_for(aout, nh * d, nh * d, aoutq, &a.wo);
         self.mv(&a.wo, aoutq, nh * d, out, e);
         self.dump(&format!("attn_output-{il}"), self.lay.out, e);
     }
@@ -2265,7 +2275,7 @@ impl Q4Engine {
         self.rms(h, he, mh.hnorm, he, xn, he, e, hc, hp.eps);
         self.op("cat2", [mix, xn, x, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [(2 * e).div_ceil(256) as u32, hc as u32, n as u32]);
         self.ntok = n * hc;
-        self.quant(x, 2 * e, 2 * e, xq);
+        self.quant_for(x, 2 * e, 2 * e, xq, &mh.eh_proj);
         self.mv(&mh.eh_proj, xq, 2 * e, res, e);
         self.ntok = n;
         self.dump("mtp_eh_proj", self.lay.res, he);
