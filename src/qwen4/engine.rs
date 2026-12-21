@@ -121,8 +121,7 @@ const XMX_MIN: usize = 64;
 /// per-token results are bit-identical to single-token decode.
 pub const MAX_VERIFY: usize = 8;
 
-/// Rows per MTP pass (prompt ingestion runs in slices of this many). With hc streams the eh_proj input has
-/// MTP_T * hc rows, which must stay <= XMX_MIN (DP4A path; its activation region has no f16 copy).
+/// Maximum prompt rows per MTP pass, before expanding hyper-connection streams.
 const MTP_T: usize = 16;
 
 // The second reduction pass consumes one record per lane in a single workgroup.
@@ -314,7 +313,11 @@ impl Layout {
         // MTP reuses verified token embeddings, appending one new anchor.
         let input = if m.mtp.is_some() { take(&mut off, (t + 1) * e * 4) } else { out };
         let mtp_x = take(&mut off, if m.mtp.is_some() { MTP_T * hc * 2 * e * 4 } else { 0 });
-        let mtp_xq = take(&mut off, if m.mtp.is_some() { qregion(MTP_T * hc, 2 * e) } else { 0 });
+        // eh_proj stays on DP4A. Unlike trunk regions this needs no max_t-strided F16 copy.
+        let mtp_xq = take(&mut off, if m.mtp.is_some() {
+            assert!(MTP_T * hc <= XMX_MIN, "MTP slice exceeds DP4A capacity");
+            MTP_T * hc * blob(2 * e)
+        } else { 0 });
         let mtp_h = take(&mut off, if m.mtp.is_some() { t * hc * e * 4 } else { 0 });
 
         // Mutually-exclusive scratch union: GDN | QSA | MoE+shared | PLE (never overlap in time)
@@ -1306,37 +1309,44 @@ impl Q4Engine {
         self.dump(&format!("linear_attn_out-{il}"), self.lay.out, e);
     }
 
+    fn router_logits(&mut self, w: GpuMat, next: Option<GpuMat>, e: usize, ne: usize) {
+        let n = self.ntok as u32;
+        let mix = self.at(self.lay.mix);
+        let y = self.at(self.lay.rlog);
+        let dims = [e as u32, ne as u32, e as u32, n];
+        let grid = |z| [ne.div_ceil(4) as u32, n.div_ceil(8), z];
+        let op = |ty| if ty == crate::gguf::T_BF16 { "mv_bf16" } else { "mv_f32" };
+        if let Some(b) = next && b.ty == w.ty && w.ty != crate::gguf::T_Q8_0 {
+            self.op(op(w.ty), [w.q, mix, y, b.q], dims, [0.0; 2], grid(2));
+            return;
+        }
+        for (i, mat) in std::iter::once(w).chain(next).enumerate() {
+            let dst = y + (i * self.ntok * ne * 4) as u64;
+            if mat.ty == crate::gguf::T_Q8_0 {
+                self.mv(&mat, self.at(self.lay.mixq), e, dst, ne);
+            } else {
+                self.op(op(mat.ty), [mat.q, mix, dst, 0], dims, [0.0; 2], grid(1));
+            }
+        }
+    }
+
     /// routed MoE + gated shared expert on `mix` -> `out`
     fn ffn(&mut self, m: &Q4Model, il: usize) {
         let hp = &m.hp;
         let l = m.layers[il];
         let (e, ne, nu) = (hp.n_embd, hp.n_expert, hp.n_used);
         let n = self.ntok as u32;
-        let (mix, rlog, ids, wts) = (self.at(self.lay.mix), self.at(self.lay.rlog), self.ids_addr(), self.at(self.lay.wts));
+        let (rlog, ids, wts) = (self.at(self.lay.rlog), self.ids_addr(), self.at(self.lay.wts));
         // decode and verification batches: guess the next layer's experts by running its router on this layer's FFN
         // input; the guesses land in token slots [n, 2n) of the routing buffers (free for such small batches)
         let streamed = self.experts.is_some() && il < m.expert_src.len();
         let nt = self.ntok;
         let spec = streamed && nt <= MAX_VERIFY && 2 * nt <= self.max_t && il + 1 < m.expert_src.len();
-        let r_op = if l.router_bf16 { "mv_bf16" } else { "mv_f32" };
-        if spec {
-            let nl = &m.layers[il + 1];
-            if nl.router_bf16 == l.router_bf16 {
-                self.op(r_op, [l.router, mix, rlog, nl.router], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 2]);
-            } else {
-                let n_op = if nl.router_bf16 { "mv_bf16" } else { "mv_f32" };
-                self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
-                self.op(n_op, [nl.router, mix, rlog + (n as usize * ne * 4) as u64, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
-            }
-            self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
-            self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, 2 * n, 0], [hp.expert_weights_scale, 0.0], [2 * n, 1, 1]);
-            self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
-        } else {
-            self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
-            self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
-            self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
-            self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
-        }
+        self.router_logits(l.router, spec.then(|| m.layers[il + 1].router), e, ne);
+        self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
+        let rows = if spec { 2 * n } else { n };
+        self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, rows, 0], [hp.expert_weights_scale, 0.0], [rows, 1, 1]);
+        self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
         // When profiling/dumping is off and a shared expert is present, submit the shared-expert body in a
         // second command buffer BEFORE waiting on the routing fence so GPU compute overlaps with CPU ensure().
         let overlap_sh = streamed && l.sh_gu.a.m != 0 && self.prof.is_none() && self.dump.is_none();
@@ -1601,14 +1611,13 @@ impl Q4Engine {
         let l = m.layers[il];
         let (e, ne, nu) = (hp.n_embd, hp.n_expert, hp.n_used);
         let n = self.ntok as u32;
-        let (mix, rlog, wts) = (self.at(self.lay.mix), self.at(self.lay.rlog), self.at(self.lay.wts));
+        let (rlog, wts) = (self.at(self.lay.rlog), self.at(self.lay.wts));
         let ids = self.rb_at(self.rb_lay.ids_all + il * MAX_VERIFY * nu * 4);
         let (slot_gu, slot_dn) = {
             let c = self.experts.as_ref().unwrap();
             (c.table_gu(il), c.table_dn(il))
         };
-        let r_op = if l.router_bf16 { "mv_bf16" } else { "mv_f32" };
-        self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
+        self.router_logits(l.router, None, e, ne);
         self.op("route", [rlog, ids, wts, slot_gu], [ne as u32, nu as u32, n, il as u32], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         self.moe_dp4a(m, il, slot_gu, slot_dn, ids);
         self.shared_expert(m, il);
@@ -2264,6 +2273,7 @@ impl Q4Engine {
     }
 
     fn mtp_pass_inner(&mut self, m: &Q4Model, n: usize, emb: u64, h: u64, pos0: usize, cache_only: bool) {
+        assert!(n <= MTP_T);
         let hp = &m.hp;
         let mh = m.mtp.unwrap();
         let (e, hc, il) = (hp.n_embd, hp.hc, hp.n_layer);
@@ -2275,7 +2285,7 @@ impl Q4Engine {
         self.rms(h, he, mh.hnorm, he, xn, he, e, hc, hp.eps);
         self.op("cat2", [mix, xn, x, 0], [e as u32, hc as u32, 0, 0], [0.0; 2], [(2 * e).div_ceil(256) as u32, hc as u32, n as u32]);
         self.ntok = n * hc;
-        self.quant_for(x, 2 * e, 2 * e, xq, &mh.eh_proj);
+        self.quant(x, 2 * e, 2 * e, xq);
         self.mv(&mh.eh_proj, xq, 2 * e, res, e);
         self.ntok = n;
         self.dump("mtp_eh_proj", self.lay.res, he);

@@ -241,9 +241,8 @@ pub struct Q4Layer {
     pub gdn: Option<Gdn>,
     pub qsa: Option<Qsa>,
     pub ple: Option<Ple>,
-    /// f32 or native bf16 [n_expert][n_embd]
-    pub router: u64,
-    pub router_bf16: bool,
+    /// F32, native BF16 or requantized Q8_0 [n_expert][n_embd].
+    pub router: GpuMat,
     /// per expert [gate rows | up rows]; when streamed only the plane geometry is set (`q == 0`)
     pub exp_gu: GpuMat,
     pub exp_down: GpuMat,
@@ -409,20 +408,22 @@ impl<'f> Loader<'f, '_> {
         addr
     }
 
-    /// Keep BF16 router matrices in native BF16 (half the bytes, bit-identical F32 dot); other types upload as F32.
-    fn router_mat(&mut self, name: &str) -> (u64, bool) {
+    fn router_mat(&mut self, name: &str) -> GpuMat {
         let (_, f, t) = self.t(name);
+        if t.ty == T_BF16 && self.q8_bf16 {
+            return self.mat(&[name]);
+        }
         if t.ty == T_BF16 && t.ne[0] % 4 == 0 {
             let nbytes = t.nbytes;
             self.size_next_chunk();
             self.est += align256(nbytes);
-            let Some(al) = self.al.as_mut() else { return (0, true) };
+            let Some(al) = self.al.as_mut() else { return GpuMat::default() };
             let (addr, host) = al.alloc(nbytes);
             // SAFETY: fresh host-mapped allocation of nbytes matching raw BF16 tensor bytes
             unsafe { std::ptr::copy_nonoverlapping(f.tensor_data(t).as_ptr(), host, nbytes) };
-            return (addr, true);
+            return GpuMat { q: addr, ty: T_BF16, ..Default::default() };
         }
-        (self.f32(name), false)
+        GpuMat { q: self.f32(name), ty: T_F32, ..Default::default() }
     }
 
     fn hc_mix(&mut self, p: &str, inject: bool) -> HcMix {
@@ -520,7 +521,7 @@ impl<'f> Loader<'f, '_> {
                 conv: self.f32(&b("ple_conv1d.weight")),
             });
         }
-        (l.router, l.router_bf16) = self.router_mat(&b("ffn_gate_inp.weight"));
+        l.router = self.router_mat(&b("ffn_gate_inp.weight"));
         (l.exp_gu, l.exp_down) = self.experts(il);
         if self.has(&b("ffn_up_shexp.weight")) {
             l.sh_gu = self.stacked(&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight"));

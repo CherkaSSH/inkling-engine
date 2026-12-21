@@ -25,12 +25,15 @@ float inv_rms(float ss, float eps) {
 void main() {
     uint t = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
 #ifdef QUANT
-    uint src = min(t, pc.rows - 1u);
-    uint off = src * 6656u;
-    bool live = t < pc.rows;
-#else
-    uint off = t * 6656u;
+    // X and R can alias. Padding must not read any live residual row.
+    if (t >= pc.rows) {
+        for (uint i = d; i < 6656u / 4u; i += 256u)
+            PU32(pc.Y).v[t * 1664u + i] = 0u;
+        if (d < 26u) PF32x2(pc.META).v[t * 26u + d] = vec2(0.0);
+        return;
+    }
 #endif
+    uint off = t * 6656u;
     float v[26], ss = 0;
     [[unroll]] for (uint j=0; j<26; ++j) {
         v[j] = PF32(pc.X).v[off+d+j*256u];
@@ -42,15 +45,8 @@ void main() {
         uint i = d+j*256u;
         float x = v[j]*scale;
         if (pc.POST != 0ul) x = x*PF32(pc.POST).v[i]+PF32(pc.R).v[off+i];
-#ifdef QUANT
-        if (live) {
-            PF32(pc.R).v[off+i] = x;
-            if (pc.TAP != 0ul) PF32(pc.TAP).v[t*33280u+i] = x;
-        }
-#else
         PF32(pc.R).v[off+i] = x;
         if (pc.TAP != 0ul) PF32(pc.TAP).v[t*33280u+i] = x;
-#endif
         v[j] = x;
         ss += x*x;
     }
