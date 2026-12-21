@@ -96,14 +96,11 @@ void main() {
         if (lane==0) factor[sg]=alpha;
         barrier();
         if (p>lo) {
-            [[unroll]] for (uint j=0; j<2; ++j)
-                coopMatStore(outv[j],kv,a*1024u+b*16u+j*8u,128u,gl_CooperativeMatrixLayoutRowMajor);
-            barrier();
-            for (uint j=tid; j<2048; j+=128u) kv[j]=floatBitsToUint(uintBitsToFloat(kv[j])*factor[j/128u]);
-            barrier();
-            [[unroll]] for (uint j=0; j<2; ++j)
-                coopMatLoad(outv[j],kv,a*1024u+b*16u+j*8u,128u,gl_CooperativeMatrixLayoutRowMajor);
-            barrier();
+            [[unroll]] for (uint z=0; z<8; ++z) {
+                float f = factor[a*8u+z];
+                outv[0][z] *= f;
+                outv[1][z] *= f;
+            }
         }
         // V transpose, packing two token rows in each word.
         for (uint j=tid; j<512; j+=128u) {

@@ -130,6 +130,7 @@ pub(super) struct Draft {
     theta: f32,
     confidence: f32,
     tree: bool,
+    int8: bool,
     cells: usize,
     cache: VkBuffer,
     embeddings: VkBuffer,
@@ -169,6 +170,12 @@ impl Draft {
         let selector = matrix("selector_hidden.weight", T_BF16, H, RANK);
         let pred = matrix("selector_predecessor.weight", T_BF16, RANK, VOCAB).q;
         let succ = matrix("selector_successor.weight", T_BF16, RANK, VOCAB).q;
+        if opt.int8 {
+            super::int8::validate(&f, "fc.weight");
+            for i in 0..LAYERS {
+                super::int8::validate(&f, &format!("blk.{i}.ffn_down.weight"));
+            }
+        }
         let fc = matrix("fc.weight", T_Q4_K, 5 * H, H);
         let enc_norm = a.upload_f32(&f, tensor(&f, "enc.output_norm.weight", T_F32, &[H]));
         let layers = std::array::from_fn(|i| Layer::load(&f, &mut a, i));
@@ -196,6 +203,7 @@ impl Draft {
             theta,
             confidence: opt.confidence,
             tree: opt.tree,
+            int8: opt.int8,
             cells,
             cache,
             embeddings: scratch(2 * H),
@@ -231,7 +239,11 @@ impl Draft {
             return;
         }
         assert!(n <= self.cells - 2 * WINDOW);
-        g.project(self.fc, taps, self.work.addr, n);
+        if self.int8 {
+            super::int8::project(g, self.fc, taps, self.work.addr, n, false);
+        } else {
+            g.project(self.fc, taps, self.work.addr, n);
+        }
         g.rms(self.work.addr, self.enc_norm, self.norm.addr, H as u32, n);
         let groups: [(&[GpuMat], u64); LAYERS] = std::array::from_fn(|i| {
             let dst = self.work.addr + (i * n * 2 * KV * 4) as u64;
@@ -299,7 +311,11 @@ impl Draft {
 
             self.conv_input(g, &layer.ffn, self.x.addr, n, n);
             g.project_packed(&[(&[layer.gate_up], work)], packed, n, false);
-            g.swiglu_down(layer.down, work, 0, norm, n);
+            if self.int8 {
+                super::int8::project(g, layer.down, work, norm, n, true);
+            } else {
+                g.swiglu_down(layer.down, work, 0, norm, n);
+            }
             self.conv_output(g, &layer.ffn, self.x.addr, n, n);
         }
     }
@@ -316,7 +332,12 @@ impl Draft {
             H as u32,
             n,
         );
-        g.projections(&[(&[head], logits), (&[self.selector], gate)], self.norm.addr, n);
+        if self.int8 {
+            super::int8::project(g, head, self.norm.addr, logits, n, false);
+            g.project(self.selector, self.norm.addr, gate, n);
+        } else {
+            g.projections(&[(&[head], logits), (&[self.selector], gate)], self.norm.addr, n);
+        }
 
         // The convolution's packed scratch is idle until the next block.
         let stride = (n * TOP * 4) as u64;

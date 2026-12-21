@@ -81,7 +81,8 @@ pub(super) fn project(g: &mut Graph, w: GpuMat, x: u64, y: u64, n: usize, swiglu
         let name = match n {
             1 => "glimmer_mv1",
             2..=4 => "glimmer_mv4",
-            5..=8 => "glimmer_mv8",
+            5..=6 => "glimmer_mv6",
+            7..=8 => "glimmer_mv8",
             9..=12 => "glimmer_mv12",
             _ => "glimmer_mv16",
         };

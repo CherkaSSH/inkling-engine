@@ -1,6 +1,7 @@
 //! Routed-expert slot cache for `qwen4exp`: experts stay on the SSD and are read into GPU-visible slots on demand
 //! (io_uring + O_DIRECT through `model::UringReader`), LRU eviction. A per-call slot table (expert -> slot base)
 //! feeds the `SLOT` path of `moe_gu_*` / `moe_down_*`.
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -51,6 +52,12 @@ pub struct ExpertCache {
     /// (layer, expert) held by each slot, -1 when empty
     owner: Vec<(i32, i32)>,
     last_use: Vec<u64>,
+    /// idle (non-pending) slots ordered by (occupied, last_use, slot_idx)
+    lru: BTreeSet<(u8, u64, usize)>,
+    /// whether slot is currently indexed in `lru` (false while pending)
+    in_lru: Vec<bool>,
+    /// slots removed from `lru` while their async read completes
+    pending_slots: Vec<usize>,
     /// filled by a prefetch and not demanded yet
     prefetched: Vec<bool>,
     /// slot's GPU address is published in `table` (pending == 0)
@@ -147,6 +154,9 @@ impl ExpertCache {
             pending: (0..n_slots).map(|_| AtomicI32::new(0)).collect(),
             owner: vec![(-1, -1); n_slots],
             last_use: vec![0; n_slots],
+            lru: (0..n_slots).map(|s| (0u8, 0u64, s)).collect(),
+            in_lru: vec![true; n_slots],
+            pending_slots: Vec::new(),
             prefetched: vec![false; n_slots],
             published: vec![false; n_slots],
             unpublished: Vec::new(),
@@ -237,15 +247,53 @@ impl ExpertCache {
         bytes
     }
 
+    #[inline]
+    fn lru_key(&self, s: usize) -> (u8, u64, usize) {
+        (u8::from(self.owner[s].0 >= 0), self.last_use[s], s)
+    }
+
+    #[inline]
+    fn touch_slot(&mut self, s: usize, tick: u64) {
+        if self.in_lru[s] {
+            self.lru.remove(&self.lru_key(s));
+            self.last_use[s] = tick;
+            self.lru.insert(self.lru_key(s));
+        } else {
+            self.last_use[s] = tick;
+        }
+    }
+
+    fn reclaim_completed(&mut self) {
+        let mut i = 0;
+        while i < self.pending_slots.len() {
+            let s = self.pending_slots[i];
+            if s >= self.slots.len() || self.in_lru[s] {
+                self.pending_slots.swap_remove(i);
+                continue;
+            }
+            if self.pending[s].load(Ordering::Acquire) == 0 {
+                let key = self.lru_key(s);
+                self.lru.insert(key);
+                self.in_lru[s] = true;
+                self.pending_slots.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Least recently used slot not touched at `tick` and not being filled (empty slots first).
-    fn victim(&self, tick: u64) -> Option<usize> {
-        (0..self.slots.len())
-            .filter(|&i| self.last_use[i] < tick && self.pending[i].load(Ordering::Acquire) == 0)
-            .min_by_key(|&i| (self.owner[i].0 >= 0, self.last_use[i]))
+    fn victim(&mut self, tick: u64) -> Option<usize> {
+        self.reclaim_completed();
+        self.lru.first().copied().filter(|&(_, lu, _)| lu < tick).map(|(_, _, s)| s)
     }
 
     /// Give slot `s` to expert `e` of layer `il` and queue its reads.
     fn assign(&mut self, m: &Q4Model, il: usize, e: usize, s: usize, last_use: u64, jobs: &mut [Vec<IoJob>]) {
+        if self.in_lru[s] {
+            self.lru.remove(&self.lru_key(s));
+            self.in_lru[s] = false;
+        }
         let (ol, oe) = self.owner[s];
         if ol >= 0 {
             self.slot_of[ol as usize][oe as usize] = -1;
@@ -256,6 +304,7 @@ impl ExpertCache {
         self.last_use[s] = last_use;
         self.slot_of[il][e] = s as i32;
         self.pending[s].store(3, Ordering::Relaxed);
+        self.pending_slots.push(s);
         self.stats.bytes_io += self.jobs(m, il, e, s, jobs);
     }
 
@@ -268,6 +317,7 @@ impl ExpertCache {
                 r.poll();
             }
         }
+        self.reclaim_completed();
         let mut i = 0;
         while i < self.unpublished.len() {
             let s = self.unpublished[i];
@@ -301,7 +351,7 @@ impl ExpertCache {
             let s = self.slot_of[il][e as usize];
             if s >= 0 {
                 let s = s as usize;
-                self.last_use[s] = tick;
+                self.touch_slot(s, tick);
                 self.stats.hits += 1;
                 if std::mem::take(&mut self.prefetched[s]) {
                     self.stats.prefetch_hits += 1;
@@ -327,7 +377,7 @@ impl ExpertCache {
             let s = self.slot_of[il][e as usize];
             if s >= 0 {
                 let s = s as usize;
-                self.last_use[s] = tick;
+                self.touch_slot(s, tick);
                 self.stats.hits += 1;
                 if std::mem::take(&mut self.prefetched[s]) {
                     self.stats.prefetch_hits += 1;
@@ -396,6 +446,7 @@ impl ExpertCache {
                 }
             }
         }
+        self.reclaim_completed();
         for &e in ids {
             let e = e as usize;
             let s = self.slot_of[il][e] as usize;
@@ -524,7 +575,11 @@ impl ExpertCache {
         for sr in &mut self.readers {
             sr.reader.as_mut().unwrap().drain_all();
         }
+        self.reclaim_completed();
         for s in first..self.slots.len() {
+            if self.in_lru[s] {
+                self.lru.remove(&self.lru_key(s));
+            }
             let (ol, oe) = self.owner[s];
             if ol >= 0 {
                 self.slot_of[ol as usize][oe as usize] = -1;
@@ -534,6 +589,8 @@ impl ExpertCache {
         self.slots.truncate(first);
         self.owner.truncate(first);
         self.last_use.truncate(first);
+        self.in_lru.truncate(first);
+        self.pending_slots.retain(|&s| s < first);
         self.prefetched.truncate(first);
         self.published.truncate(first);
         self.unpublished.retain(|&s| s < first);

@@ -23,6 +23,7 @@ struct Op {
 pub(crate) struct Graph {
     pub vk: Arc<VkContext>,
     cb: vk::CommandBuffer,
+    bound: vk::Pipeline,
     pipes: HashMap<(u32, u32), HashMap<String, VkPipeline>>,
     names: HashMap<(u32, usize, u32, u32), Arc<str>>,
     pub grids: u64,
@@ -46,6 +47,7 @@ impl Graph {
         Self {
             vk: vk.clone(),
             cb: vk.begin(true),
+            bound: vk::Pipeline::null(),
             pipes: HashMap::new(),
             names: HashMap::new(),
             grids: buf.addr,
@@ -63,6 +65,10 @@ impl Graph {
     }
 
     pub(crate) fn launch<P: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &P, grid: [u32; 3]) {
+        self.launch_bar(name, wg, sg, p, grid, true);
+    }
+
+    pub(crate) fn launch_bar<P: Copy>(&mut self, name: &str, wg: u32, sg: u32, p: &P, grid: [u32; 3], bar: bool) {
         assert!(size_of::<P>() <= 192);
         let pipes = self.pipes.entry((wg, sg)).or_default();
         if !pipes.contains_key(name) {
@@ -73,8 +79,11 @@ impl Graph {
         if self.profile && self.tags.is_empty() {
             self.vk.timestamp(self.cb, 0, 4096);
         }
-        self.vk.dispatch(self.cb, &pipes[name], p, grid[0], grid[1], grid[2]);
-        self.vk.barrier(self.cb);
+        let pipe = &pipes[name];
+        self.vk.dispatch_cached(self.cb, &mut self.bound, pipe, p, grid[0], grid[1], grid[2]);
+        if bar || self.profile {
+            self.vk.barrier(self.cb);
+        }
         if self.profile && self.tags.len() < 4095 {
             self.tags.push(name.to_string());
             self.vk.timestamp(self.cb, self.tags.len() as u32, 0);
@@ -101,6 +110,7 @@ impl Graph {
     fn retire(&mut self) {
         self.vk.free_cmd(self.cb);
         self.cb = self.vk.begin(true);
+        self.bound = vk::Pipeline::null();
         if !self.tags.is_empty() {
             let ts = self.vk.read_timestamps((self.tags.len() + 1) as u32);
             for (name, t) in self.tags.drain(..).zip(ts.windows(2)) {
@@ -138,6 +148,27 @@ impl Graph {
         self.vk.barrier_full(self.cb);
     }
 
+    pub fn copy_batch(&mut self, f: impl FnOnce(&mut dyn FnMut(&VkBuffer, &VkBuffer, &[vk::BufferCopy]))) {
+        let vk = &self.vk;
+        let cb = self.cb;
+        vk.barrier_full(cb);
+        let mut emit = |src: &VkBuffer, dst: &VkBuffer, regions: &[vk::BufferCopy]| {
+            if regions.is_empty() {
+                return;
+            }
+            for r in regions {
+                assert!(r.src_offset as usize + r.size as usize <= src.size);
+                assert!(r.dst_offset as usize + r.size as usize <= dst.size);
+            }
+            // SAFETY: caller ensures disjoint ranges; enclosing barrier_full orders compute and transfer.
+            unsafe {
+                vk.device().cmd_copy_buffer(cb, src.buf, dst.buf, regions);
+            }
+        };
+        f(&mut emit);
+        vk.barrier_full(cb);
+    }
+
     pub fn op(&mut self, name: &str, addr: [u64; 4], shape: [u32; 4], grid: [u32; 3]) {
         self.dispatch(name, &Op { addr, shape, eps: 1e-5, ..Default::default() }, grid);
     }
@@ -154,8 +185,20 @@ impl Graph {
     pub fn quant(&mut self, x: u64, k: usize, n: usize) -> u64 {
         let q = self.packed.addr;
         let k = k as u32;
-        self.op("q4x_quant", [x, q, 0, 0], [k, k, blob(k), 0], [k.div_ceil(8192), n as u32, 1]);
+        self.op("q4x_quant", [x, q, 0, 0], [k, k, blob(k), 0], [k.div_ceil(256), n as u32, 1]);
         q
+    }
+
+    pub(crate) fn prepare_projections(&mut self, k: u32, x: u64, n: usize) -> (u64, bool) {
+        let xmx = n > 64 && self.vk.has_coopmat;
+        let q = if xmx {
+            let p = ToF16Push { x, y: self.packed.addr, n8: n as u32 * k / 8, pad: 0 };
+            self.dispatch("to_f16", &p, [p.n8.div_ceil(256), 1, 1]);
+            p.y
+        } else {
+            self.quant(x, k as usize, n)
+        };
+        (q, xmx)
     }
 
     pub fn project(&mut self, w: GpuMat, x: u64, y: u64, n: usize) {
@@ -169,14 +212,7 @@ impl Graph {
     /// Convert one activation once for all projections consuming it.
     pub fn projections(&mut self, groups: &[(&[GpuMat], u64)], x: u64, n: usize) {
         let k = groups[0].0[0].k;
-        let xmx = n > 64 && self.vk.has_coopmat;
-        let q = if xmx {
-            let p = ToF16Push { x, y: self.packed.addr, n8: n as u32 * k / 8, pad: 0 };
-            self.dispatch("to_f16", &p, [p.n8.div_ceil(256), 1, 1]);
-            p.y
-        } else {
-            self.quant(x, k as usize, n)
-        };
+        let (q, xmx) = self.prepare_projections(k, x, n);
         self.project_packed(groups, q, n, xmx);
     }
 
@@ -196,10 +232,14 @@ impl Graph {
 
     pub(crate) fn project_packed(&mut self, groups: &[(&[GpuMat], u64)], q: u64, n: usize, xmx: bool) {
         let k = groups[0].0[0].k;
+        let total: usize = groups.iter().map(|(parts, _)| parts.len()).sum();
+        let mut idx = 0;
         for &(parts, y) in groups {
             let stride = parts.iter().map(|w| w.m).sum();
             let mut off = 0;
             for &w in parts {
+                idx += 1;
+                let last = idx == total;
                 debug_assert_eq!(k, w.k);
                 let nt = match n {
                     1 => 1,
@@ -234,7 +274,7 @@ impl Graph {
                         yoff: off,
                         r_begin: 0,
                     };
-                    self.launch(&name, 0, 8, &p, [(n as u32).div_ceil(128), w.m.div_ceil(64), 1]);
+                    self.launch_bar(&name, 0, 8, &p, [(n as u32).div_ceil(128), w.m.div_ceil(64), 1], last);
                 } else {
                     let p = MvPush {
                         wq: w.q,
@@ -263,7 +303,7 @@ impl Graph {
                     } else {
                         64
                     };
-                    self.launch(&name, wg, 16, &p, [w.m.div_ceil(wg / lpr * r), 1, 1]);
+                    self.launch_bar(&name, wg, 16, &p, [w.m.div_ceil(wg / lpr * r), 1, 1], last);
                 }
                 off += w.m;
             }

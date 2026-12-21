@@ -164,8 +164,7 @@ impl Attention {
             return;
         }
         assert!(n <= self.max_t && pos + n <= self.ctx);
-        g.project(w.q, x, self.q.addr, n);
-        self.store_inner(g, w, cache, x, pos, n, self.tq4);
+        self.store_inner(g, w, cache, x, pos, n, true, self.tq4);
         if pos + n > TOP_K {
             let skip = TOP_K.saturating_sub(pos);
             let rows = n - skip;
@@ -186,19 +185,29 @@ impl Attention {
             return;
         }
         assert!(n <= self.max_t && pos + n <= self.ctx);
-        self.store_inner(g, w, cache, x, pos, n, false);
+        self.store_inner(g, w, cache, x, pos, n, false, false);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn store_inner(&self, g: &mut Graph, w: &Weights, cache: &Cache, x: u64, pos: usize, n: usize, rotate_q: bool) {
+    fn store_inner(&self, g: &mut Graph, w: &Weights, cache: &Cache, x: u64, pos: usize, n: usize, with_q: bool, rotate_q: bool) {
         let k = self.work.addr;
         let v = k + (n * D * 4) as u64;
-        g.projections(&[(&[w.k], k), (&[w.v], v)], x, n);
+        // Convert `x` once for Q, K, V and (after caching) index_k, which never overwrites packed scratch.
+        let (packed, xmx) = if with_q {
+            g.prepare_projections(w.q.k, x, n)
+        } else {
+            g.prepare_projections(w.k.k, x, n)
+        };
+        if with_q {
+            g.project_packed(&[(&[w.q], self.q.addr), (&[w.k], k), (&[w.v], v)], packed, n, xmx);
+        } else {
+            g.project_packed(&[(&[w.k], k), (&[w.v], v)], packed, n, xmx);
+        }
         let p = CachePush { q: self.q.addr, k, v, kv: cache.kv.addr, pos: pos as u32, tq4: self.tq4.into() };
         // TQ4 rotates the queries in place alongside K and V.
         g.dispatch("nano_attn_cache", &p, [if rotate_q { 36 } else { 4 }, n as u32, 1]);
         if self.ctx > TOP_K {
-            g.project(w.index_k, x, k, n);
+            g.project_packed(&[(&[w.index_k], k)], packed, n, xmx);
             let p = NormPush {
                 x: k,
                 weight: w.k_norm,

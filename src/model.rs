@@ -844,16 +844,7 @@ unsafe fn repack_block(ty: u32, blk: &[u8], g: usize, dq: *mut u8, ds: *mut u8, 
                 ptr::copy_nonoverlapping(blk.as_ptr().add(6), dq.add(g * 16), 16);
             }
             T_Q2_0 => {
-                ptr::copy_nonoverlapping(blk.as_ptr(), ds.add(g * 2), 2);
-                for wi in 0..4 {
-                    let o = 2 + wi * 4;
-                    let src_w = u32::from_le_bytes([blk[o], blk[o + 1], blk[o + 2], blk[o + 3]]);
-                    let mut dst_w = 0u32;
-                    for k in 0..16u32 {
-                        dst_w |= ((src_w >> (2 * k)) & 3) << (8 * (k % 4) + 2 * (k / 4));
-                    }
-                    ptr::copy_nonoverlapping(dst_w.to_le_bytes().as_ptr(), dq.add(g * 16 + wi * 4), 4);
-                }
+                repack_q2_0_block(blk.as_ptr(), dq.add(g * 16), ds.add(g * 2));
             }
             T_IQ1_S => {
                 repack_iq1s_block(
@@ -864,6 +855,39 @@ unsafe fn repack_block(ty: u32, blk: &[u8], g: usize, dq: *mut u8, ds: *mut u8, 
                 );
             }
             _ => {}
+        }
+    }
+}
+
+#[inline(always)]
+fn transpose_q2_0_u32(mut x: u32) -> u32 {
+    let t = (x ^ (x >> 6)) & 0x00cc_00cc;
+    x ^= t ^ (t << 6);
+    let t = (x ^ (x >> 12)) & 0x0000_f0f0;
+    x ^= t ^ (t << 12);
+    x
+}
+
+#[inline(always)]
+unsafe fn repack_q2_0_block(src: *const u8, dq: *mut u8, ds: *mut u8) {
+    unsafe {
+        ptr::copy_nonoverlapping(src, ds, 2);
+        let q_src = src.add(2);
+        for wi in 0..4 {
+            let src_w = u32::from_le(ptr::read_unaligned(q_src.add(wi * 4) as *const u32));
+            ptr::write_unaligned(dq.add(wi * 4) as *mut u32, transpose_q2_0_u32(src_w).to_le());
+        }
+    }
+}
+
+#[inline]
+unsafe fn repack_q2_0_contiguous(mut src: *const u8, blocks: usize, mut dq: *mut u8, mut ds: *mut u8) {
+    unsafe {
+        for _ in 0..blocks {
+            repack_q2_0_block(src, dq, ds);
+            src = src.add(18);
+            dq = dq.add(16);
+            ds = ds.add(2);
         }
     }
 }
@@ -900,6 +924,13 @@ unsafe fn repack_rows(
     }
     let bb = qtype(ty).block_bytes as usize;
     let nb = blk_row as i64;
+    if ty == T_Q2_0 {
+        let so = (e * rows + r0) as usize * src_row;
+        let g0 = ((e * dst_m + dst_row0 + r0) * nb) as usize;
+        let blocks = (r1 - r0) as usize * blk_row as usize;
+        unsafe { repack_q2_0_contiguous(data.as_ptr().add(so), blocks, dq.add(g0 * 16), ds.add(g0 * 2)) };
+        return;
+    }
     for r in r0..r1 {
         let src = &data[(e * rows + r) as usize * src_row..][..src_row];
         let g0 = (e * dst_m + dst_row0 + r) * nb;
@@ -930,6 +961,10 @@ unsafe fn repack_one_expert(
         unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dq, src.len()) };
         return;
     }
+    if ty == T_Q2_0 {
+        unsafe { repack_q2_0_contiguous(exp_src, rows as usize * blk_row as usize, dq, ds) };
+        return;
+    }
     let bb = qtype(ty).block_bytes as usize;
     let nb = blk_row as usize;
     for r in 0..rows as usize {
@@ -938,6 +973,17 @@ unsafe fn repack_one_expert(
         for b in 0..nb {
             unsafe { repack_block(ty, &row[b * bb..][..bb], g0 + b, dq, ds, dh) };
         }
+    }
+}
+
+#[test]
+fn q2_0_swar_transpose_matches_scalar() {
+    for &src_w in &[0u32, 0xffff_ffff, 0x1234_5678, 0xdead_beef, 0x55aa_33cc, 0x0123_89ab, 0xfe01_7654] {
+        let mut scalar = 0u32;
+        for k in 0..16u32 {
+            scalar |= ((src_w >> (2 * k)) & 3) << (8 * (k % 4) + 2 * (k / 4));
+        }
+        assert_eq!(transpose_q2_0_u32(src_w), scalar);
     }
 }
 

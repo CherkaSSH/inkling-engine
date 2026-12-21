@@ -198,7 +198,7 @@ fn collect_variants() -> Vec<Variant> {
     add("glimmer_norm".into(), "glimmer_norm.comp", vec![]);
     add("glimmer_quant".into(), "glimmer_quant.comp", vec![]);
     add("glimmer_mm".into(), "glimmer_mm.comp", vec![]);
-    for nt in [1, 4, 8, 12, 16] {
+    for nt in [1, 4, 6, 8, 12, 16] {
         add(format!("glimmer_mv{nt}"), "glimmer_mv.comp", vec![format!("-DNT={nt}u")]);
     }
     add("glimmer_logits".into(), "glimmer_logits.comp", vec![]);
@@ -265,7 +265,7 @@ fn collect_variants() -> Vec<Variant> {
     // qwen4exp element-wise kernels
     let q4x_ops = [
         "rms", "quant", "silu", "hc_pre", "hc_post", "bcast", "gdn_conv", "", "mv_f32", "route", "swiglu", "shexp_add", "gnorm",
-        "ple_gate", "ple_gated", "ple_conv", "add2", "moe_sum", "cat2", "hc_mean", "hc_post_rms",
+        "ple_gate", "ple_gated", "ple_conv", "add2", "moe_sum", "cat2", "hc_mean", "hc_post_rms", "mv_bf16",
     ];
     for (i, op) in q4x_ops.iter().enumerate() {
         if !op.is_empty() {

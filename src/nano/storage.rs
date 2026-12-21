@@ -100,18 +100,31 @@ pub(super) fn place(m: &mut Model, vk: &Arc<VkContext>, opt: &Options, cap: usiz
     if stream && cache_bytes < max_slot * N {
         die!("Nano: reserve at least {} MiB for one layer of experts", (max_slot * N).div_ceil(1 << 20));
     }
+
     let mut resident = free - cache_bytes;
+    // Pin largest expert layers first (e.g. Q2_K / IQ2_XXS) so the shared streamed
+    // LRU slots shrink to the smaller common IQ1_S expert size instead of wasting VRAM.
+    let mut pin = vec![false; pairs.len()];
+    if !stream || opt.cache.is_none() {
+        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        order.sort_by(|&a, &b| size(&pairs[b]).cmp(&size(&pairs[a])).then(a.cmp(&b)));
+        for i in order {
+            let cost = size(&pairs[i]) * N;
+            if cost <= resident {
+                resident -= cost;
+                pin[i] = true;
+            }
+        }
+    }
     let mut bytes = 0;
     let mut al = dense_alloc(vk, &mut m.weights, &mut bytes);
     al.min_chunk = 0;
     let mut streamed = Vec::new();
     let table = stream.then(|| vk.alloc(TABLE_BYTES * pairs.len(), "nano expert addresses", false));
     for (i, pair) in pairs.drain(..).enumerate() {
-        let cost = size(&pair) * N;
         let mut mats = pair.map(|s| s.mat);
         let mut addr = 0;
-        if cost <= resident && (!stream || opt.cache.is_none()) {
-            resident -= cost;
+        if pin[i] {
             for (mat, s) in mats.iter_mut().zip(pair) {
                 let f = &m.files[s.file];
                 let t = &f.tensors[s.tensor];

@@ -435,6 +435,7 @@ pub struct Q4Engine {
     saved_hist: Vec<Vec<i32>>,
     pipes: HashMap<(u32, u32), HashMap<String, Arc<VkPipeline>>>,
     cb: vk::CommandBuffer,
+    bound: vk::Pipeline,
     pub max_t: usize,
     act: VkBuffer,
     lay: Layout,
@@ -644,6 +645,7 @@ impl Q4Engine {
             saved_hist: Vec::new(),
             pipes: HashMap::new(),
             cb,
+            bound: vk::Pipeline::null(),
             max_t,
             act,
             lay,
@@ -781,7 +783,7 @@ impl Q4Engine {
         let mut buf = [0u8; 192];
         let src = as_bytes(p);
         buf[..src.len()].copy_from_slice(src);
-        self.vk.dispatch_bytes(self.cb, &pipe, &buf, g[0], g[1], g[2]);
+        self.vk.dispatch_bytes_cached(self.cb, &mut self.bound, &pipe, &buf, g[0], g[1], g[2]);
         self.vk.barrier(self.cb);
         if let Some(pr) = self.prof.as_mut()
             && pr.names.len() + 2 < PROF_QUERIES
@@ -800,7 +802,7 @@ impl Q4Engine {
         let mut buf = [0u8; 192];
         let src = as_bytes(p);
         buf[..src.len()].copy_from_slice(src);
-        self.vk.dispatch_bytes(self.cb, &pipe, &buf, g[0], g[1], g[2]);
+        self.vk.dispatch_bytes_cached(self.cb, &mut self.bound, &pipe, &buf, g[0], g[1], g[2]);
     }
 
     /// start profiling (GPU timestamps after every dispatch); `profile_report` prints the totals per kernel
@@ -857,6 +859,7 @@ impl Q4Engine {
         self.vk.free_cmd(self.cb);
         self.free_pending();
         self.cb = self.vk.begin(true);
+        self.bound = vk::Pipeline::null();
         if let Some(pr) = self.prof.as_mut() {
             if !pr.names.is_empty() {
                 let ts = self.vk.read_timestamps(pr.names.len() as u32 + 1);
@@ -1081,7 +1084,7 @@ impl Q4Engine {
             die!("quant: K={k} is not a multiple of 32");
         }
         let n = [k as u32, xstride as u32, blob(k) as u32, 0];
-        self.op("quant", [x, q, 0, 0], n, [0.0; 2], [(k / 32).div_ceil(256) as u32, self.ntok as u32, 1]);
+        self.op("quant", [x, q, 0, 0], n, [0.0; 2], [k.div_ceil(256) as u32, self.ntok as u32, 1]);
         if self.ntok > XMX_MIN {
             if xstride != k {
                 die!("quant: XMX batches need contiguous rows (K={k}, stride {xstride})");
@@ -1305,14 +1308,21 @@ impl Q4Engine {
         let streamed = self.experts.is_some() && il < m.expert_src.len();
         let nt = self.ntok;
         let spec = streamed && nt <= MAX_VERIFY && 2 * nt <= self.max_t && il + 1 < m.expert_src.len();
+        let r_op = if l.router_bf16 { "mv_bf16" } else { "mv_f32" };
         if spec {
-            let next = m.layers[il + 1].router;
-            self.op("mv_f32", [l.router, mix, rlog, next], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 2]);
+            let nl = &m.layers[il + 1];
+            if nl.router_bf16 == l.router_bf16 {
+                self.op(r_op, [l.router, mix, rlog, nl.router], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 2]);
+            } else {
+                let n_op = if nl.router_bf16 { "mv_bf16" } else { "mv_f32" };
+                self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
+                self.op(n_op, [nl.router, mix, rlog + (n as usize * ne * 4) as u64, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
+            }
             self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
             self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, 2 * n, 0], [hp.expert_weights_scale, 0.0], [2 * n, 1, 1]);
             self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
         } else {
-            self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
+            self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
             self.dump(&format!("ffn_moe_logits-{il}"), self.lay.rlog, ne);
             self.op("route", [rlog, ids, wts, 0], [ne as u32, nu as u32, n, 0], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
             self.dump(&format!("ffn_moe_weights_norm-{il}"), self.lay.wts, nu);
@@ -1327,6 +1337,7 @@ impl Q4Engine {
                     self.vk.end(cb_route);
                     self.vk.submit(cb_route);
                     self.cb = self.vk.begin(true);
+                    self.bound = vk::Pipeline::null();
                     self.shared_expert_body(m, il);
                     let cb_sh = self.cb;
                     self.vk.end(cb_sh);
@@ -1336,6 +1347,7 @@ impl Q4Engine {
                     self.free_pending();
                     self.pending_cbs.push(cb_sh);
                     self.cb = self.vk.begin(true);
+                    self.bound = vk::Pipeline::null();
                     self.vk.barrier(self.cb);
                 } else {
                     self.sync();
@@ -1585,7 +1597,8 @@ impl Q4Engine {
             let c = self.experts.as_ref().unwrap();
             (c.table_gu(il), c.table_dn(il))
         };
-        self.op("mv_f32", [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
+        let r_op = if l.router_bf16 { "mv_bf16" } else { "mv_f32" };
+        self.op(r_op, [l.router, mix, rlog, 0], [e as u32, ne as u32, e as u32, n], [0.0; 2], [ne.div_ceil(4) as u32, n.div_ceil(8), 1]);
         self.op("route", [rlog, ids, wts, slot_gu], [ne as u32, nu as u32, n, il as u32], [hp.expert_weights_scale, 0.0], [n, 1, 1]);
         self.moe_dp4a(m, il, slot_gu, slot_dn, ids);
         self.shared_expert(m, il);
@@ -1632,7 +1645,11 @@ impl Q4Engine {
             n_gu_blk: (ff / 64) as u32,
             n_dn_blk: wd.m.div_ceil(128),
         };
-        self.dispatch("moe_route", 256, 32, &r, [1, 1, 1]);
+        if self.prof.is_none() {
+            self.dispatch_nobar("moe_route", 256, 32, &r, [1, 1, 1]);
+        } else {
+            self.dispatch("moe_route", 256, 32, &r, [1, 1, 1]);
+        }
         self.vk.barrier_full(self.cb);
         let gp = GuXmxPush {
             wq: wg.q,
@@ -1657,7 +1674,7 @@ impl Q4Engine {
             astride: ff as u32,
             ..Default::default()
         };
-        self.dispatch_indirect(&format!("moe_gu_xmx_silu_{}", tname(wg.ty)), 256, 8, &gp, self.lay.ind as u64, true);
+        self.dispatch_indirect(&format!("moe_gu_xmx_silu_{}", tname(wg.ty)), 256, 8, &gp, self.lay.ind as u64, false);
         let dp = DnXmxPush {
             wq: wd.q,
             ws: wd.s,
@@ -1689,7 +1706,7 @@ impl Q4Engine {
         if ind_bar {
             self.vk.barrier_full(self.cb);
         }
-        self.vk.dispatch_indirect(self.cb, &pipe, p, self.act.buf, off);
+        self.vk.dispatch_indirect_bytes_cached(self.cb, &mut self.bound, &pipe, as_bytes(p), self.act.buf, off);
         self.vk.barrier(self.cb);
         if let Some(pr) = self.prof.as_mut()
             && pr.names.len() + 2 < PROF_QUERIES
@@ -1943,6 +1960,38 @@ impl Q4Engine {
         self.history.clear();
     }
 
+    /// Populate QSA K/V and indexer caches only (used by MTP prompt ingestion, which discards layer outputs).
+    fn qsa_store_only(&mut self, m: &Q4Model, il: usize, pos0: usize) {
+        let hp = &m.hp;
+        let a = m.layers[il].qsa.unwrap();
+        let (e, nkv, d, nih, di, kp) = (hp.n_embd, hp.n_head_kv, hp.head_dim, hp.idx_heads, hp.idx_dim, hp.kpool);
+        if pos0 + self.ntok > self.n_ctx {
+            die!("qwen4exp: context full ({} cells)", self.n_ctx);
+        }
+        let c = self.qsa_cache[il].as_ref().map(|c| (c.k, c.v, c.raw, c.pooled)).unwrap();
+        let (mixq, kvo, iqk, iq) = (self.at(self.lay.mixq), self.at(self.lay.kvo), self.at(self.lay.iqk), self.at(self.lay.iq));
+        let n = self.ntok as u32;
+        self.mv_stacked_bar(&a.wkv, mixq, e, kvo, 2 * nkv * d, false);
+        self.mv_stacked(&a.idx_qk, mixq, e, iqk, (nih + 1) * di);
+        let base = hp.rope_base;
+        let guard = self.guard;
+        let qp = |addr: [u64; 8], n: [u32; 8], f: [f32; 4]| QsaPush { addr, n, f, guard };
+        let (p0, nr, tq) = (pos0 as u32, hp.n_rot as u32, u32::from(self.kv_tq4));
+        let p = qp([0, kvo, 0, a.k_norm, 0, 0, c.0, c.1], [0, nkv as u32, d as u32, p0, nr, tq, 0, 0], [hp.eps, base, 0.0, 0.0]);
+        if self.prof.is_none() {
+            self.dispatch_nobar("qsa_qk", 0, 16, &p, [nkv as u32, n, 1]);
+        } else {
+            self.dispatch("qsa_qk", 0, 16, &p, [nkv as u32, n, 1]);
+        }
+        let p = qp([iqk, 0, a.idx_q_norm, 0, iq, 0, c.2, 0], [nih as u32, 0, di as u32, p0, nr, 0, 0, 0], [hp.eps, base, 0.0, 0.0]);
+        self.dispatch("qsa_idx", 0, 16, &p, [nih as u32 + 1, n, 1]);
+        let (b0, b1) = (pos0 / kp, (pos0 + self.ntok) / kp);
+        if b1 > b0 {
+            let p = qp([0, 0, a.idx_k_norm, 0, 0, 0, c.2, c.3], [0, 0, di as u32, b0 as u32, nr, kp as u32, 0, 0], [hp.eps, base, 0.0, 0.0]);
+            self.dispatch("qsa_pool", 0, 16, &p, [(b1 - b0) as u32, 1, 1]);
+        }
+    }
+
     /// QSA full-attention token mixer on `mix` -> `out`, tokens at [pos0, pos0 + ntok)
     fn qsa(&mut self, m: &Q4Model, il: usize, pos0: usize) {
         let hp = &m.hp;
@@ -2191,8 +2240,9 @@ impl Q4Engine {
             }
         }
         self.mtp_save_residual(n - 1, row);
+        let cache_only = self.dump.is_none();
         for j in (0..n).step_by(MTP_T) {
-            self.mtp_pass(m, (n - j).min(MTP_T), self.at(self.lay.input + j * e * 4), self.at(h + j * row), p0 + j);
+            self.mtp_pass_inner(m, (n - j).min(MTP_T), self.at(self.lay.input + j * e * 4), self.at(h + j * row), p0 + j, cache_only);
         }
         self.ntok = n;
     }
@@ -2200,6 +2250,10 @@ impl Q4Engine {
     /// Read `n` embeddings and their preceding residuals. `h` may point into
     /// `res`: RMSNorm consumes it before eh_proj writes the new residuals.
     fn mtp_pass(&mut self, m: &Q4Model, n: usize, emb: u64, h: u64, pos0: usize) {
+        self.mtp_pass_inner(m, n, emb, h, pos0, false);
+    }
+
+    fn mtp_pass_inner(&mut self, m: &Q4Model, n: usize, emb: u64, h: u64, pos0: usize, cache_only: bool) {
         let hp = &m.hp;
         let mh = m.mtp.unwrap();
         let (e, hc, il) = (hp.n_embd, hp.hc, hp.n_layer);
@@ -2217,6 +2271,10 @@ impl Q4Engine {
         self.dump("mtp_eh_proj", self.lay.res, he);
         let l = m.layers[il];
         self.hc_mix(m, &l.attn_mix, il as i32);
+        if cache_only {
+            self.qsa_store_only(m, il, pos0);
+            return;
+        }
         self.qsa(m, il, pos0);
         self.hc_combine(m, il as i32);
         self.hc_mix(m, &l.ffn_mix, il as i32);
@@ -2458,6 +2516,7 @@ impl Q4Engine {
                 self.vk.submit_nofence(cb_commit);
                 self.pending_cbs.push(cb_commit);
                 self.cb = self.vk.begin(true);
+                self.bound = vk::Pipeline::null();
             } else {
                 self.sync();
             }

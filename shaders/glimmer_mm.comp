@@ -27,9 +27,11 @@ void main() {
         [[unroll]] for (uint e = 0; e < 2; ++e) {
             uint idx = e * 256u + tid, r = idx / 8u, sub = idx % 8u;
             uint off = ((m0 + r) * pc.blocks + b) * 9u;
-            uvec4 h = PU32x4(pc.w).v[off];
-            vec2 dm = unpackHalf2x16(h.x);
-            if (sub == 0u) scales[r] = vec2(dm.x, dm.y * float(h.z & 63u));
+            if (sub == 0u) {
+                uvec4 h = PU32x4(pc.w).v[off];
+                vec2 dm = unpackHalf2x16(h.x);
+                scales[r] = vec2(dm.x, dm.y * float(h.z & 63u));
+            }
             uvec4 q = PU32x4(pc.w).v[off + 1u + sub];
             uint base = r * 68u + (sub / 2u) * 16u + 4u * (sub & 1u);
             [[unroll]] for (uint i = 0; i < 4; ++i) {
@@ -42,12 +44,13 @@ void main() {
             C acc[4];
             [[unroll]] for (uint i = 0; i < 4; ++i) acc[i] = C(0);
             [[dont_unroll]] for (uint k = 0; k < 64; k += 8) {
-                A a[4];
-                [[unroll]] for (uint i = 0; i < 4; ++i)
-                    coopMatLoad(a[i], weights, (sm + 8u*i)*68u + k, 68u, gl_CooperativeMatrixLayoutRowMajor);
                 B x;
                 coopMatLoad(x, PU32(pc.x).v, (sn*pc.blocks + b)*64u + k, pc.blocks*64u, gl_CooperativeMatrixLayoutColumnMajor);
-                [[unroll]] for (uint i = 0; i < 4; ++i) acc[i] = coopMatMulAdd(a[i], x, acc[i]);
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    A a;
+                    coopMatLoad(a, weights, (sm + 8u*i)*68u + k, 68u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[i] = coopMatMulAdd(a, x, acc[i]);
+                }
             }
             vec2 activation = PF32x2(pc.meta).v[t*pc.blocks + b];
             [[unroll]] for (uint i = 0; i < 4; ++i) {

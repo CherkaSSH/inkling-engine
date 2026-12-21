@@ -604,6 +604,51 @@ impl VkContext {
     }
 
     #[inline]
+    pub fn dispatch_bytes_cached(
+        &self,
+        cb: vk::CommandBuffer,
+        bound: &mut vk::Pipeline,
+        p: &VkPipeline,
+        push: &[u8],
+        gx: u32,
+        gy: u32,
+        gz: u32,
+    ) {
+        unsafe {
+            if *bound != p.pipe {
+                self.dev
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipe);
+                *bound = p.pipe;
+            }
+            if p.push_size > 0 {
+                let len = (p.push_size as usize).min(push.len());
+                self.dev.cmd_push_constants(
+                    cb,
+                    p.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &push[..len],
+                );
+            }
+            self.dev.cmd_dispatch(cb, gx, gy, gz);
+        }
+    }
+
+    #[inline]
+    pub fn dispatch_cached<T: Copy>(
+        &self,
+        cb: vk::CommandBuffer,
+        bound: &mut vk::Pipeline,
+        p: &VkPipeline,
+        push: &T,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+    ) {
+        self.dispatch_bytes_cached(cb, bound, p, as_bytes(push), gx, gy, gz);
+    }
+
+    #[inline]
     pub fn dispatch<T: Copy>(
         &self,
         cb: vk::CommandBuffer,
@@ -614,6 +659,36 @@ impl VkContext {
         gz: u32,
     ) {
         self.dispatch_bytes(cb, p, as_bytes(push), gx, gy, gz);
+    }
+
+    #[inline]
+    pub fn dispatch_indirect_bytes_cached(
+        &self,
+        cb: vk::CommandBuffer,
+        bound: &mut vk::Pipeline,
+        p: &VkPipeline,
+        push: &[u8],
+        buf: vk::Buffer,
+        offset: u64,
+    ) {
+        unsafe {
+            if *bound != p.pipe {
+                self.dev
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipe);
+                *bound = p.pipe;
+            }
+            if p.push_size > 0 {
+                let len = (p.push_size as usize).min(push.len());
+                self.dev.cmd_push_constants(
+                    cb,
+                    p.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &push[..len],
+                );
+            }
+            self.dev.cmd_dispatch_indirect(cb, buf, offset);
+        }
     }
 
     #[inline]

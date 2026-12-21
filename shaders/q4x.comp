@@ -125,28 +125,15 @@ void main() {
 
 #elif OP == 1
 // int8 activation blob (common.glsl layout) of rows of N0 f32 (N0 % 32 == 0)
-//   A = X (row stride N1 floats), B = blob base (row stride N2 bytes); grid (N0 / 256 rounded up, tokens)
-//   each thread owns one 32-block: 8 per 256-thread workgroup row slice
+//   A = X (row stride N1 floats), B = blob base (row stride N2 bytes); grid (ceil(N0 / 256), tokens)
 void main() {
     if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
     const uint t = gl_WorkGroupID.y;
-    const uint blk = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
-    if (blk * 32u >= pc.N0) return;
-    const uint x0 = t * pc.N1 + blk * 32u;
-    float v[32];
-    float amax = 0.0;
-    [[unroll]] for (uint i = 0; i < 32u; ++i) { v[i] = PF32(pc.A).v[x0 + i]; amax = max(amax, abs(v[i])); }
-    const float d = amax / 127.0;
-    const float id = d > 0.0 ? 1.0 / d : 0.0;
+    const uint blk0 = gl_WorkGroupID.x * 8u;
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const float y = i < pc.N0 ? PF32(pc.A).v[t * pc.N1 + i] : 0.0;
     const uint64_t ob = pc.B + uint64_t(t) * pc.N2;
-    int s16[2] = int[2](0, 0);
-    [[unroll]] for (uint w = 0; w < 8u; ++w) {
-        int q[4];
-        [[unroll]] for (uint k = 0; k < 4u; ++k) { q[k] = int(round(v[4u * w + k] * id)); s16[w / 4u] += q[k]; }
-        PU32(ob).v[blk * 8u + w] = uint(q[0] & 0xFF) | (uint(q[1] & 0xFF) << 8) | (uint(q[2] & 0xFF) << 16) | (uint(q[3] & 0xFF) << 24);
-    }
-    PF32x2(ob + pc.N0).v[blk * 2u] = vec2(d, d * float(s16[0]));
-    PF32x2(ob + pc.N0).v[blk * 2u + 1u] = vec2(d, d * float(s16[1]));
+    quant_256(ob, pc.N0, blk0, y, (blk0 + (gl_SubgroupID >> 1)) * 32u < pc.N0, 0u);
 }
 
 #elif OP == 2
@@ -656,6 +643,66 @@ void main() {
             PF32(pc.E).v[ro + i] = y;
         }
         quant_256(ob, he, (s * e + base) >> 5, y, base + ((gl_SubgroupID >> 1) << 5) < e, (b & 1u) * 16u);
+    }
+}
+
+#elif OP == 21
+// exact bf16-weight x f32-activation matvec (identical arithmetic to OP == 8, half the weight bandwidth):
+//   Y[z*N3 + t][r] = W_z[r] . X[t]; A = W_0 bf16 [N1][N0] (N0 % 4 == 0), B = X f32 [t][N2 stride], C = Y, D = optional W_1;
+//   grid (ceil(N1/4), ceil(N3/8), D != 0 ? 2 : 1)
+shared float s_mv[4][4][8];
+vec4 bf16x4(uvec2 v) {
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+void main() {
+    if (pc.GUARD != 0ul && PU32(pc.GUARD).v[0] != 0xffffffffu) return;
+    const uint rl = gl_SubgroupID & 3u, kg = gl_SubgroupID >> 2u;
+    const uint r = gl_WorkGroupID.x * 4u + rl;
+    const bool row_ok = r < pc.N1;
+    const uint t0 = gl_WorkGroupID.y * 8u;
+    const uint nt = min(8u, pc.N3 - t0);
+    const uint z = gl_WorkGroupID.z, lane = gl_SubgroupInvocationID;
+    const uint64_t W = (z == 0u) ? pc.A : pc.D;
+    const uint k4 = pc.N0 >> 2, w0 = (r * pc.N0) >> 2, xs4 = pc.N2 >> 2;
+    if (nt == 1u) {
+        float s = 0.0;
+        if (row_ok) {
+            const uint x0 = t0 * xs4;
+            for (uint k = kg * 16u + lane; k < k4; k += 64u)
+                s += dot(bf16x4(PU32x2(W).v[w0 + k]), PF32x4(pc.B).v[x0 + k]);
+        }
+        s = subgroupAdd(s);
+        if (lane == 0u) s_mv[rl][kg][0] = s;
+        barrier();
+        if (kg == 0u && lane == 0u && row_ok) {
+            PF32(pc.C).v[(z * pc.N3 + t0) * pc.N1 + r] = s_mv[rl][0][0] + s_mv[rl][1][0] + s_mv[rl][2][0] + s_mv[rl][3][0];
+        }
+    } else {
+        float acc[8];
+        [[unroll]] for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+        if (row_ok) {
+            for (uint k = kg * 16u + lane; k < k4; k += 64u) {
+                const vec4 w = bf16x4(PU32x2(W).v[w0 + k]);
+                [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                    if (t < nt) acc[t] += dot(w, PF32x4(pc.B).v[(t0 + t) * xs4 + k]);
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+            if (t < nt) {
+                const float s = subgroupAdd(acc[t]);
+                if (lane == 0u) s_mv[rl][kg][t] = s;
+            }
+        }
+        barrier();
+        if (kg == 0u && lane == 0u && row_ok) {
+            [[unroll]] for (uint t = 0u; t < 8u; ++t) {
+                if (t < nt) {
+                    PF32(pc.C).v[(z * pc.N3 + t0 + t) * pc.N1 + r] =
+                        s_mv[rl][0][t] + s_mv[rl][1][t] + s_mv[rl][2][t] + s_mv[rl][3][t];
+                }
+            }
+        }
     }
 }
 

@@ -302,20 +302,36 @@ impl Engine {
     /// destination are disjoint, including across a local ring boundary.
     pub fn move_branch(&mut self, pos: usize, branch: Branch, count: usize) {
         assert!(branch.fork + count <= branch.split);
-        for l in &self.layers {
-            let row = if l.packed { 160 } else { 512 };
-            for i in 0..count {
-                let src = (pos + branch.split + i) % l.cells;
-                let dst = (pos + branch.fork + i) % l.cells;
-                for base in [0, l.cells] {
-                    self.g.copy(&l.kv, (base + src) * row, &l.kv, (base + dst) * row, row);
+        let mut regions = Vec::with_capacity(count * 2);
+        self.g.copy_batch(|copy| {
+            for l in &self.layers {
+                let row = if l.packed { 160 } else { 512 };
+                regions.clear();
+                for i in 0..count {
+                    let src = (pos + branch.split + i) % l.cells;
+                    let dst = (pos + branch.fork + i) % l.cells;
+                    for base in [0, l.cells] {
+                        regions.push(ash::vk::BufferCopy {
+                            src_offset: ((base + src) * row) as u64,
+                            dst_offset: ((base + dst) * row) as u64,
+                            size: row as u64,
+                        });
+                    }
                 }
+                copy(&l.kv, &l.kv, &regions);
             }
-        }
-        let taps = self.taps.as_ref().expect("DFlash features");
-        let row = H * 5 * 4;
-        self.g
-            .copy(taps, branch.split * row, taps, branch.fork * row, count * row);
+            let taps = self.taps.as_ref().expect("DFlash features");
+            let row = H * 5 * 4;
+            copy(
+                taps,
+                taps,
+                &[ash::vk::BufferCopy {
+                    src_offset: (branch.split * row) as u64,
+                    dst_offset: (branch.fork * row) as u64,
+                    size: (count * row) as u64,
+                }],
+            );
+        });
     }
 
     // Only committed target rows enter the drafter. Queue the work with its
